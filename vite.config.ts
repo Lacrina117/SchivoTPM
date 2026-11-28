@@ -10,18 +10,17 @@ export default defineConfig({
     VitePWA({
       registerType: 'autoUpdate',
       includeAssets: [
-        'icon.svg',
-        'apple-touch-icon.png',
-        'pwa-192x192.png',
-        'pwa-512x512.png',
-        'pwa-maskable-512x512.png',
+        'favicon.ico',
+        'icon-192.png',
+        'icon-512.png',
+        'icon-512-maskable.png',
       ],
       manifest: {
         id: '/',
-        name: 'Schivo TPM & Gemba',
-        short_name: 'Schivo TPM',
+        name: 'Schivo 360',
+        short_name: 'Schivo 360',
         description:
-          'Schivo Manufacturing Mexico SA de CV — Plataforma Industrial Offline-First para gestión de TPM, 5S, LPA y Andon en piso de planta CNC.',
+          'Schivo 360 · Schivo Manufacturing Mexico SA de CV — Plataforma Industrial Offline-First para gestión de TPM, 5S, LPA y Andon en piso de planta.',
         theme_color: '#0E2A47',
         background_color: '#ECEFF1',
         display: 'standalone',
@@ -32,28 +31,22 @@ export default defineConfig({
         categories: ['business', 'productivity', 'utilities'],
         icons: [
           {
-            src: '/pwa-192x192.png',
+            src: '/icon-192.png',
             sizes: '192x192',
             type: 'image/png',
             purpose: 'any',
           },
           {
-            src: '/pwa-512x512.png',
+            src: '/icon-512.png',
             sizes: '512x512',
             type: 'image/png',
             purpose: 'any',
           },
           {
-            src: '/pwa-maskable-512x512.png',
+            src: '/icon-512-maskable.png',
             sizes: '512x512',
             type: 'image/png',
-            purpose: 'any maskable',
-          },
-          {
-            src: '/icon.svg',
-            sizes: 'any',
-            type: 'image/svg+xml',
-            purpose: 'any',
+            purpose: 'maskable',
           },
         ],
       },

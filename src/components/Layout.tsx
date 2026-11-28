@@ -14,7 +14,6 @@ import {
   RefreshCw,
   Settings,
   ShieldAlert,
-  ShieldCheck,
   Siren,
   Sun,
   X,
@@ -119,15 +118,14 @@ export const Layout: React.FC = () => {
       {/* Tablet & Desktop Left Sidebar (768px+) */}
       <aside className="hidden md:flex md:flex-col md:w-60 lg:w-68 md:fixed md:inset-y-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 z-30 shadow-sm">
         <div className="px-4 lg:px-5 py-4 bg-[#0E2A47] dark:bg-[#091A2C] text-white border-b border-white/10 dark:border-slate-800 flex items-center gap-3 min-h-[72px]">
-          <div className="w-10 h-10 rounded-xl bg-[#92C020] text-[#0E2A47] flex items-center justify-center shrink-0 shadow-sm">
-            <ShieldCheck className="w-6 h-6 stroke-[2.5]" />
-          </div>
+          <img
+            src="/icon-192.png"
+            alt="Schivo 360"
+            className="w-11 h-11 rounded-xl object-cover shrink-0 shadow-sm ring-1 ring-white/15"
+          />
           <div className="min-w-0">
-            <p className="text-sm font-extrabold tracking-tight leading-tight truncate">
-              Schivo Manufacturing
-            </p>
-            <p className="text-[11px] text-[#C2D6E2] font-medium truncate">
-              Mexico SA de CV • TPM
+            <p className="text-xs font-extrabold tracking-tight leading-snug text-white">
+              Schivo Manufacturing Mexico SA de CV
             </p>
           </div>
         </div>
@@ -255,18 +253,20 @@ export const Layout: React.FC = () => {
                 onClick={() => navigate('/')}
                 className="flex items-center gap-2 text-left min-w-0 cursor-pointer"
               >
-                {isRootRoute && (
-                  <div className="md:hidden w-9 h-9 rounded-lg bg-[#92C020] text-[#0E2A47] flex items-center justify-center shrink-0">
-                    <ShieldCheck className="w-5 h-5 stroke-[2.5]" />
-                  </div>
-                )}
+                <img
+                  src="/icon-192.png"
+                  alt="Schivo 360"
+                  className="md:hidden w-10 h-10 rounded-xl object-cover shrink-0 shadow-sm ring-1 ring-white/15"
+                />
                 <div className="min-w-0">
-                  <h1 className="text-sm sm:text-lg font-extrabold tracking-tight text-white leading-tight truncate">
-                    <span className="sm:hidden">Schivo TPM</span>
-                    <span className="hidden sm:inline">Schivo Manufacturing</span>
-                  </h1>
-                  <p className="hidden sm:block text-xs text-[#C2D6E2] font-medium truncate">
-                    Mexico SA de CV • TPM &amp; Gemba
+                  <p className="text-[11px] sm:text-sm font-extrabold tracking-tight text-white leading-tight">
+                    <span className="sm:hidden block truncate">Schivo Manufacturing</span>
+                    <span className="sm:hidden block text-[10px] font-medium text-[#C2D6E2] truncate">
+                      Mexico SA de CV
+                    </span>
+                    <span className="hidden sm:inline truncate">
+                      Schivo Manufacturing Mexico SA de CV
+                    </span>
                   </p>
                 </div>
               </button>

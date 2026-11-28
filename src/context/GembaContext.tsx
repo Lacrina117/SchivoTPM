@@ -380,7 +380,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         initialPullDoneRef.current = true;
         await syncService.emitStatus();
       } catch (err) {
-        console.warn('[Schivo TPM init fallback]', err);
+        console.warn('[Schivo 360 init fallback]', err);
       } finally {
         setIsReady(true);
       }

@@ -87,7 +87,7 @@ function stampPageNumbers(doc: jsPDF): void {
     doc.setFontSize(7.5);
     doc.setTextColor(100, 116, 139);
     doc.text(
-      `Schivo Manufacturing Mexico SA de CV · Documento controlado TPM & Gemba`,
+      `Schivo 360 · Schivo Manufacturing Mexico SA de CV · Documento controlado`,
       14,
       pageH - 7
     );
@@ -127,7 +127,7 @@ function drawFormalHeader(doc: jsPDF, reportTitle: string, subtitle: string): vo
   });
   doc.setFontSize(8);
   doc.text(`Emitido: ${nowStr}`, pageW - 14, 12, { align: 'right' });
-  doc.text('Sistema TPM & Gemba', pageW - 14, 18, { align: 'right' });
+  doc.text('Schivo 360', pageW - 14, 18, { align: 'right' });
 }
 
 /**
@@ -288,7 +288,7 @@ export async function exportAuditRunToPdf(
   }
 
   stampPageNumbers(doc);
-  doc.save(`GembaFlow_Auditoria_${run.assetCode}_${run.id}.pdf`);
+  doc.save(`Schivo360_Auditoria_${run.assetCode}_${run.id}.pdf`);
 }
 
 /**
@@ -388,7 +388,7 @@ export async function exportTicketToPdf(ticket: Finding): Promise<void> {
   }
 
   stampPageNumbers(doc);
-  doc.save(`GembaFlow_Ticket_${ticket.id}_${ticket.assetCode}.pdf`);
+  doc.save(`Schivo360_Ticket_${ticket.id}_${ticket.assetCode}.pdf`);
 }
 
 /**
@@ -452,7 +452,7 @@ export function exportTicketsSummaryToPdf(tickets: Finding[], shiftLabel?: strin
   });
 
   stampPageNumbers(doc);
-  doc.save(`GembaFlow_TarjetasRojas_${new Date().toISOString().slice(0, 10)}.pdf`);
+  doc.save(`Schivo360_TarjetasRojas_${new Date().toISOString().slice(0, 10)}.pdf`);
 }
 
 export function exportAuditsToCsv(runs: AuditRun[]): void {
@@ -502,7 +502,7 @@ export function exportAuditsToCsv(runs: AuditRun[]): void {
   const blob = new Blob(['\uFEFF' + lines.join('\r\n')], {
     type: 'text/csv;charset=utf-8;',
   });
-  triggerDownload(blob, `GembaFlow_Auditorias_${new Date().toISOString().slice(0, 10)}.csv`);
+  triggerDownload(blob, `Schivo360_Auditorias_${new Date().toISOString().slice(0, 10)}.csv`);
 }
 
 export function exportTicketsToCsv(tickets: Finding[]): void {
@@ -554,7 +554,7 @@ export function exportTicketsToCsv(tickets: Finding[]): void {
   const blob = new Blob(['\uFEFF' + lines.join('\r\n')], {
     type: 'text/csv;charset=utf-8;',
   });
-  triggerDownload(blob, `GembaFlow_Tickets_${new Date().toISOString().slice(0, 10)}.csv`);
+  triggerDownload(blob, `Schivo360_Tickets_${new Date().toISOString().slice(0, 10)}.csv`);
 }
 
 export interface SupervisionExportRow {

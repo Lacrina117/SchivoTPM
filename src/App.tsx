@@ -1,10 +1,11 @@
-import React from 'react';
+import React, { useCallback, useState } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { ThemeProvider } from './context/ThemeContext';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { GembaProvider } from './context/GembaContext';
 import { Layout } from './components/Layout';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { SplashScreen } from './components/SplashScreen';
 import { Login } from './pages/Login';
 import { Dashboard } from './pages/Dashboard';
 import { Scan } from './pages/Scan';
@@ -39,8 +40,12 @@ const PlantIncidentReporterGuard: React.FC<{ children: React.ReactNode }> = ({ c
 };
 
 export const App: React.FC = () => {
+  const [showSplash, setShowSplash] = useState(true);
+  const handleSplashFinish = useCallback(() => setShowSplash(false), []);
+
   return (
     <ErrorBoundary>
+      {showSplash && <SplashScreen onFinish={handleSplashFinish} />}
       <ThemeProvider>
         <AuthProvider>
           <GembaProvider>

@@ -60,6 +60,82 @@ html.dark ::-webkit-scrollbar-thumb {
   animation: scanline 2.6s ease-in-out infinite;
 }
 
+/* Schivo 360 startup splash animations */
+@keyframes splashLogoIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.86);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes splashRingPulse {
+  0% {
+    opacity: 0.55;
+    transform: scale(0.88);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.28);
+  }
+}
+
+@keyframes splashSubtitleIn {
+  0% {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes splashBarFill {
+  0% {
+    width: 0%;
+  }
+  100% {
+    width: 100%;
+  }
+}
+
+.splash-logo-in {
+  animation: splashLogoIn 0.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.splash-ring-pulse {
+  animation: splashRingPulse 1.6s cubic-bezier(0.16, 1, 0.3, 1) 0.15s forwards;
+}
+
+.splash-subtitle-in {
+  opacity: 0;
+  animation: splashSubtitleIn 0.5s cubic-bezier(0.16, 1, 0.3, 1) 0.25s forwards;
+}
+
+.splash-bar-fill {
+  width: 0%;
+  animation: splashBarFill 2s cubic-bezier(0.22, 1, 0.36, 1) 0.12s forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .splash-logo-in,
+  .splash-ring-pulse,
+  .splash-subtitle-in,
+  .splash-bar-fill {
+    animation: none;
+    opacity: 1;
+    transform: none;
+    width: 100%;
+  }
+  .splash-ring-pulse {
+    display: none;
+  }
+}
+
 /* html5-qrcode video styling overrides */
 #gembaflow-qr-reader video {
   width: 100% !important;

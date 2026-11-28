@@ -1,7 +1,7 @@
 {
   "name": "gembaflow-tpm",
   "version": "1.0.0",
-  "description": "GembaFlow TPM - PWA Industrial para piso de planta CNC",
+  "description": "Schivo 360 - PWA Industrial para piso de planta (Schivo Manufacturing Mexico SA de CV)",
   "private": true,
   "type": "module",
   "scripts": {

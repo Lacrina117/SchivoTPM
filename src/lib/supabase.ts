@@ -96,14 +96,14 @@ export async function uploadEvidencePhoto(
       });
 
     if (error) {
-      console.warn('[Schivo TPM Storage fallback]', error.message);
+      console.warn('[Schivo 360 Storage fallback]', error.message);
       return dataUrl;
     }
 
     const { data } = supabase.storage.from(EVIDENCE_BUCKET).getPublicUrl(fileName);
     return data?.publicUrl || dataUrl;
   } catch (err) {
-    console.warn('[Schivo TPM Storage fallback]', err);
+    console.warn('[Schivo 360 Storage fallback]', err);
     return dataUrl;
   }
 }
@@ -192,7 +192,7 @@ export const supabaseService = {
       });
 
       if (error) {
-        console.warn('[Schivo TPM audit_runs sync error]', error.message);
+        console.warn('[Schivo 360 audit_runs sync error]', error.message);
         return {
           run: { ...run, answers: uploadedAnswers, synced: false },
           result: { mode: 'supabase', ok: false, error: error.message },
@@ -259,7 +259,7 @@ export const supabaseService = {
       });
 
       if (error) {
-        console.warn('[Schivo TPM tickets sync error]', error.message);
+        console.warn('[Schivo 360 tickets sync error]', error.message);
         return {
           ticket: { ...ticket, photoDataUrl: beforeUrl, afterPhotoDataUrl: afterUrl, synced: false },
           result: { mode: 'supabase', ok: false, error: error.message },
@@ -327,7 +327,7 @@ export const supabaseService = {
       });
 
       if (error) {
-        console.warn('[Schivo TPM plant_incidents sync error]', error.message);
+        console.warn('[Schivo 360 plant_incidents sync error]', error.message);
         return {
           incident: { ...incident, photoDataUrl: uploadedPhotoUrl, synced: false },
           result: { mode: 'supabase', ok: false, error: error.message },
@@ -378,9 +378,9 @@ export const supabaseService = {
     if (!supabase) return;
     try {
       const { error } = await supabase.from('assets').delete().eq('id', assetId);
-      if (error) console.warn('[Schivo TPM deleteAssetRemote]', error.message);
+      if (error) console.warn('[Schivo 360 deleteAssetRemote]', error.message);
     } catch (err) {
-      console.warn('[Schivo TPM deleteAssetRemote]', err);
+      console.warn('[Schivo 360 deleteAssetRemote]', err);
     }
   },
 
@@ -411,9 +411,9 @@ export const supabaseService = {
     if (!supabase) return;
     try {
       const { error } = await supabase.from('templates').delete().eq('id', templateId);
-      if (error) console.warn('[Schivo TPM deleteTemplateRemote]', error.message);
+      if (error) console.warn('[Schivo 360 deleteTemplateRemote]', error.message);
     } catch (err) {
-      console.warn('[Schivo TPM deleteTemplateRemote]', err);
+      console.warn('[Schivo 360 deleteTemplateRemote]', err);
     }
   },
 
@@ -503,9 +503,9 @@ export const supabaseService = {
         .from('profiles')
         .delete()
         .eq('employee_number', employeeNumber);
-      if (error) console.warn('[Schivo TPM deleteProfileRemote]', error.message);
+      if (error) console.warn('[Schivo 360 deleteProfileRemote]', error.message);
     } catch (err) {
-      console.warn('[Schivo TPM deleteProfileRemote]', err);
+      console.warn('[Schivo 360 deleteProfileRemote]', err);
     }
   },
 
@@ -673,7 +673,7 @@ export const supabaseService = {
 
       return { pulled: true, profiles, assets, templates, auditRuns, tickets, plantIncidents };
     } catch (err) {
-      console.warn('[Schivo TPM pullCloudSnapshot fallback]', err);
+      console.warn('[Schivo 360 pullCloudSnapshot fallback]', err);
       return { pulled: false };
     }
   },
@@ -725,7 +725,7 @@ export const supabaseService = {
           }
         }
       } catch (err) {
-        console.warn('[Schivo TPM Auth fallback]', err);
+        console.warn('[Schivo 360 Auth fallback]', err);
       }
     }
 

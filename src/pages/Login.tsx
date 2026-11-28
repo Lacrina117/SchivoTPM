@@ -10,7 +10,6 @@ import {
   KeyRound,
   Keyboard,
   Moon,
-  ShieldCheck,
   Sun,
   UserCheck,
 } from 'lucide-react';
@@ -81,9 +80,11 @@ export const Login: React.FC = () => {
       <header className="bg-[#0E2A47] dark:bg-[#091A2C] text-white border-b border-white/10 dark:border-slate-800 px-4 sm:px-6 py-3.5">
         <div className="max-w-5xl mx-auto flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-[#92C020] text-[#0E2A47] flex items-center justify-center shrink-0">
-              <ShieldCheck className="w-6 h-6 stroke-[2.5]" />
-            </div>
+            <img
+              src="/icon-192.png"
+              alt="Schivo 360"
+              className="w-11 h-11 rounded-xl object-cover shrink-0 shadow-sm ring-1 ring-white/15"
+            />
             <div>
               <p className="text-sm sm:text-base font-extrabold leading-tight">
                 Schivo Manufacturing Mexico SA de CV
@@ -117,14 +118,16 @@ export const Login: React.FC = () => {
           <div className="h-2 bg-[#92C020]" />
 
           {/* Corporate Identity Header */}
-          <div className="px-6 pt-5 pb-4 bg-[#C2D6E2]/55 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700 text-center space-y-1">
-            <div className="w-13 h-13 mx-auto rounded-2xl bg-[#0E2A47] text-white flex items-center justify-center shadow-sm">
-              <ShieldCheck className="w-7 h-7 text-[#92C020]" />
-            </div>
-            <h1 className="text-lg sm:text-xl font-black text-[#0E2A47] dark:text-white tracking-tight pt-1">
+          <div className="px-6 pt-5 pb-4 bg-[#C2D6E2]/55 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700 text-center space-y-1.5">
+            <img
+              src="/icon-192.png"
+              alt="Schivo 360"
+              className="w-16 h-16 mx-auto rounded-2xl object-cover shadow-md ring-1 ring-[#0E2A47]/20"
+            />
+            <h1 className="text-base sm:text-lg font-black text-[#0E2A47] dark:text-white tracking-tight pt-1">
               Schivo Manufacturing Mexico SA de CV
             </h1>
-            <p className="text-xs font-bold text-[#0E2A47]/75 dark:text-slate-300">
+            <p className="text-[11px] font-bold text-[#0E2A47]/75 dark:text-slate-300">
               Control de Acceso por Departamento · Autenticación Segura
             </p>
           </div>
@@ -362,7 +365,7 @@ export const Login: React.FC = () => {
       </main>
 
       <footer className="py-3 text-center text-[11px] font-semibold text-slate-500 dark:text-slate-500">
-        Schivo Manufacturing Mexico SA de CV · Desarrollada por Ing. Jesus Jimenez
+        Schivo 360 · Schivo Manufacturing Mexico SA de CV · Desarrollada por Ing. Jesus Jimenez
       </footer>
     </div>
   );

@@ -23,7 +23,7 @@ export class ErrorBoundary extends React.Component<
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
-    console.error('[Schivo TPM ErrorBoundary]', error, info.componentStack);
+    console.error('[Schivo 360 ErrorBoundary]', error, info.componentStack);
   }
 
   handleReload = () => {
@@ -43,7 +43,7 @@ export class ErrorBoundary extends React.Component<
               </div>
               <div className="space-y-1.5">
                 <h1 className="text-lg font-black text-[#0E2A47] dark:text-white">
-                  Recuperación de Pantalla — Schivo TPM
+                  Recuperación de Pantalla — Schivo 360
                 </h1>
                 <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400">
                   Tus datos guardados en la base de datos y en almacenamiento local están seguros.

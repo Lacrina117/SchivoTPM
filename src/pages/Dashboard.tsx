@@ -289,12 +289,12 @@ export const Dashboard: React.FC = () => {
             <h2 className="text-xl sm:text-2xl font-black text-[#0E2A47] dark:text-slate-100 tracking-tight">
               Hola, {firstName}
             </h2>
-            <p className="text-xs sm:text-sm font-bold text-[#0E2A47]/80 dark:text-slate-300 mt-0.5 flex flex-wrap items-center gap-2">
+            <p className="text-xs sm:text-sm font-bold text-[#0E2A47]/80 dark:text-slate-300 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
               {user && <span className="font-mono">#{user.employeeNumber}</span>}
               <span>•</span>
               <span>{activeShift}</span>
-              <span>•</span>
-              <span>{activePlant}</span>
+              <span className="hidden sm:inline">•</span>
+              <span className="w-full sm:w-auto">{activePlant}</span>
             </p>
           </div>
 
