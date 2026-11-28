@@ -1,0 +1,104 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  html,
+  body {
+    font-family: "Plus Jakarta Sans", "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior-y: contain;
+  }
+
+  button,
+  a,
+  input,
+  select,
+  textarea {
+    touch-action: manipulation;
+  }
+
+  html {
+    background-color: #ECEFF1;
+    color: #0E2A47;
+  }
+
+  html.dark {
+    background-color: #020617;
+    color: #f1f5f9;
+  }
+}
+
+/* Clean industrial scrollbars for light & dark themes */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #94a3b8;
+  border-radius: 9999px;
+}
+html.dark ::-webkit-scrollbar-thumb {
+  background: #334155;
+}
+
+@keyframes scanline {
+  0% {
+    transform: translateY(0%);
+  }
+  50% {
+    transform: translateY(100%);
+  }
+  100% {
+    transform: translateY(0%);
+  }
+}
+
+.animate-scanline {
+  animation: scanline 2.6s ease-in-out infinite;
+}
+
+/* html5-qrcode video styling overrides */
+#gembaflow-qr-reader video {
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: cover !important;
+  border-radius: 0.75rem;
+}
+
+/* Dedicated print layout for Schivo Manufacturing QR Asset Labels */
+@media print {
+  @page {
+    margin: 12mm;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #0E2A47 !important;
+  }
+
+  body * {
+    visibility: hidden;
+  }
+
+  #qr-label-print-area,
+  #qr-label-print-area * {
+    visibility: visible !important;
+  }
+
+  #qr-label-print-area {
+    position: fixed !important;
+    inset: 0 !important;
+    margin: auto !important;
+    width: 98mm !important;
+    height: fit-content !important;
+    background: #ffffff !important;
+    color: #0E2A47 !important;
+    border: 3px solid #0E2A47 !important;
+    box-shadow: none !important;
+    border-radius: 12px !important;
+    padding: 8mm !important;
+  }
+}

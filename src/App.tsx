@@ -1,0 +1,72 @@
+import React from 'react';
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { ThemeProvider } from './context/ThemeContext';
+import { AuthProvider, useAuth } from './context/AuthContext';
+import { GembaProvider } from './context/GembaContext';
+import { Layout } from './components/Layout';
+import { Login } from './pages/Login';
+import { Dashboard } from './pages/Dashboard';
+import { Scan } from './pages/Scan';
+import { AuditExecution } from './pages/AuditExecution';
+import { Tickets } from './pages/Tickets';
+import { Admin } from './pages/Admin';
+import { Supervision } from './pages/Supervision';
+
+const ProtectedLayout: React.FC = () => {
+  const { isAuthenticated } = useAuth();
+  if (!isAuthenticated) {
+    return <Navigate to="/login" replace />;
+  }
+  return <Layout />;
+};
+
+const SupervisorGuard: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { isSupervisor } = useAuth();
+  if (!isSupervisor) {
+    return <Navigate to="/" replace />;
+  }
+  return <>{children}</>;
+};
+
+export const App: React.FC = () => {
+  return (
+    <ThemeProvider>
+      <AuthProvider>
+        <GembaProvider>
+          <BrowserRouter>
+            <Routes>
+              <Route path="/login" element={<Login />} />
+              <Route element={<ProtectedLayout />}>
+                <Route path="/" element={<Dashboard />} />
+                <Route path="/scan" element={<Scan />} />
+                <Route path="/audit/:assetId" element={<AuditExecution />} />
+                <Route path="/audit/:assetId/:templateId" element={<AuditExecution />} />
+                <Route path="/tickets" element={<Tickets />} />
+                <Route path="/findings" element={<Navigate to="/tickets" replace />} />
+                <Route
+                  path="/admin"
+                  element={
+                    <SupervisorGuard>
+                      <Admin />
+                    </SupervisorGuard>
+                  }
+                />
+                <Route
+                  path="/supervision"
+                  element={
+                    <SupervisorGuard>
+                      <Supervision />
+                    </SupervisorGuard>
+                  }
+                />
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Route>
+            </Routes>
+          </BrowserRouter>
+        </GembaProvider>
+      </AuthProvider>
+    </ThemeProvider>
+  );
+};
+
+export default App;

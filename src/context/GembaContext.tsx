@@ -1,0 +1,957 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  Asset,
+  AssetStatus,
+  AuditRun,
+  AuditTemplate,
+  ChecklistItem,
+  Finding,
+  FindingStatus,
+  PlantArea,
+  ShiftName,
+  UserRole,
+  WeeklyCompliancePoint,
+} from '../types';
+import {
+  AUDIT_TEMPLATES,
+  CURRENT_OPERATOR,
+  INITIAL_ASSETS,
+  INITIAL_AUDIT_RUNS,
+  INITIAL_FINDINGS,
+} from '../data/mockData';
+import { PLANT_OFFICIAL_NAME, type UserProfileRecord } from '../data/mockUsers';
+import {
+  ensureDatabaseSeeded,
+  offlineDb,
+  resetOfflineDatabase,
+} from '../lib/offlineDb';
+import { syncService, type SyncStatusSnapshot } from '../lib/syncService';
+import { isSupabaseConfigured, supabaseService } from '../lib/supabase';
+import { getShiftHoursLabel } from '../utils/shiftHandoverCheck';
+import { useAuth } from './AuthContext';
+
+export interface ResolveTicketPayload {
+  rootCause: string;
+  afterPhotoDataUrl: string;
+  resolvedBy?: string;
+}
+
+export interface QuickTicketPayload {
+  assetId: string;
+  category: Finding['category'];
+  itemTitle: string;
+  description: string;
+  severity: Finding['severity'];
+  photoDataUrl?: string;
+}
+
+export interface CreateEmployeePayload {
+  employeeNumber: string;
+  name: string;
+  role: UserRole;
+  title?: string;
+  shift: ShiftName;
+  area?: PlantArea;
+  password?: string;
+}
+
+interface GembaContextValue {
+  isReady: boolean;
+  isSupabaseEnabled: boolean;
+  profiles: UserProfileRecord[];
+  assets: Asset[];
+  templates: AuditTemplate[];
+  findings: Finding[];
+  auditRuns: AuditRun[];
+  weeklyData: WeeklyCompliancePoint[];
+  isOnline: boolean;
+  simulatedOffline: boolean;
+  pendingSyncCount: number;
+  pendingAuditsCount: number;
+  pendingTicketsCount: number;
+  isSyncing: boolean;
+  lastSyncedAt: string;
+  toggleSimulatedOffline: () => void;
+  syncNow: () => Promise<void>;
+  refreshFromCloud: () => Promise<void>;
+  recordAuditRun: (run: Omit<AuditRun, 'id' | 'synced'>) => Promise<{
+    savedRun: AuditRun;
+    createdFindings: Finding[];
+  }>;
+  createQuickTicket: (payload: QuickTicketPayload) => Promise<Finding | null>;
+  updateFindingStatus: (
+    findingId: string,
+    status: FindingStatus,
+    assignedTo?: string
+  ) => Promise<void>;
+  resolveFinding: (
+    findingId: string,
+    payload: ResolveTicketPayload
+  ) => Promise<{ assetRestoredToOperational: boolean }>;
+  updateAssetStatus: (assetId: string, status: AssetStatus) => Promise<void>;
+  addAsset: (
+    input: Pick<Asset, 'code' | 'name' | 'model' | 'area' | 'operator' | 'defaultTemplateId'>
+  ) => Promise<Asset>;
+  deleteAsset: (assetId: string) => Promise<void>;
+  saveMachineChecklist: (assetId: string, items: ChecklistItem[], checklistTitle?: string) => Promise<AuditTemplate | null>;
+  saveTemplate: (template: AuditTemplate) => Promise<void>;
+  deleteTemplate: (templateId: string) => Promise<void>;
+  createEmployeeProfile: (payload: CreateEmployeePayload) => Promise<{ ok: boolean; error?: string; profile?: UserProfileRecord }>;
+  deleteEmployeeProfile: (employeeNumber: string) => Promise<void>;
+  resetDemoData: () => Promise<void>;
+}
+
+const GembaContext = createContext<GembaContextValue | null>(null);
+
+function formatNowTime(): string {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  return `Hoy ${hh}:${mm}`;
+}
+
+function generateShortId(prefix: string, extra = ''): string {
+  const timePart = Date.now().toString(36).toUpperCase().slice(-5);
+  const randPart = Math.floor(100 + Math.random() * 900);
+  return `${prefix}-${timePart}${randPart}${extra}`;
+}
+
+function getAuditRunSortTime(run: AuditRun): number {
+  const iso = run.createdAtIso ?? run.answers?.[0]?.answeredAt;
+  if (iso) {
+    const parsed = Date.parse(iso);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  return 0;
+}
+
+function getFindingSortTime(finding: Finding): number {
+  if (finding.createdAtIso) {
+    const parsed = Date.parse(finding.createdAtIso);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  return 0;
+}
+
+export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { user, syncActiveUserProfile } = useAuth();
+  const [isReady, setIsReady] = useState(false);
+  const lastPulledUserEmpRef = useRef<string | null>(null);
+  const initialPullDoneRef = useRef(false);
+  const [profiles, setProfiles] = useState<UserProfileRecord[]>([]);
+  const [assets, setAssets] = useState<Asset[]>(INITIAL_ASSETS);
+  const [templates, setTemplates] = useState<AuditTemplate[]>(AUDIT_TEMPLATES);
+  const [findings, setFindings] = useState<Finding[]>(INITIAL_FINDINGS);
+  const [auditRuns, setAuditRuns] = useState<AuditRun[]>(INITIAL_AUDIT_RUNS);
+  const [simulatedOffline, setSimulatedOffline] = useState<boolean>(false);
+  const [browserOnline, setBrowserOnline] = useState<boolean>(
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [syncSnapshot, setSyncSnapshot] = useState<SyncStatusSnapshot>({
+    pendingAuditsCount: 0,
+    pendingTicketsCount: 0,
+    totalPendingCount: 0,
+    isSyncing: false,
+    lastSyncedAt: 'Hace un momento',
+    lastSyncSummary: null,
+    backendMode: isSupabaseConfigured ? 'supabase' : 'local-fallback',
+  });
+
+  const isOnline = browserOnline && !simulatedOffline;
+
+  const refreshFromDb = useCallback(async () => {
+    const [dbProfiles, dbAssets, dbTemplates, dbFindings, dbRuns] = await Promise.all([
+      offlineDb.profiles.toArray(),
+      offlineDb.assets.toArray(),
+      offlineDb.templates.toArray(),
+      offlineDb.tickets.toArray(),
+      offlineDb.auditHistory.toArray(),
+    ]);
+
+    const normalizedFindings = dbFindings.map((f) =>
+      (f.status as string) === 'Cerrado' ? { ...f, status: 'Resuelto' as FindingStatus } : f
+    );
+
+    setProfiles(
+      [...dbProfiles].sort((a, b) => a.employeeNumber.localeCompare(b.employeeNumber, 'es', { numeric: true }))
+    );
+    setAssets(dbAssets);
+    setTemplates(dbTemplates);
+    setFindings(
+      [...normalizedFindings].sort((a, b) => {
+        const diff = getFindingSortTime(b) - getFindingSortTime(a);
+        return diff !== 0 ? diff : b.id.localeCompare(a.id);
+      })
+    );
+    setAuditRuns(
+      [...dbRuns].sort((a, b) => {
+        const diff = getAuditRunSortTime(b) - getAuditRunSortTime(a);
+        return diff !== 0 ? diff : b.id.localeCompare(a.id);
+      })
+    );
+  }, []);
+
+  const refreshFromCloud = useCallback(async () => {
+    if (!syncService.isEffectivelyOnline() || !isSupabaseConfigured) {
+      await refreshFromDb();
+      return;
+    }
+
+    const cloud = await supabaseService.pullCloudSnapshot();
+    if (!cloud.pulled) return;
+
+    await offlineDb.transaction(
+      'rw',
+      [
+        offlineDb.profiles,
+        offlineDb.assets,
+        offlineDb.templates,
+        offlineDb.auditHistory,
+        offlineDb.tickets,
+        offlineDb.pendingAudits,
+        offlineDb.pendingTickets,
+      ],
+      async () => {
+        if (cloud.profiles) {
+          await offlineDb.profiles.clear();
+          if (cloud.profiles.length > 0) {
+            await offlineDb.profiles.bulkPut(cloud.profiles);
+          }
+        }
+        if (cloud.assets) {
+          await offlineDb.assets.clear();
+          if (cloud.assets.length > 0) {
+            await offlineDb.assets.bulkPut(cloud.assets);
+          }
+        }
+        if (cloud.templates) {
+          await offlineDb.templates.clear();
+          if (cloud.templates.length > 0) {
+            await offlineDb.templates.bulkPut(cloud.templates);
+          }
+        }
+        if (cloud.auditRuns) {
+          const pendingRunIds = new Set(
+            (await offlineDb.pendingAudits.toArray()).map((p) => p.id)
+          );
+          const localPendingRuns = (await offlineDb.auditHistory.toArray()).filter((r) =>
+            pendingRunIds.has(r.id)
+          );
+          await offlineDb.auditHistory.clear();
+          if (cloud.auditRuns.length > 0) {
+            await offlineDb.auditHistory.bulkPut(cloud.auditRuns);
+          }
+          if (localPendingRuns.length > 0) {
+            await offlineDb.auditHistory.bulkPut(localPendingRuns);
+          }
+        }
+        if (cloud.tickets) {
+          const pendingTicketIds = new Set(
+            (await offlineDb.pendingTickets.toArray()).map((p) => p.id)
+          );
+          const localPendingTickets = (await offlineDb.tickets.toArray()).filter((t) =>
+            pendingTicketIds.has(t.id)
+          );
+          await offlineDb.tickets.clear();
+          if (cloud.tickets.length > 0) {
+            await offlineDb.tickets.bulkPut(cloud.tickets);
+          }
+          if (localPendingTickets.length > 0) {
+            await offlineDb.tickets.bulkPut(localPendingTickets);
+          }
+        }
+      }
+    );
+
+    await refreshFromDb();
+    syncService.markCloudSynced();
+  }, [refreshFromDb]);
+
+  useEffect(() => {
+    syncService.startAutoSync();
+
+    const unsubscribe = syncService.subscribe((snapshot) => {
+      setSyncSnapshot(snapshot);
+      if (!snapshot.isSyncing) {
+        void refreshFromDb();
+      }
+    });
+
+    const init = async () => {
+      try {
+        await ensureDatabaseSeeded();
+        await refreshFromDb();
+        await refreshFromCloud();
+        initialPullDoneRef.current = true;
+        await syncService.emitStatus();
+      } catch (err) {
+        console.warn('[Schivo TPM init fallback]', err);
+      } finally {
+        setIsReady(true);
+      }
+    };
+
+    void init();
+
+    const handleOnline = () => setBrowserOnline(true);
+    const handleOffline = () => setBrowserOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    return () => {
+      unsubscribe();
+      syncService.stopAutoSync();
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [refreshFromDb, refreshFromCloud]);
+
+  // Pull fresh cloud data when switching accounts (skip duplicate pull right after initial boot)
+  useEffect(() => {
+    if (!user || !isReady) return;
+    if (lastPulledUserEmpRef.current === null && initialPullDoneRef.current) {
+      lastPulledUserEmpRef.current = user.employeeNumber;
+      return;
+    }
+    if (lastPulledUserEmpRef.current !== user.employeeNumber) {
+      lastPulledUserEmpRef.current = user.employeeNumber;
+      void refreshFromCloud();
+    }
+  }, [user, isReady, refreshFromCloud]);
+
+  // Keep active user session metadata aligned with latest cloud profiles
+  useEffect(() => {
+    if (!user || profiles.length === 0) return;
+    const latest = profiles.find((p) => p.employeeNumber === user.employeeNumber);
+    if (latest) {
+      const { password: _pwd, active: _act, ...safeUser } = latest;
+      syncActiveUserProfile(safeUser);
+    }
+  }, [profiles, user, syncActiveUserProfile]);
+
+  const toggleSimulatedOffline = () => {
+    setSimulatedOffline((prev) => {
+      const next = !prev;
+      syncService.setSimulatedOffline(next);
+      return next;
+    });
+  };
+
+  const syncNow = async () => {
+    await syncService.syncPendingQueue('manual');
+    await refreshFromCloud();
+  };
+
+  const recordAuditRun: GembaContextValue['recordAuditRun'] = async (runInput) => {
+    const runId = generateShortId('AUD');
+    const nowLabel = formatNowTime();
+    const nowIso = new Date().toISOString();
+    const savedRun: AuditRun = {
+      ...runInput,
+      id: runId,
+      createdAtIso: nowIso,
+      synced: false,
+    };
+
+    const template = templates.find((t) => t.id === runInput.templateId);
+    const createdFindings: Finding[] = [];
+
+    let hasCritical = false;
+    let hasMedium = false;
+
+    runInput.answers.forEach((ans, idx) => {
+      if (ans.status === 'NO_CUMPLE') {
+        const item = template?.items.find((i) => i.id === ans.itemId);
+        const sev = ans.severity ?? 'Media';
+        if (sev === 'Critica') hasCritical = true;
+        if (sev === 'Media') hasMedium = true;
+
+        createdFindings.push({
+          id: generateShortId('HAL', String(idx)),
+          auditRunId: runId,
+          assetId: runInput.assetId,
+          assetCode: runInput.assetCode,
+          assetName: runInput.assetName,
+          area: runInput.area,
+          category: runInput.category,
+          itemTitle: item?.title ?? `Punto #${idx + 1}`,
+          description:
+            ans.comment?.trim() || 'Desviación detectada durante recorrido en planta.',
+          severity: sev,
+          status: 'Abierto',
+          photoDataUrl: ans.photoDataUrl,
+          reportedBy: user ? `${user.name} (#${user.employeeNumber})` : CURRENT_OPERATOR.name,
+          createdAt: nowLabel,
+          createdAtIso: nowIso,
+          responseMinutes: sev === 'Critica' ? 5 : 12,
+          assignedTo: sev === 'Critica' ? 'Mantenimiento Urgente' : 'Pendiente asignar',
+          synced: false,
+        });
+      }
+    });
+
+    let updatedAssetForSync: Asset | null = null;
+
+    await offlineDb.transaction(
+      'rw',
+      [
+        offlineDb.auditHistory,
+        offlineDb.pendingAudits,
+        offlineDb.tickets,
+        offlineDb.pendingTickets,
+        offlineDb.assets,
+      ],
+      async () => {
+        await offlineDb.auditHistory.put(savedRun);
+        await offlineDb.pendingAudits.put({
+          id: savedRun.id,
+          assetId: savedRun.assetId,
+          templateId: savedRun.templateId,
+          createdAt: nowLabel,
+          payload: savedRun,
+        });
+
+        for (const ticket of createdFindings) {
+          await offlineDb.tickets.put(ticket);
+          await offlineDb.pendingTickets.put({
+            id: ticket.id,
+            assetId: ticket.assetId,
+            severity: ticket.severity,
+            createdAt: nowLabel,
+            payload: ticket,
+          });
+        }
+
+        const existingAsset = await offlineDb.assets.get(runInput.assetId);
+        if (existingAsset) {
+          let nextStatus: AssetStatus = 'Operativa';
+          if (hasCritical) nextStatus = 'Con Falla';
+          else if (hasMedium || runInput.noCumpleCount > 0) nextStatus = 'Advertencia';
+
+          updatedAssetForSync = {
+            ...existingAsset,
+            status: nextStatus,
+            lastAuditAt: nowLabel,
+            lastCompliance: runInput.score,
+            operator: user ? `${user.name} (#${user.employeeNumber})` : existingAsset.operator,
+          };
+          await offlineDb.assets.put(updatedAssetForSync);
+        }
+      }
+    );
+
+    await refreshFromDb();
+    await syncService.emitStatus();
+
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      if (updatedAssetForSync) {
+        await supabaseService.syncAsset(updatedAssetForSync);
+      }
+      await refreshFromDb();
+      const updatedRun = (await offlineDb.auditHistory.get(savedRun.id)) ?? savedRun;
+      return { savedRun: updatedRun, createdFindings };
+    }
+
+    return { savedRun, createdFindings };
+  };
+
+  const createQuickTicket: GembaContextValue['createQuickTicket'] = async (payload) => {
+    const asset = await offlineDb.assets.get(payload.assetId);
+    if (!asset) return null;
+
+    const nowLabel = formatNowTime();
+    const nowIso = new Date().toISOString();
+    const ticket: Finding = {
+      id: generateShortId('AND'),
+      assetId: asset.id,
+      assetCode: asset.code,
+      assetName: asset.name,
+      area: asset.area,
+      category: payload.category,
+      itemTitle: payload.itemTitle,
+      description: payload.description.trim(),
+      severity: payload.severity,
+      status: 'Abierto',
+      photoDataUrl: payload.photoDataUrl,
+      reportedBy: user ? `${user.name} (#${user.employeeNumber})` : CURRENT_OPERATOR.name,
+      createdAt: nowLabel,
+      createdAtIso: nowIso,
+      responseMinutes: payload.severity === 'Critica' ? 4 : 10,
+      assignedTo:
+        payload.severity === 'Critica' ? 'Mantenimiento Urgente' : 'Equipo de Soporte',
+      synced: false,
+    };
+
+    let updatedAsset: Asset | null = null;
+
+    await offlineDb.transaction(
+      'rw',
+      [offlineDb.tickets, offlineDb.pendingTickets, offlineDb.assets],
+      async () => {
+        await offlineDb.tickets.put(ticket);
+        await offlineDb.pendingTickets.put({
+          id: ticket.id,
+          assetId: ticket.assetId,
+          severity: ticket.severity,
+          createdAt: nowLabel,
+          payload: ticket,
+        });
+
+        if (payload.severity === 'Critica') {
+          updatedAsset = { ...asset, status: 'Con Falla' };
+          await offlineDb.assets.put(updatedAsset);
+        } else if (asset.status === 'Operativa') {
+          updatedAsset = { ...asset, status: 'Advertencia' };
+          await offlineDb.assets.put(updatedAsset);
+        }
+      }
+    );
+
+    await refreshFromDb();
+    await syncService.emitStatus();
+
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      if (updatedAsset) {
+        await supabaseService.syncAsset(updatedAsset);
+      }
+      await refreshFromDb();
+    }
+
+    return ticket;
+  };
+
+  const updateFindingStatus = async (
+    findingId: string,
+    status: FindingStatus,
+    assignedTo?: string
+  ) => {
+    const existing = await offlineDb.tickets.get(findingId);
+    if (!existing) return;
+
+    const updated: Finding = {
+      ...existing,
+      status,
+      assignedTo: assignedTo ?? existing.assignedTo,
+      synced: false,
+    };
+
+    await offlineDb.transaction('rw', [offlineDb.tickets, offlineDb.pendingTickets], async () => {
+      await offlineDb.tickets.put(updated);
+      await offlineDb.pendingTickets.put({
+        id: updated.id,
+        assetId: updated.assetId,
+        severity: updated.severity,
+        createdAt: updated.createdAt,
+        payload: updated,
+      });
+    });
+
+    await refreshFromDb();
+    await syncService.emitStatus();
+
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
+    }
+  };
+
+  const resolveFinding: GembaContextValue['resolveFinding'] = async (findingId, payload) => {
+    const existing = await offlineDb.tickets.get(findingId);
+    if (!existing) return { assetRestoredToOperational: false };
+
+    const nowLabel = formatNowTime();
+    const resolvedTicket: Finding = {
+      ...existing,
+      status: 'Resuelto',
+      rootCause: payload.rootCause.trim(),
+      afterPhotoDataUrl: payload.afterPhotoDataUrl,
+      resolvedAt: nowLabel,
+      resolvedBy:
+        payload.resolvedBy ??
+        (user ? `${user.name} (#${user.employeeNumber})` : 'Mantenimiento'),
+      assignedTo:
+        existing.assignedTo && existing.assignedTo !== 'Pendiente asignar'
+          ? existing.assignedTo
+          : 'Mantenimiento',
+      synced: false,
+    };
+
+    let assetRestoredToOperational = false;
+    let updatedAsset: Asset | null = null;
+
+    await offlineDb.transaction(
+      'rw',
+      [offlineDb.tickets, offlineDb.pendingTickets, offlineDb.assets],
+      async () => {
+        await offlineDb.tickets.put(resolvedTicket);
+        await offlineDb.pendingTickets.put({
+          id: resolvedTicket.id,
+          assetId: resolvedTicket.assetId,
+          severity: resolvedTicket.severity,
+          createdAt: resolvedTicket.createdAt,
+          payload: resolvedTicket,
+        });
+
+        const assetTickets = await offlineDb.tickets
+          .where('assetId')
+          .equals(resolvedTicket.assetId)
+          .toArray();
+
+        const otherOpenTickets = assetTickets.filter(
+          (t) =>
+            t.id !== resolvedTicket.id &&
+            t.status !== 'Resuelto' &&
+            (t.status as string) !== 'Cerrado'
+        );
+        const hasOtherOpenCritical = otherOpenTickets.some((t) => t.severity === 'Critica');
+        const hasOtherOpenNonCritical = otherOpenTickets.some((t) => t.severity !== 'Critica');
+
+        const asset = await offlineDb.assets.get(resolvedTicket.assetId);
+        if (asset && !hasOtherOpenCritical) {
+          const nextStatus: AssetStatus = hasOtherOpenNonCritical ? 'Advertencia' : 'Operativa';
+          if (asset.status !== nextStatus) {
+            updatedAsset = { ...asset, status: nextStatus };
+            await offlineDb.assets.put(updatedAsset);
+            assetRestoredToOperational = nextStatus === 'Operativa';
+          }
+        }
+      }
+    );
+
+    await refreshFromDb();
+    await syncService.emitStatus();
+
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      if (updatedAsset) {
+        await supabaseService.syncAsset(updatedAsset);
+      }
+      await refreshFromDb();
+    }
+
+    return { assetRestoredToOperational };
+  };
+
+  const updateAssetStatus = async (assetId: string, status: AssetStatus) => {
+    await offlineDb.assets.update(assetId, { status });
+    const updated = await offlineDb.assets.get(assetId);
+    if (updated && syncService.isEffectivelyOnline()) {
+      await supabaseService.syncAsset(updated);
+    }
+    await refreshFromDb();
+  };
+
+  const addAsset: GembaContextValue['addAsset'] = async (input) => {
+    const normalizedCode = input.code.trim().toUpperCase();
+    const slug = normalizedCode
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    const id = slug || `asset-${Date.now()}`;
+    const newAsset: Asset = {
+      id,
+      code: normalizedCode,
+      name: input.name.trim(),
+      model: input.model.trim() || 'Equipo Industrial CNC',
+      area: input.area,
+      status: 'Operativa',
+      lastAuditAt: 'Sin recorrido',
+      lastCompliance: 100,
+      defaultTemplateId: input.defaultTemplateId || `machine-tpl-${id}`,
+      operator: input.operator.trim() || 'Por asignar',
+    };
+    await offlineDb.assets.put(newAsset);
+    if (syncService.isEffectivelyOnline()) {
+      await supabaseService.syncAsset(newAsset);
+    }
+    await refreshFromDb();
+    return newAsset;
+  };
+
+  const deleteAsset = async (assetId: string) => {
+    const dedicatedTplId = `machine-tpl-${assetId}`;
+    await offlineDb.transaction('rw', [offlineDb.assets, offlineDb.templates], async () => {
+      await offlineDb.assets.delete(assetId);
+      await offlineDb.templates.delete(dedicatedTplId);
+    });
+    if (syncService.isEffectivelyOnline()) {
+      await Promise.all([
+        supabaseService.deleteAssetRemote(assetId),
+        supabaseService.deleteTemplateRemote(dedicatedTplId),
+      ]);
+    }
+    await refreshFromDb();
+  };
+
+  /**
+   * Saves a dedicated per-machine TPM/5S checklist (e.g., GROB 1 -> Aceite del spindle,
+   * Papel de la rebaba, Carritos de la rebaba) and links it directly as the machine's
+   * default checklist so machinists immediately see those exact steps upon scanning QR.
+   */
+  const saveMachineChecklist: GembaContextValue['saveMachineChecklist'] = async (
+    assetId,
+    items,
+    checklistTitle
+  ) => {
+    const asset = await offlineDb.assets.get(assetId);
+    if (!asset) return null;
+
+    const templateId = `machine-tpl-${asset.id}`;
+    const machineTemplate: AuditTemplate = {
+      id: templateId,
+      name: checklistTitle?.trim() || `TPM / 5S — ${asset.name} (${asset.code})`,
+      category: 'TPM',
+      estimatedMinutes: Math.max(2, Math.ceil(items.length * 0.7)),
+      frequency: 'Cada Turno',
+      applicableAreas: [asset.area],
+      items: items.map((it, idx) => ({
+        ...it,
+        order: idx + 1,
+      })),
+    };
+
+    const updatedAsset: Asset = {
+      ...asset,
+      defaultTemplateId: templateId,
+    };
+
+    await offlineDb.transaction('rw', [offlineDb.templates, offlineDb.assets], async () => {
+      await offlineDb.templates.put(machineTemplate);
+      await offlineDb.assets.put(updatedAsset);
+    });
+
+    if (syncService.isEffectivelyOnline()) {
+      await Promise.all([
+        supabaseService.syncTemplate(machineTemplate),
+        supabaseService.syncAsset(updatedAsset),
+      ]);
+    }
+
+    await refreshFromDb();
+    return machineTemplate;
+  };
+
+  const saveTemplate = async (template: AuditTemplate) => {
+    const normalized: AuditTemplate = {
+      ...template,
+      items: template.items.map((item, idx) => ({
+        ...item,
+        order: idx + 1,
+      })),
+    };
+    await offlineDb.templates.put(normalized);
+    if (syncService.isEffectivelyOnline()) {
+      await supabaseService.syncTemplate(normalized);
+    }
+    await refreshFromDb();
+  };
+
+  const deleteTemplate = async (templateId: string) => {
+    const affectedAssets: Asset[] = [];
+    await offlineDb.transaction('rw', [offlineDb.templates, offlineDb.assets], async () => {
+      await offlineDb.templates.delete(templateId);
+      const allAssets = await offlineDb.assets.toArray();
+      for (const a of allAssets) {
+        if (a.defaultTemplateId === templateId) {
+          const updated = { ...a, defaultTemplateId: '' };
+          await offlineDb.assets.put(updated);
+          affectedAssets.push(updated);
+        }
+      }
+    });
+    if (syncService.isEffectivelyOnline()) {
+      await Promise.all([
+        supabaseService.deleteTemplateRemote(templateId),
+        ...affectedAssets.map((a) => supabaseService.syncAsset(a)),
+      ]);
+    }
+    await refreshFromDb();
+  };
+
+  const createEmployeeProfile: GembaContextValue['createEmployeeProfile'] = async (payload) => {
+    const cleanEmp = payload.employeeNumber.trim().replace(/^#/, '');
+    if (!cleanEmp || !payload.name.trim()) {
+      return { ok: false, error: 'Ingresa el número de empleado y nombre completo.' };
+    }
+    if ((payload.role === 'supervisor' || payload.role === 'admin') && !payload.password?.trim()) {
+      return { ok: false, error: 'Los supervisores / líderes requieren una contraseña.' };
+    }
+
+    const existing = await offlineDb.profiles.get(cleanEmp);
+    if (existing) {
+      return { ok: false, error: `Ya existe un empleado registrado con el número #${cleanEmp}.` };
+    }
+
+    const record: UserProfileRecord = {
+      id: `usr-${cleanEmp}`,
+      employeeNumber: cleanEmp,
+      name: payload.name.trim(),
+      role: payload.role,
+      title:
+        payload.title?.trim() ||
+        (payload.role === 'maquinista' ? 'Maquinista CNC' : 'Supervisor / Líder'),
+      shift: payload.shift,
+      shiftHours: getShiftHoursLabel(payload.shift),
+      area: payload.area,
+      plant: PLANT_OFFICIAL_NAME,
+      password: payload.role === 'maquinista' ? undefined : payload.password?.trim(),
+      active: true,
+    };
+
+    await offlineDb.profiles.put(record);
+    if (syncService.isEffectivelyOnline()) {
+      const syncRes = await supabaseService.upsertProfile(record);
+      if (!syncRes.ok) {
+        await offlineDb.profiles.delete(cleanEmp);
+        await refreshFromDb();
+        return {
+          ok: false,
+          error: `No se pudo guardar en Supabase: ${syncRes.error ?? 'Error de conexión'}`,
+        };
+      }
+    }
+    await refreshFromDb();
+    return { ok: true, profile: record };
+  };
+
+  const deleteEmployeeProfile = async (employeeNumber: string) => {
+    await offlineDb.profiles.delete(employeeNumber);
+    if (syncService.isEffectivelyOnline()) {
+      await supabaseService.deleteProfileRemote(employeeNumber);
+    }
+    await refreshFromDb();
+  };
+
+  const resetDemoData = async () => {
+    setSimulatedOffline(false);
+    syncService.setSimulatedOffline(false);
+    await resetOfflineDatabase();
+    await refreshFromDb();
+    await syncService.emitStatus();
+  };
+
+  const weeklyData = useMemo<WeeklyCompliancePoint[]>(() => {
+    if (assets.length === 0 && auditRuns.length === 0) return [];
+
+    // Group real audit runs from the last 7 days by day label when timestamps exist
+    const now = new Date();
+    const days: { key: string; label: string }[] = [];
+    for (let offset = 6; offset >= 0; offset -= 1) {
+      const d = new Date(now);
+      d.setDate(now.getDate() - offset);
+      const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+      const label =
+        offset === 0
+          ? 'Hoy'
+          : d.toLocaleDateString('es-MX', { weekday: 'short', day: 'numeric' });
+      days.push({ key, label });
+    }
+
+    const runsByDayArea = new Map<string, number[]>();
+    auditRuns.forEach((run) => {
+      const iso = run.createdAtIso ?? run.answers?.[0]?.answeredAt;
+      let dayKey = days[days.length - 1].key;
+      if (iso) {
+        const parsed = new Date(iso);
+        if (!Number.isNaN(parsed.getTime())) {
+          dayKey = `${parsed.getFullYear()}-${parsed.getMonth()}-${parsed.getDate()}`;
+        }
+      }
+      const mapKey = `${dayKey}|${run.area}`;
+      const list = runsByDayArea.get(mapKey) ?? [];
+      list.push(run.score);
+      runsByDayArea.set(mapKey, list);
+    });
+
+    const avgOrZero = (dayKey: string, area: PlantArea) => {
+      const scores = runsByDayArea.get(`${dayKey}|${area}`);
+      if (!scores || scores.length === 0) return 0;
+      return Math.round(scores.reduce((acc, s) => acc + s, 0) / scores.length);
+    };
+
+    const pointsWithData = days
+      .map(({ key, label }) => ({
+        day: label,
+        'Tornos CNC': avgOrZero(key, 'Tornos CNC'),
+        'Centros de Maquinado': avgOrZero(key, 'Centros de Maquinado'),
+        Ensamble: avgOrZero(key, 'Ensamble'),
+      }))
+      .filter(
+        (p) =>
+          p['Tornos CNC'] > 0 || p['Centros de Maquinado'] > 0 || p.Ensamble > 0
+      );
+
+    if (pointsWithData.length > 0) return pointsWithData;
+
+    const computeAreaAvg = (area: Asset['area']) => {
+      const areaAssets = assets.filter((a) => a.area === area && a.lastAuditAt !== 'Sin recorrido');
+      if (areaAssets.length === 0) return 0;
+      return Math.round(
+        areaAssets.reduce((acc, item) => acc + item.lastCompliance, 0) / areaAssets.length
+      );
+    };
+
+    const todayPoint: WeeklyCompliancePoint = {
+      day: 'Hoy',
+      'Tornos CNC': computeAreaAvg('Tornos CNC'),
+      'Centros de Maquinado': computeAreaAvg('Centros de Maquinado'),
+      Ensamble: computeAreaAvg('Ensamble'),
+    };
+
+    return todayPoint['Tornos CNC'] > 0 ||
+      todayPoint['Centros de Maquinado'] > 0 ||
+      todayPoint.Ensamble > 0
+      ? [todayPoint]
+      : [];
+  }, [assets, auditRuns]);
+
+  return (
+    <GembaContext.Provider
+      value={{
+        isReady,
+        isSupabaseEnabled: isSupabaseConfigured,
+        profiles,
+        assets,
+        templates,
+        findings,
+        auditRuns,
+        weeklyData,
+        isOnline,
+        simulatedOffline,
+        pendingSyncCount: syncSnapshot.totalPendingCount,
+        pendingAuditsCount: syncSnapshot.pendingAuditsCount,
+        pendingTicketsCount: syncSnapshot.pendingTicketsCount,
+        isSyncing: syncSnapshot.isSyncing,
+        lastSyncedAt: syncSnapshot.lastSyncedAt,
+        toggleSimulatedOffline,
+        syncNow,
+        refreshFromCloud,
+        recordAuditRun,
+        createQuickTicket,
+        updateFindingStatus,
+        resolveFinding,
+        updateAssetStatus,
+        addAsset,
+        deleteAsset,
+        saveMachineChecklist,
+        saveTemplate,
+        deleteTemplate,
+        createEmployeeProfile,
+        deleteEmployeeProfile,
+        resetDemoData,
+      }}
+    >
+      {children}
+    </GembaContext.Provider>
+  );
+};
+
+export function useGemba(): GembaContextValue {
+  const ctx = useContext(GembaContext);
+  if (!ctx) {
+    throw new Error('useGemba debe utilizarse dentro de GembaProvider');
+  }
+  return ctx;
+}
