@@ -49,9 +49,10 @@ import {
 } from '../utils/reportExporter';
 import {
   evaluatePreviousShiftHandover,
+  hasNextShiftEntered,
   isRunInCurrentShift,
-  isRunToday,
   isRunWithinDays,
+  markNextShiftEntered,
 } from '../utils/shiftHandoverCheck';
 import {
   DEPARTMENTS,
@@ -240,6 +241,18 @@ export const Supervision: React.FC = () => {
     [deptAssets, deptAuditRuns]
   );
 
+  // Alerts only activate once someone from the incoming/next shift has entered the app
+  const nextShiftActive = useMemo(
+    () => hasNextShiftEntered(handoverReport.windowInfo, deptAuditRuns, user),
+    [handoverReport.windowInfo, deptAuditRuns, user]
+  );
+
+  useEffect(() => {
+    if (user && user.shift === handoverReport.windowInfo.currentShift) {
+      markNextShiftEntered(handoverReport.windowInfo, user);
+    }
+  }, [handoverReport.windowInfo, user]);
+
   const [followUps, setFollowUps] = useState<Record<string, FollowUpLog>>(loadFollowUps);
   const [activeAlertAsset, setActiveAlertAsset] = useState<{
     asset: Asset;
@@ -260,49 +273,51 @@ export const Supervision: React.FC = () => {
 
     return deptAssets.map((asset) => {
       const handoverOmission = handoverReport.omissions.find((o) => o.assetId === asset.id);
-      const latestRunToday = deptAuditRuns.find(
-        (r) => r.assetId === asset.id && (isRunInCurrentShift(r) || isRunToday(r))
+      const latestRunCurrentShift = deptAuditRuns.find(
+        (r) => r.assetId === asset.id && isRunInCurrentShift(r)
       );
-      const hasCompletedToday = Boolean(latestRunToday);
+      const hasCompletedCurrentShift = Boolean(latestRunCurrentShift);
 
       const openAssetFindings = deptFindings.filter(
         (f) => f.assetId === asset.id && f.status !== 'Resuelto'
       );
 
       let tpmState: SupervisionExportRow['tpmState'] = 'Completado';
-      if (!hasCompletedToday || (inspectingPreviousShift && Boolean(handoverOmission))) {
+      if (nextShiftActive && Boolean(handoverOmission) && (!hasCompletedCurrentShift || inspectingPreviousShift)) {
+        // Omission alert ONLY triggers once someone from the next shift has entered and previous shift missed TPM
         tpmState = 'NO REALIZADO';
+      } else if (!hasCompletedCurrentShift) {
+        // Current shift is still in progress or next shift hasn't entered yet -> calm Pending state
+        tpmState = 'Pendiente';
       } else if (
         asset.status !== 'Operativa' ||
         openAssetFindings.length > 0 ||
-        (latestRunToday && latestRunToday.noCumpleCount > 0)
+        (latestRunCurrentShift && latestRunCurrentShift.noCumpleCount > 0)
       ) {
         tpmState = 'Con Hallazgos';
       }
 
       const detectedShift: ShiftName =
-        inspectingPreviousShift && handoverOmission
+        tpmState === 'NO REALIZADO'
           ? handoverReport.windowInfo.previousShift
-          : latestRunToday?.shift?.includes('Noche')
+          : latestRunCurrentShift?.shift?.includes('Noche')
             ? 'Turno Noche'
-            : handoverOmission && !hasCompletedToday
-              ? handoverReport.windowInfo.previousShift
-              : user?.shift ?? 'Turno Día';
+            : handoverReport.windowInfo.currentShift;
 
       const responsibleName =
-        latestRunToday?.operatorName ??
+        latestRunCurrentShift?.operatorName ??
         handoverOmission?.responsibleName ??
         (asset.operator && asset.operator !== 'Por asignar' && asset.operator !== 'Sin asignar'
           ? asset.operator
           : 'Sin registro de operador');
       const employeeNumber =
-        latestRunToday?.operatorEmployeeNumber ?? handoverOmission?.employeeNumber ?? '—';
-      const deliveryTime = latestRunToday
-        ? latestRunToday.completedAt
+        latestRunCurrentShift?.operatorEmployeeNumber ?? handoverOmission?.employeeNumber ?? '—';
+      const deliveryTime = latestRunCurrentShift
+        ? latestRunCurrentShift.completedAt
         : 'Sin registro en turno';
 
-      const baseCompliance = hasCompletedToday
-        ? latestRunToday?.score ?? asset.lastCompliance
+      const baseCompliance = hasCompletedCurrentShift
+        ? latestRunCurrentShift?.score ?? asset.lastCompliance
         : 0;
       const runsWeekly = deptAuditRuns.filter(
         (r) => r.assetId === asset.id && isRunWithinDays(r, 7)
@@ -311,9 +326,11 @@ export const Supervision: React.FC = () => {
         (r) => r.assetId === asset.id && isRunWithinDays(r, 30)
       );
       let compliancePercent = baseCompliance;
-      let periodDetail = hasCompletedToday
+      let periodDetail = hasCompletedCurrentShift
         ? `Entregado (${openAssetFindings.length} hallazgo(s))`
-        : 'Pendiente de realizar en turno';
+        : nextShiftActive && handoverOmission
+          ? `Omitido en ${handoverReport.windowInfo.previousShift}`
+          : `En curso (${handoverReport.windowInfo.currentShift})`;
 
       if (period === 'Semanal') {
         compliancePercent =
@@ -341,8 +358,12 @@ export const Supervision: React.FC = () => {
         tpmState === 'NO REALIZADO'
           ? missingTags.length > 0
             ? `${missingTags.join(' · ')} (${handoverReport.windowInfo.previousShiftLabel})`
-            : 'Sin TPM registrado en el turno actual'
-          : undefined;
+            : `Sin TPM registrado en ${handoverReport.windowInfo.previousShift}`
+          : tpmState === 'Pendiente'
+            ? nextShiftActive
+              ? `Turno actual en curso (${handoverReport.windowInfo.currentShift})`
+              : `En espera de ingreso de ${handoverReport.windowInfo.currentShift}`
+            : undefined;
 
       return {
         asset,
@@ -366,8 +387,8 @@ export const Supervision: React.FC = () => {
     deptAuditRuns,
     deptFindings,
     period,
-    user,
     handoverReport,
+    nextShiftActive,
     shiftFilter,
     onlyMissedFilter,
   ]);
@@ -859,7 +880,21 @@ export const Supervision: React.FC = () => {
                 </div>
 
                 <div className="p-4 sm:p-5">
-                  {missedTpmAlerts.length === 0 ? (
+                  {!nextShiftActive ? (
+                    <div className="rounded-xl bg-[#C2D6E2]/35 dark:bg-slate-800/70 border border-[#2E75B6]/35 p-4 flex items-center gap-3">
+                      <Clock className="w-6 h-6 text-[#2E75B6] dark:text-cyan-400 shrink-0" />
+                      <div>
+                        <p className="text-sm font-extrabold text-[#0E2A47] dark:text-white">
+                          En espera de ingreso de {handoverReport.windowInfo.currentShift}
+                        </p>
+                        <p className="text-xs text-slate-600 dark:text-slate-400">
+                          Las alertas de omisión del {handoverReport.windowInfo.previousShift} se
+                          activarán automáticamente cuando ingrese cualquier usuario del siguiente
+                          turno (permite entregas tardías al cierre).
+                        </p>
+                      </div>
+                    </div>
+                  ) : missedTpmAlerts.length === 0 ? (
                     <div className="rounded-xl bg-[#74B85B]/12 border border-[#74B85B]/40 p-4 flex items-center gap-3">
                       <CheckCircle2 className="w-6 h-6 text-[#74B85B] shrink-0" />
                       <div>
@@ -1157,7 +1192,9 @@ export const Supervision: React.FC = () => {
                               ? 'bg-[#74B85B] text-white'
                               : row.tpmState === 'Con Hallazgos'
                                 ? 'bg-[#F59E0B] text-[#0E2A47]'
-                                : 'bg-[#E05252] text-white';
+                                : row.tpmState === 'Pendiente'
+                                  ? 'bg-[#4F7CAC] text-white'
+                                  : 'bg-[#E05252] text-white';
 
                           return (
                             <tr

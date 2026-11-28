@@ -1,4 +1,4 @@
-import type { Asset, AuditRun, PlantArea, ShiftName } from '../types';
+import type { Asset, AuditRun, AuthUser, PlantArea, ShiftName } from '../types';
 
 export const SHIFT_HOURS_LABELS: Record<ShiftName, string> = {
   'Turno Día': 'Turno Día (7:00 AM - 7:00 PM)',
@@ -33,9 +33,24 @@ export function getCurrentShiftBounds(now: Date = new Date()): {
 
 export function isRunInCurrentShift(run: AuditRun, now: Date = new Date()): boolean {
   const ts = getRunTimestampMs(run);
+  const { start, end, shift: currentShift } = getCurrentShiftBounds(now);
+  const shiftLower = (run.shift ?? '').toLowerCase();
+
   if (ts !== null) {
-    const { start, end } = getCurrentShiftBounds(now);
-    return ts >= start.getTime() && ts < end.getTime();
+    if (ts < start.getTime() || ts >= end.getTime()) return false;
+    // Allow outgoing shift workers finishing a late TPM within 2 hours past shift change
+    // to be attributed to the outgoing (previous) shift instead of the incoming shift.
+    const msSinceShiftStart = ts - start.getTime();
+    const isGraceWindow = msSinceShiftStart >= 0 && msSinceShiftStart <= 2 * 60 * 60 * 1000;
+    if (isGraceWindow) {
+      if (currentShift === 'Turno Noche' && (shiftLower.includes('día') || shiftLower.includes('dia'))) {
+        return false;
+      }
+      if (currentShift === 'Turno Día' && shiftLower.includes('noche')) {
+        return false;
+      }
+    }
+    return true;
   }
   return (run.completedAt ?? '').toLowerCase().startsWith('hoy');
 }
@@ -68,6 +83,7 @@ export interface ShiftHandoverReport {
 }
 
 const HANDOVER_ACK_STORAGE_KEY = 'schivo_shift_handover_ack_v1';
+const NEXT_SHIFT_ENTERED_KEY = 'schivo_next_shift_entered_v1';
 
 interface StoredHandoverAck {
   key: string;
@@ -75,25 +91,86 @@ interface StoredHandoverAck {
   acknowledgedAt: string;
 }
 
+interface StoredNextShiftEntry {
+  shiftKey: string;
+  enteredBy: string;
+  enteredAt: string;
+}
+
+function buildShiftKey(windowInfo: ShiftWindowInfo): string {
+  return `${windowInfo.dateKey}|${windowInfo.currentShift}`;
+}
+
+/**
+ * Records that someone belonging to the incoming/next shift has logged into the app.
+ */
+export function markNextShiftEntered(
+  windowInfo: ShiftWindowInfo,
+  user: Pick<AuthUser, 'employeeNumber' | 'name' | 'shift'>
+): void {
+  if (user.shift !== windowInfo.currentShift) return;
+  const payload: StoredNextShiftEntry = {
+    shiftKey: buildShiftKey(windowInfo),
+    enteredBy: `${user.name} (#${user.employeeNumber})`,
+    enteredAt: new Date().toISOString(),
+  };
+  try {
+    localStorage.setItem(NEXT_SHIFT_ENTERED_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+/**
+ * Returns true ONLY once at least one user from the incoming/next shift has logged into the app
+ * (either the currently logged-in user belongs to the incoming shift, someone from that shift
+ * already checked in on this device, or an audit run from the incoming shift already exists).
+ */
+export function hasNextShiftEntered(
+  windowInfo: ShiftWindowInfo,
+  auditRuns: AuditRun[],
+  activeUser: Pick<AuthUser, 'shift'> | null,
+  now: Date = new Date()
+): boolean {
+  if (activeUser && activeUser.shift === windowInfo.currentShift) {
+    return true;
+  }
+
+  try {
+    const raw = localStorage.getItem(NEXT_SHIFT_ENTERED_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as StoredNextShiftEntry;
+      if (parsed.shiftKey === buildShiftKey(windowInfo)) {
+        return true;
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+
+  // Cross-device signal: if any TPM run was already performed by the incoming shift
+  return auditRuns.some((r) => isRunInCurrentShift(r, now));
+}
+
 /**
  * Determines current shift and the immediately preceding shift to audit:
  * - 07:00 – 18:59 -> Current: Turno Día  | Audits: Turno Noche anterior
  * - 19:00 – 06:59 -> Current: Turno Noche | Audits: Turno Día anterior
+ * Uses the shift start date as dateKey so Turno Noche (19:00-06:59) keeps one consistent key past midnight.
  */
 export function getShiftWindowInfo(now: Date = new Date()): ShiftWindowInfo {
-  const hour = now.getHours();
-  const isDayShift = hour >= 7 && hour < 19;
+  const { start, shift } = getCurrentShiftBounds(now);
+  const year = start.getFullYear();
+  const month = String(start.getMonth() + 1).padStart(2, '0');
+  const day = String(start.getDate()).padStart(2, '0');
+  const dateKey = `${year}-${month}-${day}`;
 
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-
-  if (isDayShift) {
+  if (shift === 'Turno Día') {
     return {
       currentShift: 'Turno Día',
       previousShift: 'Turno Noche',
       previousShiftLabel: 'Turno Noche anterior (7:00 PM - 7:00 AM)',
-      dateKey: `${year}-${month}-${day}`,
+      dateKey,
     };
   }
 
@@ -101,7 +178,7 @@ export function getShiftWindowInfo(now: Date = new Date()): ShiftWindowInfo {
     currentShift: 'Turno Noche',
     previousShift: 'Turno Día',
     previousShiftLabel: 'Turno Día anterior (7:00 AM - 7:00 PM)',
-    dateKey: `${year}-${month}-${day}`,
+    dateKey,
   };
 }
 
@@ -170,15 +247,17 @@ function runBelongsToPreviousShift(run: AuditRun, prevShift: ShiftName, now: Dat
     const runDate = new Date(ts);
     const runHour = runDate.getHours();
     if (prevShift === 'Turno Noche') {
-      // Previous night shift: 19:00 yesterday through 06:59 today
+      // Previous night shift: 19:00 yesterday through 06:59 today (+ up to 2h late exit grace for Turno Noche)
       const isYesterdayNight =
         runDate.getDate() !== now.getDate() && runHour >= 19;
       const isEarlyMorningToday =
         runDate.getDate() === now.getDate() && runHour < 7;
-      if (isYesterdayNight || isEarlyMorningToday) return true;
+      const isLateNightHandover =
+        runDate.getDate() === now.getDate() && runHour >= 7 && runHour < 9 && shiftLower.includes('noche');
+      if (isYesterdayNight || isEarlyMorningToday || isLateNightHandover) return true;
       return shiftLower.includes('noche');
     } else {
-      // Previous day shift: 07:00 - 18:59 (today if now >= 19:00, yesterday if now < 07:00)
+      // Previous day shift: 07:00 - 18:59 (+ up to 2h late exit grace 19:00-20:59 if run.shift is Turno Día)
       const dayTarget = new Date(now);
       if (now.getHours() < 7) {
         dayTarget.setDate(dayTarget.getDate() - 1);

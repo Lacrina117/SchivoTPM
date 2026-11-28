@@ -28,9 +28,20 @@ import type { Finding, FindingStatus, PlantArea, Severity } from '../types';
 const AREAS: ('Todas' | PlantArea)[] = ['Todas', 'GROB 350', 'Nakamura-Tome'];
 
 export const Tickets: React.FC = () => {
-  const { user } = useAuth();
-  const { findings, assets, updateFindingStatus, resolveFinding } = useGemba();
+  const { user, isSuperAdmin } = useAuth();
+  const { findings: allFindings, assets, updateFindingStatus, resolveFinding } = useGemba();
   const activeActorLabel = user ? `${user.name} (#${user.employeeNumber})` : 'Mantenimiento';
+
+  // Non-super_admin users only see findings from their own department; super_admin sees all plant findings
+  const findings = useMemo(
+    () =>
+      isSuperAdmin
+        ? allFindings
+        : allFindings.filter(
+            (f) => (f.department ?? 'Maquinado') === (user?.department ?? 'Maquinado')
+          ),
+    [allFindings, isSuperAdmin, user?.department]
+  );
 
   const [statusFilter, setStatusFilter] = useState<'Todos' | FindingStatus>('Todos');
   const [severityFilter, setSeverityFilter] = useState<'Todas' | Severity>('Todas');

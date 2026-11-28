@@ -90,6 +90,8 @@ interface GembaContextValue {
     savedRun: AuditRun;
     createdFindings: Finding[];
   }>;
+  deleteAuditRun: (runId: string) => Promise<{ ok: boolean; error?: string }>;
+  clearAuditHistory: () => Promise<{ ok: boolean; error?: string }>;
   createQuickTicket: (payload: QuickTicketPayload) => Promise<Finding | null>;
   updateFindingStatus: (
     findingId: string,
@@ -148,7 +150,7 @@ function getFindingSortTime(finding: Finding): number {
 }
 
 export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { user, activeDepartment, syncActiveUserProfile } = useAuth();
+  const { user, isSuperAdmin, activeDepartment, syncActiveUserProfile } = useAuth();
   const [isReady, setIsReady] = useState(false);
   const lastPulledUserEmpRef = useRef<string | null>(null);
   const initialPullDoneRef = useRef(false);
@@ -211,6 +213,15 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return;
     }
 
+    // Drain any queued offline audits/tickets FIRST so local plant records are never clobbered by stale cloud state
+    const [pendingA, pendingT] = await Promise.all([
+      offlineDb.pendingAudits.count(),
+      offlineDb.pendingTickets.count(),
+    ]);
+    if (pendingA > 0 || pendingT > 0) {
+      await syncService.syncPendingQueue('auto-online');
+    }
+
     const cloud = await supabaseService.pullCloudSnapshot();
     if (!cloud.pulled) return;
 
@@ -226,11 +237,9 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         offlineDb.pendingTickets,
       ],
       async () => {
-        if (cloud.profiles) {
+        if (cloud.profiles && cloud.profiles.length > 0) {
           await offlineDb.profiles.clear();
-          if (cloud.profiles.length > 0) {
-            await offlineDb.profiles.bulkPut(cloud.profiles);
-          }
+          await offlineDb.profiles.bulkPut(cloud.profiles);
         }
         if (cloud.assets) {
           await offlineDb.assets.clear();
@@ -470,6 +479,100 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     return { savedRun, createdFindings };
+  };
+
+  const deleteAuditRun: GembaContextValue['deleteAuditRun'] = async (runId) => {
+    if (!isSuperAdmin) {
+      return { ok: false, error: 'Solo el Admin Principal puede eliminar auditorías del historial.' };
+    }
+
+    const existingRun = await offlineDb.auditHistory.get(runId);
+    let updatedAsset: Asset | null = null;
+
+    await offlineDb.transaction(
+      'rw',
+      [offlineDb.auditHistory, offlineDb.pendingAudits, offlineDb.assets],
+      async () => {
+        await offlineDb.auditHistory.delete(runId);
+        await offlineDb.pendingAudits.delete(runId);
+
+        if (existingRun?.assetId) {
+          const remainingForAsset = (await offlineDb.auditHistory.toArray())
+            .filter((r) => r.assetId === existingRun.assetId)
+            .sort((a, b) => getAuditRunSortTime(b) - getAuditRunSortTime(a));
+          const asset = await offlineDb.assets.get(existingRun.assetId);
+          if (asset) {
+            const latest = remainingForAsset[0];
+            updatedAsset = latest
+              ? {
+                  ...asset,
+                  lastAuditAt: latest.completedAt,
+                  lastCompliance: latest.score,
+                }
+              : {
+                  ...asset,
+                  lastAuditAt: 'Sin recorrido',
+                  lastCompliance: 100,
+                };
+            await offlineDb.assets.put(updatedAsset);
+          }
+        }
+      }
+    );
+
+    if (syncService.isEffectivelyOnline()) {
+      const res = await supabaseService.deleteAuditRunRemote(runId);
+      if (!res.ok) {
+        await refreshFromCloud();
+        return { ok: false, error: res.error };
+      }
+      if (updatedAsset) {
+        await supabaseService.syncAsset(updatedAsset);
+      }
+    }
+
+    await refreshFromDb();
+    await syncService.emitStatus();
+    return { ok: true };
+  };
+
+  const clearAuditHistory: GembaContextValue['clearAuditHistory'] = async () => {
+    if (!isSuperAdmin) {
+      return { ok: false, error: 'Solo el Admin Principal puede limpiar el historial de auditorías.' };
+    }
+
+    const resetAssets: Asset[] = [];
+    await offlineDb.transaction(
+      'rw',
+      [offlineDb.auditHistory, offlineDb.pendingAudits, offlineDb.assets],
+      async () => {
+        await offlineDb.auditHistory.clear();
+        await offlineDb.pendingAudits.clear();
+        const allAssets = await offlineDb.assets.toArray();
+        for (const a of allAssets) {
+          const updated: Asset = {
+            ...a,
+            lastAuditAt: 'Sin recorrido',
+            lastCompliance: 100,
+          };
+          await offlineDb.assets.put(updated);
+          resetAssets.push(updated);
+        }
+      }
+    );
+
+    if (syncService.isEffectivelyOnline()) {
+      const res = await supabaseService.clearAllAuditRunsRemote();
+      if (!res.ok) {
+        await refreshFromCloud();
+        return { ok: false, error: res.error };
+      }
+      await Promise.all(resetAssets.map((a) => supabaseService.syncAsset(a)));
+    }
+
+    await refreshFromDb();
+    await syncService.emitStatus();
+    return { ok: true };
   };
 
   const createQuickTicket: GembaContextValue['createQuickTicket'] = async (payload) => {
@@ -1023,6 +1126,8 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         syncNow,
         refreshFromCloud,
         recordAuditRun,
+        deleteAuditRun,
+        clearAuditHistory,
         createQuickTicket,
         updateFindingStatus,
         resolveFinding,

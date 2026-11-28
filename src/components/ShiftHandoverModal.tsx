@@ -14,6 +14,8 @@ import { useGemba } from '../context/GembaContext';
 import {
   acknowledgeShiftHandover,
   evaluatePreviousShiftHandover,
+  hasNextShiftEntered,
+  markNextShiftEntered,
   shouldShowHandoverAlert,
 } from '../utils/shiftHandoverCheck';
 
@@ -25,55 +27,90 @@ export const ShiftHandoverModal: React.FC = () => {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [showCompliantToast, setShowCompliantToast] = useState(false);
 
-  const report = useMemo(() => {
-    if (!isReady || !isSupervisor || !user) return null;
+  const scopedData = useMemo(() => {
+    if (!isReady || !user) return null;
     const scopedAssets = isSuperAdmin
       ? assets
       : assets.filter((a) => (a.department ?? 'Maquinado') === (user.department ?? 'Maquinado'));
     const scopedRuns = isSuperAdmin
       ? auditRuns
       : auditRuns.filter((r) => (r.department ?? 'Maquinado') === (user.department ?? 'Maquinado'));
-    return evaluatePreviousShiftHandover(scopedAssets, scopedRuns);
-  }, [isReady, isSupervisor, isSuperAdmin, user, assets, auditRuns]);
+    return { scopedAssets, scopedRuns };
+  }, [isReady, isSuperAdmin, user, assets, auditRuns]);
+
+  const report = useMemo(() => {
+    if (!scopedData) return null;
+    return evaluatePreviousShiftHandover(scopedData.scopedAssets, scopedData.scopedRuns);
+  }, [scopedData]);
+
+  // Register check-in whenever ANY user (operator, supervisor, or admin) from the incoming/next shift enters
+  const nextShiftActive = useMemo(() => {
+    if (!report || !user || !scopedData) return false;
+    return hasNextShiftEntered(report.windowInfo, scopedData.scopedRuns, user);
+  }, [report, user, scopedData]);
 
   useEffect(() => {
-    if (!report || !isSupervisor || !user) return;
+    if (!report || !user) return;
+    if (user.shift === report.windowInfo.currentShift) {
+      markNextShiftEntered(report.windowInfo, user);
+    }
+  }, [report, user]);
+
+  useEffect(() => {
+    if (!report || !user) return;
+
+    // Alerts ONLY trigger once someone from the incoming/next shift has logged into the app!
+    // Outgoing-shift users wrapping up late TPMs near/after exit time will NOT see false alerts.
+    if (!nextShiftActive) {
+      setIsModalOpen(false);
+      return;
+    }
+
+    // Regular outgoing-shift operators/supervisors should not be interrupted if their own shift hasn't transitioned
+    const isIncomingShiftUser = user.shift === report.windowInfo.currentShift;
+    if (!isIncomingShiftUser && !isSupervisor) {
+      return;
+    }
+
     if (!shouldShowHandoverAlert(report, user.employeeNumber)) return;
 
     if (report.omissions.length > 0) {
       setIsModalOpen(true);
       setShowCompliantToast(false);
-    } else if (report.isFullyCompliant) {
+    } else if (report.isFullyCompliant && isSupervisor) {
       acknowledgeShiftHandover(report, user.employeeNumber);
       setIsModalOpen(false);
       setShowCompliantToast(true);
       const timer = window.setTimeout(() => setShowCompliantToast(false), 6500);
       return () => window.clearTimeout(timer);
     }
-  }, [report, isSupervisor, user]);
+  }, [report, user, isSupervisor, nextShiftActive]);
 
-  // Never render anything for Machinist role
-  if (!isSupervisor || !user || !report) return null;
+  if (!user || !report || !nextShiftActive) return null;
 
   const handleAcknowledgeAndClose = () => {
     acknowledgeShiftHandover(report, user.employeeNumber);
     setIsModalOpen(false);
   };
 
-  const handleGoToSupervision = () => {
+  const handlePrimaryAction = () => {
     acknowledgeShiftHandover(report, user.employeeNumber);
     setIsModalOpen(false);
-    const params = new URLSearchParams({
-      shift: report.windowInfo.previousShift,
-      onlyMissed: '1',
-    });
-    navigate(`/supervision?${params.toString()}`);
+    if (isSupervisor) {
+      const params = new URLSearchParams({
+        shift: report.windowInfo.previousShift,
+        onlyMissed: '1',
+      });
+      navigate(`/supervision?${params.toString()}`);
+    } else {
+      navigate('/scan');
+    }
   };
 
   return (
     <>
-      {/* 100% Compliant Discreet Green Toast (Bottom-Right so it never overlaps page headers) */}
-      {showCompliantToast && (
+      {/* 100% Compliant Discreet Green Toast (Supervisors/Admins only, bottom-right) */}
+      {showCompliantToast && isSupervisor && (
         <div className="fixed bottom-20 md:bottom-5 right-4 z-50 max-w-sm rounded-2xl bg-[#74B85B] text-white px-4 py-3 shadow-xl border border-white/25 flex items-center gap-3">
           <CheckCircle2 className="w-6 h-6 shrink-0" />
           <div className="text-xs sm:text-sm font-extrabold leading-snug">
@@ -89,7 +126,7 @@ export const ShiftHandoverModal: React.FC = () => {
         </div>
       )}
 
-      {/* Critical Shift Handover Non-Compliance Modal */}
+      {/* Critical Shift Handover Non-Compliance Modal (Triggered for ANY incoming-shift user) */}
       {isModalOpen && report.omissions.length > 0 && (
         <div
           role="dialog"
@@ -108,12 +145,13 @@ export const ShiftHandoverModal: React.FC = () => {
                   id="handover-alert-title"
                   className="text-base sm:text-lg font-black uppercase tracking-wide leading-tight"
                 >
-                  ALERTA DE ENTREGA DE TURNO — INCUMPLIMIENTO DETECTADO
+                  ALERTA DE ENTREGA DE TURNO — TPM NO REALIZADO
                 </h2>
                 <p className="text-xs sm:text-sm text-white/95 font-semibold mt-1">
-                  Resumen de omisiones del <strong>{report.windowInfo.previousShiftLabel}</strong> (
-                  {report.omissions.length} de {report.totalAssetsEvaluated} máquina
-                  {report.totalAssetsEvaluated === 1 ? '' : 's'} con faltante)
+                  Ingreso de <strong>{report.windowInfo.currentShift}</strong>: omisiones detectadas del{' '}
+                  <strong>{report.windowInfo.previousShiftLabel}</strong> ({report.omissions.length} de{' '}
+                  {report.totalAssetsEvaluated} máquina
+                  {report.totalAssetsEvaluated === 1 ? '' : 's'})
                 </p>
               </div>
             </div>
@@ -175,10 +213,10 @@ export const ShiftHandoverModal: React.FC = () => {
             <div className="p-4 sm:p-5 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-3 shrink-0">
               <button
                 type="button"
-                onClick={handleGoToSupervision}
+                onClick={handlePrimaryAction}
                 className="min-h-14 px-5 rounded-xl bg-[#0E2A47] hover:bg-[#173d66] dark:bg-[#2E75B6] dark:hover:bg-[#235d94] text-white font-black text-sm sm:text-base flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
-                <span>Ir al Panel de Supervisión</span>
+                <span>{isSupervisor ? 'Ir al Panel de Supervisión' : 'Ir a Realizar TPM Ahora'}</span>
                 <ArrowRight className="w-5 h-5" />
               </button>
 

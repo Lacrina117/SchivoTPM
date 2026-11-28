@@ -331,6 +331,36 @@ export const supabaseService = {
     }
   },
 
+  async deleteAuditRunRemote(runId: string): Promise<RemoteSyncResult> {
+    if (!supabase) return { mode: 'local-fallback', ok: true };
+    try {
+      const { error } = await supabase.from('audit_runs').delete().eq('id', runId);
+      if (error) return { mode: 'supabase', ok: false, error: error.message };
+      return { mode: 'supabase', ok: true };
+    } catch (err) {
+      return {
+        mode: 'supabase',
+        ok: false,
+        error: err instanceof Error ? err.message : 'Error al eliminar auditoría en Supabase',
+      };
+    }
+  },
+
+  async clearAllAuditRunsRemote(): Promise<RemoteSyncResult> {
+    if (!supabase) return { mode: 'local-fallback', ok: true };
+    try {
+      const { error } = await supabase.from('audit_runs').delete().neq('id', '');
+      if (error) return { mode: 'supabase', ok: false, error: error.message };
+      return { mode: 'supabase', ok: true };
+    } catch (err) {
+      return {
+        mode: 'supabase',
+        ok: false,
+        error: err instanceof Error ? err.message : 'Error al limpiar historial en Supabase',
+      };
+    }
+  },
+
   async upsertProfile(profile: UserProfileRecord): Promise<RemoteSyncResult> {
     if (!supabase) return { mode: 'local-fallback', ok: true };
     try {
@@ -407,8 +437,8 @@ export const supabaseService = {
         supabase.from('profiles').select('*').order('employee_number'),
         supabase.from('assets').select('*').order('code'),
         supabase.from('templates').select('*'),
-        supabase.from('audit_runs').select('*').order('created_at', { ascending: false }).limit(200),
-        supabase.from('tickets').select('*').order('created_at', { ascending: false }).limit(200),
+        supabase.from('audit_runs').select('*').order('created_at', { ascending: false }).limit(1000),
+        supabase.from('tickets').select('*').order('created_at', { ascending: false }).limit(1000),
       ]);
 
       const profiles =
@@ -539,6 +569,7 @@ export const supabaseService = {
 
     let foundProfile: UserProfileRecord | null = null;
     let source: 'supabase' | 'local-fallback' = 'local-fallback';
+    let remoteAuthoritativeLookup = false;
 
     if (supabase) {
       try {
@@ -548,23 +579,33 @@ export const supabaseService = {
           .eq('employee_number', cleanEmp)
           .maybeSingle();
 
-        if (!error && data) {
-          foundProfile = mapProfileRow(data as Record<string, unknown>);
+        if (!error) {
+          remoteAuthoritativeLookup = true;
           source = 'supabase';
-          await offlineDb.profiles.put(foundProfile);
+          if (data) {
+            foundProfile = mapProfileRow(data as Record<string, unknown>);
+            await offlineDb.profiles.put(foundProfile);
+          } else {
+            // Authoritatively absent in Supabase: remove any stale local copy so deleted users cannot log in
+            await offlineDb.profiles.delete(cleanEmp);
+          }
         }
       } catch (err) {
         console.warn('[Schivo TPM Auth fallback]', err);
       }
     }
 
-    if (!foundProfile) {
+    // Only fall back to local IndexedDB / bootstrap profiles when offline or Supabase is unavailable
+    if (!foundProfile && !remoteAuthoritativeLookup) {
       const localFound = await offlineDb.profiles.get(cleanEmp);
       if (localFound) {
         foundProfile = localFound;
       } else {
-        foundProfile =
-          INITIAL_USER_PROFILES.find((p) => p.employeeNumber === cleanEmp) ?? null;
+        const localCount = await offlineDb.profiles.count();
+        if (localCount === 0) {
+          foundProfile =
+            INITIAL_USER_PROFILES.find((p) => p.employeeNumber === cleanEmp) ?? null;
+        }
       }
     }
 

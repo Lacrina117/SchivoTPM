@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { MessageSquarePlus, Plus, X } from 'lucide-react';
 import { useGemba } from '../context/GembaContext';
+import type { SupervisionDepartmentFilter } from '../types/database';
 import {
   getCurrentShiftBounds,
   getRunTimestampMs,
@@ -42,8 +43,36 @@ function loadNotes(): Record<string, RowNote[]> {
   return {};
 }
 
-export const HourlyComplianceBoard: React.FC = () => {
-  const { assets, auditRuns, findings } = useGemba();
+interface HourlyComplianceBoardProps {
+  departmentFilter?: SupervisionDepartmentFilter;
+}
+
+export const HourlyComplianceBoard: React.FC<HourlyComplianceBoardProps> = ({
+  departmentFilter = 'Toda la Planta',
+}) => {
+  const { assets: allAssets, auditRuns: allAuditRuns, findings: allFindings } = useGemba();
+
+  const assets = useMemo(
+    () =>
+      departmentFilter === 'Toda la Planta'
+        ? allAssets
+        : allAssets.filter((a) => (a.department ?? 'Maquinado') === departmentFilter),
+    [allAssets, departmentFilter]
+  );
+  const auditRuns = useMemo(
+    () =>
+      departmentFilter === 'Toda la Planta'
+        ? allAuditRuns
+        : allAuditRuns.filter((r) => (r.department ?? 'Maquinado') === departmentFilter),
+    [allAuditRuns, departmentFilter]
+  );
+  const findings = useMemo(
+    () =>
+      departmentFilter === 'Toda la Planta'
+        ? allFindings
+        : allFindings.filter((f) => (f.department ?? 'Maquinado') === departmentFilter),
+    [allFindings, departmentFilter]
+  );
   const [notesByAsset, setNotesByAsset] = useState<Record<string, RowNote[]>>(loadNotes);
   const [activeNoteAssetId, setActiveNoteAssetId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');

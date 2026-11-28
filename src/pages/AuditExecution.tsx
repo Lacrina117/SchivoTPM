@@ -97,18 +97,59 @@ export const AuditExecution: React.FC = () => {
     createdFindings: Finding[];
   } | null>(null);
 
-  // Reset checklist execution state whenever navigating to a different machine or template
+  const draftStorageKey = `schivo_audit_draft_v1_${assetId ?? 'none'}_${templateId ?? 'default'}`;
+
+  // Restore any in-progress draft when navigating/reloading so operator answers are never lost
   useEffect(() => {
     const now = new Date();
+    const defaultStart = `Hoy ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    setValidationError(null);
+    setCompletedSummary(null);
+    try {
+      const raw = localStorage.getItem(draftStorageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          currentIndex?: number;
+          answersMap?: Record<string, AuditAnswer>;
+          startedAtLabel?: string;
+          savedAt?: number;
+        };
+        // Only restore drafts saved within the last 12 hours
+        if (parsed && parsed.savedAt && Date.now() - parsed.savedAt < 12 * 60 * 60 * 1000) {
+          setCurrentIndex(typeof parsed.currentIndex === 'number' ? parsed.currentIndex : 0);
+          setAnswersMap(parsed.answersMap ?? {});
+          setStartedAtLabel(parsed.startedAtLabel || defaultStart);
+          setElapsedSeconds(0);
+          return;
+        }
+      }
+    } catch {
+      // Ignore corrupt draft storage
+    }
     setCurrentIndex(0);
     setAnswersMap({});
     setElapsedSeconds(0);
-    setStartedAtLabel(
-      `Hoy ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
-    );
-    setValidationError(null);
-    setCompletedSummary(null);
-  }, [assetId, templateId]);
+    setStartedAtLabel(defaultStart);
+  }, [draftStorageKey]);
+
+  // Auto-save in-progress answers so a sudden browser reload or camera backgrounding never loses work
+  useEffect(() => {
+    if (completedSummary) return;
+    if (Object.keys(answersMap).length === 0) return;
+    try {
+      localStorage.setItem(
+        draftStorageKey,
+        JSON.stringify({
+          currentIndex,
+          answersMap,
+          startedAtLabel,
+          savedAt: Date.now(),
+        })
+      );
+    } catch {
+      // Ignore quota errors (e.g. if many large photos in draft)
+    }
+  }, [draftStorageKey, currentIndex, answersMap, startedAtLabel, completedSummary]);
 
   useEffect(() => {
     if (completedSummary) return;
@@ -257,6 +298,7 @@ export const AuditExecution: React.FC = () => {
         assetCode: asset.code,
         assetName: asset.name,
         area: asset.area,
+        department: asset.department ?? user?.department ?? 'Maquinado',
         templateId: template.id,
         templateName: template.name,
         category: template.category,
@@ -273,6 +315,11 @@ export const AuditExecution: React.FC = () => {
         answers: orderedAnswers,
       });
 
+      try {
+        localStorage.removeItem(draftStorageKey);
+      } catch {
+        // Ignore storage cleanup errors
+      }
       setCompletedSummary({ run: savedRun, createdFindings });
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } finally {

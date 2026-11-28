@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertOctagon,
+  Building2,
   CalendarDays,
   CheckCircle2,
   ChevronDown,
@@ -14,6 +15,8 @@ import {
   QrCode,
   RefreshCw,
   Search,
+  Trash2,
+  Users,
   Wrench,
 } from 'lucide-react';
 import {
@@ -34,6 +37,13 @@ import { useTheme } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
 import { CURRENT_OPERATOR } from '../data/mockData';
 import { exportAuditRunToPdf, exportAuditsToCsv } from '../utils/reportExporter';
+import {
+  DEPARTMENTS,
+  isOperationalDepartment,
+  type PlantArea,
+  type SupervisionDepartmentFilter,
+  type WeeklyCompliancePoint,
+} from '../types/database';
 
 function formatSpanishDateHeading(): string {
   const d = new Date();
@@ -47,22 +57,134 @@ function formatSpanishDateHeading(): string {
 export const Dashboard: React.FC = () => {
   const navigate = useNavigate();
   const { isDark } = useTheme();
-  const { user, isSupervisor } = useAuth();
+  const { user, isSupervisor, isSuperAdmin, setActiveDepartment } = useAuth();
   const {
-    assets,
+    profiles,
+    assets: allAssets,
     templates,
-    findings,
-    auditRuns,
-    weeklyData,
+    findings: allFindings,
+    auditRuns: allAuditRuns,
     isOnline,
     pendingSyncCount,
     isSyncing,
     lastSyncedAt,
     syncNow,
+    deleteAuditRun,
+    clearAuditHistory,
   } = useGemba();
+
+  // Super Admin defaults to "Toda la Planta" on Inicio and can switch freely across all 5 areas
+  const [selectedDepartment, setSelectedDepartment] = useState<SupervisionDepartmentFilter>(
+    isSuperAdmin ? 'Toda la Planta' : user?.department ?? 'Maquinado'
+  );
+
+  const effectiveDepartment: SupervisionDepartmentFilter = isSuperAdmin
+    ? selectedDepartment
+    : user?.department ?? 'Maquinado';
+
+  const handleSelectDepartment = (dept: SupervisionDepartmentFilter) => {
+    if (!isSuperAdmin) return;
+    setSelectedDepartment(dept);
+    if (dept !== 'Toda la Planta') {
+      setActiveDepartment(dept);
+    }
+  };
+
+  const assets = useMemo(
+    () =>
+      effectiveDepartment === 'Toda la Planta'
+        ? allAssets
+        : allAssets.filter((a) => (a.department ?? 'Maquinado') === effectiveDepartment),
+    [allAssets, effectiveDepartment]
+  );
+
+  const findings = useMemo(
+    () =>
+      effectiveDepartment === 'Toda la Planta'
+        ? allFindings
+        : allFindings.filter((f) => (f.department ?? 'Maquinado') === effectiveDepartment),
+    [allFindings, effectiveDepartment]
+  );
+
+  const auditRuns = useMemo(
+    () =>
+      effectiveDepartment === 'Toda la Planta'
+        ? allAuditRuns
+        : allAuditRuns.filter((r) => (r.department ?? 'Maquinado') === effectiveDepartment),
+    [allAuditRuns, effectiveDepartment]
+  );
+
+  const isSelectedDeptConfiguring =
+    effectiveDepartment !== 'Toda la Planta' && !isOperationalDepartment(effectiveDepartment);
+
+  const weeklyData = useMemo<WeeklyCompliancePoint[]>(() => {
+    if (assets.length === 0 && auditRuns.length === 0) return [];
+    const now = new Date();
+    const days: { key: string; label: string }[] = [];
+    for (let offset = 6; offset >= 0; offset -= 1) {
+      const d = new Date(now);
+      d.setDate(now.getDate() - offset);
+      const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+      const label =
+        offset === 0
+          ? 'Hoy'
+          : d.toLocaleDateString('es-MX', { weekday: 'short', day: 'numeric' });
+      days.push({ key, label });
+    }
+
+    const runsByDayArea = new Map<string, number[]>();
+    auditRuns.forEach((run) => {
+      const iso = run.createdAtIso ?? run.answers?.[0]?.answeredAt;
+      let dayKey = days[days.length - 1].key;
+      if (iso) {
+        const parsed = new Date(iso);
+        if (!Number.isNaN(parsed.getTime())) {
+          dayKey = `${parsed.getFullYear()}-${parsed.getMonth()}-${parsed.getDate()}`;
+        }
+      }
+      const mapKey = `${dayKey}|${run.area}`;
+      const list = runsByDayArea.get(mapKey) ?? [];
+      list.push(run.score);
+      runsByDayArea.set(mapKey, list);
+    });
+
+    const avgOrZero = (dayKey: string, area: PlantArea) => {
+      const scores = runsByDayArea.get(`${dayKey}|${area}`);
+      if (!scores || scores.length === 0) return 0;
+      return Math.round(scores.reduce((acc, s) => acc + s, 0) / scores.length);
+    };
+
+    const pointsWithData = days
+      .map(({ key, label }) => ({
+        day: label,
+        'GROB 350': avgOrZero(key, 'GROB 350'),
+        'Nakamura-Tome': avgOrZero(key, 'Nakamura-Tome'),
+      }))
+      .filter((p) => p['GROB 350'] > 0 || p['Nakamura-Tome'] > 0);
+
+    if (pointsWithData.length > 0) return pointsWithData;
+
+    const computeAreaAvg = (area: PlantArea) => {
+      const areaAssets = assets.filter((a) => a.area === area && a.lastAuditAt !== 'Sin recorrido');
+      if (areaAssets.length === 0) return 0;
+      return Math.round(
+        areaAssets.reduce((acc, item) => acc + item.lastCompliance, 0) / areaAssets.length
+      );
+    };
+
+    const todayPoint: WeeklyCompliancePoint = {
+      day: 'Hoy',
+      'GROB 350': computeAreaAvg('GROB 350'),
+      'Nakamura-Tome': computeAreaAvg('Nakamura-Tome'),
+    };
+
+    return todayPoint['GROB 350'] > 0 || todayPoint['Nakamura-Tome'] > 0 ? [todayPoint] : [];
+  }, [assets, auditRuns]);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedRoundId, setExpandedRoundId] = useState<string | null>(null);
+  const [deletingRunId, setDeletingRunId] = useState<string | null>(null);
+  const [isClearingHistory, setIsClearingHistory] = useState(false);
 
   const operationalCount = assets.filter((a) => a.status === 'Operativa').length;
   const faultCount = assets.filter((a) => a.status === 'Con Falla').length;
@@ -127,6 +249,7 @@ export const Dashboard: React.FC = () => {
           machines: listForRound,
         };
       })
+      .filter((round) => round.machines.length > 0 || effectiveDepartment === 'Toda la Planta')
       .filter((round) => {
         if (!q) return true;
         return (
@@ -140,7 +263,7 @@ export const Dashboard: React.FC = () => {
           )
         );
       });
-  }, [templates, assets, searchQuery]);
+  }, [templates, assets, searchQuery, effectiveDepartment]);
 
   const activeName = user?.name ?? CURRENT_OPERATOR.name;
   const activeShift = user?.shiftHours ?? CURRENT_OPERATOR.shift;
@@ -206,6 +329,104 @@ export const Dashboard: React.FC = () => {
           </div>
         </div>
       </section>
+
+      {/* SUPER_ADMIN DEPARTMENT SELECTOR ON INICIO (Todas las áreas o área específica) */}
+      {isSuperAdmin && (
+        <section className="rounded-xl bg-white dark:bg-slate-900 border-2 border-[#0E2A47]/20 dark:border-[#2E75B6]/40 shadow-sm p-3.5 sm:p-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-black uppercase tracking-wider text-[#0E2A47] dark:text-cyan-400 flex items-center gap-1.5">
+              <Building2 className="w-4 h-4 text-[#2E75B6]" />
+              Vista por Departamento (Admin Principal)
+            </span>
+            <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+              Mostrando:{' '}
+              <strong className="text-[#0E2A47] dark:text-white">{effectiveDepartment}</strong>
+            </span>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            {(['Toda la Planta', ...DEPARTMENTS] as SupervisionDepartmentFilter[]).map((dept) => {
+              const isSelected = effectiveDepartment === dept;
+              const isConfig = dept !== 'Toda la Planta' && !isOperationalDepartment(dept);
+              const deptRunsCount =
+                dept === 'Toda la Planta'
+                  ? allAuditRuns.length
+                  : allAuditRuns.filter((r) => (r.department ?? 'Maquinado') === dept).length;
+              const deptOpenCount =
+                dept === 'Toda la Planta'
+                  ? allFindings.filter((f) => f.status !== 'Resuelto').length
+                  : allFindings.filter(
+                      (f) => f.status !== 'Resuelto' && (f.department ?? 'Maquinado') === dept
+                    ).length;
+
+              return (
+                <button
+                  key={dept}
+                  type="button"
+                  onClick={() => handleSelectDepartment(dept)}
+                  className={`min-h-11 px-3.5 rounded-xl border-2 text-xs sm:text-sm font-extrabold inline-flex items-center gap-2 transition-all cursor-pointer ${
+                    isSelected
+                      ? 'bg-[#0E2A47] border-[#0E2A47] text-white shadow-sm dark:bg-[#2E75B6] dark:border-[#2E75B6]'
+                      : 'bg-[#ECEFF1] border-slate-200 text-[#0E2A47] hover:bg-[#C2D6E2]/70 dark:bg-slate-950 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <span>{dept}</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded-md text-[10px] font-black ${
+                      isSelected
+                        ? 'bg-white/20 text-white'
+                        : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                    title="Auditorías registradas"
+                  >
+                    {deptRunsCount}
+                  </span>
+                  {deptOpenCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-md bg-[#E05252] text-white text-[10px] font-black">
+                      {deptOpenCount}
+                    </span>
+                  )}
+                  {isConfig && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${
+                        isSelected
+                          ? 'bg-[#F59E0B] text-[#0E2A47]'
+                          : 'bg-[#F59E0B]/20 text-[#92400e] dark:text-amber-300'
+                      }`}
+                    >
+                      En config.
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {isSelectedDeptConfiguring && (
+        <section className="rounded-xl bg-white dark:bg-slate-900 border-2 border-[#F59E0B]/45 shadow-sm p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <span className="inline-block px-2.5 py-0.5 rounded-full bg-[#F59E0B]/15 text-[#92400e] dark:text-amber-300 text-[11px] font-black uppercase">
+              Módulo operativo en configuración · {effectiveDepartment}
+            </span>
+            <p className="text-sm font-extrabold text-[#0E2A47] dark:text-white">
+              {effectiveDepartment} aún no tiene máquinas operativas asignadas ({profiles.filter((p) => (p.department ?? 'Maquinado') === effectiveDepartment).length} usuario(s) registrados).
+            </p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Puedes dar de alta a sus líderes y personal desde el panel de Supervisión.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => navigate('/supervision')}
+            className="min-h-11 px-4 rounded-xl bg-[#2E75B6] hover:bg-[#235d94] text-white text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer"
+          >
+            <Users className="w-4 h-4" />
+            <span>Ir a Supervisión de {effectiveDepartment}</span>
+          </button>
+        </section>
+      )}
 
       {/* Wide Rounded Search Bar (Right Magnifying Glass) + Quick QR CTA */}
       <section className="flex flex-col md:flex-row gap-3">
@@ -431,10 +652,10 @@ export const Dashboard: React.FC = () => {
       </section>
 
       {/* Hourly Visual Compliance Board (Green / Red / Gray + TOTAL + Blue '+' Notes) */}
-      <HourlyComplianceBoard />
+      <HourlyComplianceBoard departmentFilter={effectiveDepartment} />
 
       {/* Desktop / Supervisor Programming Calendar (Mes | Semana | Día) */}
-      <ScheduleCalendar />
+      <ScheduleCalendar departmentFilter={effectiveDepartment} />
 
       {/* Weekly Compliance Chart */}
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-sm overflow-hidden">
@@ -517,21 +738,49 @@ export const Dashboard: React.FC = () => {
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h3 className="text-base sm:text-lg font-extrabold text-[#0E2A47] dark:text-white">
-                Historial de Auditorías del Turno
+                Historial de Auditorías del Turno — {effectiveDepartment}
               </h3>
               <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
                 Exporta reportes oficiales de Schivo Manufacturing en PDF o CSV para Excel
               </p>
             </div>
-            <button
-              type="button"
-              disabled={auditRuns.length === 0}
-              onClick={() => exportAuditsToCsv(auditRuns)}
-              className="min-h-12 px-4 rounded-xl bg-[#ECEFF1] hover:bg-[#C2D6E2] dark:bg-slate-800 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 dark:border-slate-700 text-[#0E2A47] dark:text-emerald-300 text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 self-start sm:self-auto cursor-pointer transition-colors"
-            >
-              <FileSpreadsheet className="w-4 h-4 text-[#74B85B]" />
-              <span>Exportar CSV (Excel)</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+              <button
+                type="button"
+                disabled={auditRuns.length === 0}
+                onClick={() => exportAuditsToCsv(auditRuns)}
+                className="min-h-12 px-4 rounded-xl bg-[#ECEFF1] hover:bg-[#C2D6E2] dark:bg-slate-800 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 dark:border-slate-700 text-[#0E2A47] dark:text-emerald-300 text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              >
+                <FileSpreadsheet className="w-4 h-4 text-[#74B85B]" />
+                <span>Exportar CSV (Excel)</span>
+              </button>
+
+              {isSuperAdmin && auditRuns.length > 0 && (
+                <button
+                  type="button"
+                  disabled={isClearingHistory}
+                  onClick={async () => {
+                    if (
+                      !window.confirm(
+                        `¿Eliminar TODO el historial de auditorías (${auditRuns.length} registro(s))? Esta acción no se puede deshacer.`
+                      )
+                    ) {
+                      return;
+                    }
+                    setIsClearingHistory(true);
+                    try {
+                      await clearAuditHistory();
+                    } finally {
+                      setIsClearingHistory(false);
+                    }
+                  }}
+                  className="min-h-12 px-4 rounded-xl bg-[#E05252]/12 hover:bg-[#E05252] text-[#b52b2b] hover:text-white dark:text-red-300 dark:hover:text-white border border-[#E05252]/40 disabled:opacity-50 text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span>{isClearingHistory ? 'Eliminando...' : 'Limpiar Historial'}</span>
+                </button>
+              )}
+            </div>
           </div>
 
           {auditRuns.length === 0 ? (
@@ -551,12 +800,15 @@ export const Dashboard: React.FC = () => {
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
                         <span className="font-mono text-xs font-extrabold text-[#2E75B6] dark:text-cyan-400">
                           {run.id}
                         </span>
                         <span className="text-xs font-extrabold text-[#0E2A47] dark:text-white">
                           {run.assetCode}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px] font-extrabold text-[#0E2A47] dark:text-slate-300">
+                          {run.department ?? 'Maquinado'}
                         </span>
                       </div>
                       <p className="text-sm font-extrabold text-[#0E2A47] dark:text-slate-100 mt-0.5">
@@ -580,17 +832,46 @@ export const Dashboard: React.FC = () => {
                   </div>
 
                   <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                    <span>
+                    <span className="truncate">
                       {run.operatorName} · {run.completedAt}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => void exportAuditRunToPdf(run, tpl)}
-                      className="min-h-10 px-3 rounded-lg bg-[#2E75B6] hover:bg-[#235d94] text-white font-extrabold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-                    >
-                      <FileDown className="w-3.5 h-3.5" />
-                      <span>PDF</span>
-                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void exportAuditRunToPdf(run, tpl)}
+                        className="min-h-10 px-3 rounded-lg bg-[#2E75B6] hover:bg-[#235d94] text-white font-extrabold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <FileDown className="w-3.5 h-3.5" />
+                        <span>PDF</span>
+                      </button>
+
+                      {isSuperAdmin && (
+                        <button
+                          type="button"
+                          disabled={deletingRunId === run.id}
+                          onClick={async () => {
+                            if (
+                              !window.confirm(
+                                `¿Eliminar el registro ${run.id} (${run.assetCode} — ${run.operatorName}) del historial?`
+                              )
+                            ) {
+                              return;
+                            }
+                            setDeletingRunId(run.id);
+                            try {
+                              await deleteAuditRun(run.id);
+                            } finally {
+                              setDeletingRunId(null);
+                            }
+                          }}
+                          title="Eliminar auditoría (Solo Admin)"
+                          aria-label={`Eliminar auditoría ${run.id}`}
+                          className="w-10 h-10 rounded-lg bg-[#E05252]/12 hover:bg-[#E05252] text-[#E05252] hover:text-white border border-[#E05252]/35 disabled:opacity-50 flex items-center justify-center cursor-pointer transition-colors"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               );

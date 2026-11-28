@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Calendar as CalendarIcon, ChevronLeft, ChevronRight } from 'lucide-react';
 import { useGemba } from '../context/GembaContext';
+import type { SupervisionDepartmentFilter } from '../types/database';
 
 type CalendarView = 'Mes' | 'Semana' | 'Dia';
 
@@ -17,9 +18,22 @@ interface ScheduledEvent {
 
 const WEEKDAYS_SHORT = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
 
-export const ScheduleCalendar: React.FC = () => {
+interface ScheduleCalendarProps {
+  departmentFilter?: SupervisionDepartmentFilter;
+}
+
+export const ScheduleCalendar: React.FC<ScheduleCalendarProps> = ({
+  departmentFilter = 'Toda la Planta',
+}) => {
   const navigate = useNavigate();
-  const { assets, templates } = useGemba();
+  const { assets: allAssets, templates } = useGemba();
+  const assets = useMemo(
+    () =>
+      departmentFilter === 'Toda la Planta'
+        ? allAssets
+        : allAssets.filter((a) => (a.department ?? 'Maquinado') === departmentFilter),
+    [allAssets, departmentFilter]
+  );
   const [view, setView] = useState<CalendarView>('Mes');
   const [anchorDate, setAnchorDate] = useState<Date>(() => new Date());
 

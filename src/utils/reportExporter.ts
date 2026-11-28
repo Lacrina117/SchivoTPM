@@ -561,7 +561,7 @@ export interface SupervisionExportRow {
   assetName: string;
   area: string;
   shift: string;
-  tpmState: 'Completado' | 'Con Hallazgos' | 'NO REALIZADO';
+  tpmState: 'Completado' | 'Con Hallazgos' | 'Pendiente' | 'NO REALIZADO';
   responsibleName: string;
   employeeNumber: string;
   deliveryTime: string;
