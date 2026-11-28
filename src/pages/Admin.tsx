@@ -45,7 +45,7 @@ import {
 
 type AdminTab = 'personnel' | 'assets' | 'templates';
 
-const PLANT_AREAS: PlantArea[] = ['Tornos CNC', 'Centros de Maquinado', 'Ensamble'];
+const PLANT_AREAS: PlantArea[] = ['GROB 350', 'Nakamura-Tome'];
 const CATEGORIES: ChecklistCategory[] = ['TPM', '5S', 'LPA', 'Seguridad'];
 const ADMIN_QR_READER_ID = 'schivo-admin-qr-reader';
 
@@ -81,7 +81,7 @@ export const Admin: React.FC = () => {
   const [empNumber, setEmpNumber] = useState('');
   const [empName, setEmpName] = useState('');
   const [empShift, setEmpShift] = useState<ShiftName>('Turno Día');
-  const [empArea, setEmpArea] = useState<PlantArea>('Centros de Maquinado');
+  const [empArea, setEmpArea] = useState<PlantArea>('GROB 350');
   const [empPassword, setEmpPassword] = useState('');
   const [showEmpPassword, setShowEmpPassword] = useState(false);
   const [empError, setEmpError] = useState<string | null>(null);
@@ -97,7 +97,7 @@ export const Admin: React.FC = () => {
   const [assetCode, setAssetCode] = useState('');
   const [assetName, setAssetName] = useState('');
   const [assetModel, setAssetModel] = useState('');
-  const [assetArea, setAssetArea] = useState<PlantArea>('Centros de Maquinado');
+  const [assetArea, setAssetArea] = useState<PlantArea>('GROB 350');
   const [assetFormError, setAssetFormError] = useState<string | null>(null);
   const [isSavingAsset, setIsSavingAsset] = useState(false);
   const [isRefreshingProfiles, setIsRefreshingProfiles] = useState(false);
@@ -401,7 +401,7 @@ export const Admin: React.FC = () => {
       category: 'TPM',
       estimatedMinutes: 5,
       frequency: 'Diario',
-      applicableAreas: ['Tornos CNC', 'Centros de Maquinado'],
+      applicableAreas: ['GROB 350', 'Nakamura-Tome'],
       items: [
         {
           id: `item-${Date.now()}-1`,

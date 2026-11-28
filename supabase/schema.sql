@@ -91,6 +91,11 @@ create table if not exists public.profiles (
   created_at timestamptz default now()
 );
 
+-- Índices de rendimiento para consultas de planta
+create index if not exists idx_audit_runs_asset_id on public.audit_runs (asset_id);
+create index if not exists idx_tickets_asset_id on public.tickets (asset_id);
+create index if not exists idx_profiles_department on public.profiles (department);
+
 -- Bucket de Supabase Storage para evidencias fotográficas comprimidas
 insert into storage.buckets (id, name, public)
 values ('audit-evidence', 'audit-evidence', true)

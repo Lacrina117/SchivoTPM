@@ -22,12 +22,7 @@ import { offlineDb } from '../lib/offlineDb';
 import { StationQuickGrid } from '../components/StationQuickGrid';
 import type { Asset, PlantArea } from '../types';
 
-const AREAS: ('Todas' | PlantArea)[] = [
-  'Todas',
-  'Tornos CNC',
-  'Centros de Maquinado',
-  'Ensamble',
-];
+const AREAS: ('Todas' | PlantArea)[] = ['Todas', 'GROB 350', 'Nakamura-Tome'];
 
 const READER_ELEMENT_ID = 'gembaflow-qr-reader';
 

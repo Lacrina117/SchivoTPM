@@ -11,7 +11,7 @@ import type {
   UserProfileRecord,
   UserRole,
 } from '../types/database';
-import { DEPARTMENTS } from '../types/database';
+import { DEPARTMENTS, PLANT_AREAS } from '../types/database';
 import { INITIAL_USER_PROFILES, PLANT_OFFICIAL_NAME } from '../data/mockUsers';
 import { ensureDatabaseSeeded, offlineDb } from './offlineDb';
 import { getShiftHoursLabel } from '../utils/shiftHandoverCheck';
@@ -40,6 +40,12 @@ function normalizeDepartment(raw: unknown): Department {
     return raw as Department;
   }
   return 'Maquinado';
+}
+
+function normalizePlantArea(raw: unknown): PlantArea {
+  if (raw === 'GROB 350' || raw === 'Nakamura-Tome') return raw;
+  if (raw === 'Tornos CNC') return 'Nakamura-Tome';
+  return 'GROB 350';
 }
 
 async function dataUrlToBlob(dataUrl: string): Promise<{ blob: Blob; ext: string }> {
@@ -110,7 +116,7 @@ function mapProfileRow(row: Record<string, unknown>): UserProfileRecord {
     shift,
     shiftHours: getShiftHoursLabel(shift),
     department,
-    area: (row.area as PlantArea | null) ?? undefined,
+    area: row.area ? normalizePlantArea(row.area) : undefined,
     plant: PLANT_OFFICIAL_NAME,
     password: String(row.password_hash ?? ''),
     active: row.active !== false,
@@ -417,7 +423,7 @@ export const supabaseService = {
               code: String(r.code),
               name: String(r.name),
               model: String(r.model || 'Equipo CNC'),
-              area: (r.area as PlantArea) || 'Centros de Maquinado',
+              area: normalizePlantArea(r.area),
               department: normalizeDepartment(r.department),
               status: (r.status as Asset['status']) || 'Operativa',
               lastAuditAt: String(r.last_audit_at || 'Sin recorrido'),
@@ -436,8 +442,8 @@ export const supabaseService = {
               estimatedMinutes: Number(r.estimated_minutes ?? 5),
               frequency: String(r.frequency || 'Cada Turno'),
               applicableAreas: Array.isArray(r.applicable_areas)
-                ? r.applicable_areas
-                : ['Tornos CNC', 'Centros de Maquinado', 'Ensamble'],
+                ? r.applicable_areas.map((a: unknown) => normalizePlantArea(a))
+                : [...PLANT_AREAS],
               items: Array.isArray(r.items) ? r.items : [],
             }))
           : undefined;
@@ -449,7 +455,7 @@ export const supabaseService = {
               assetId: String(r.asset_id || ''),
               assetCode: String(r.asset_code),
               assetName: String(r.asset_name),
-              area: (r.area as PlantArea) || 'Centros de Maquinado',
+              area: normalizePlantArea(r.area),
               department: normalizeDepartment(r.department),
               templateId: String(r.template_id || ''),
               templateName: String(r.template_name),
@@ -480,7 +486,7 @@ export const supabaseService = {
               assetId: String(r.asset_id || ''),
               assetCode: String(r.asset_code),
               assetName: String(r.asset_name),
-              area: (r.area as PlantArea) || 'Centros de Maquinado',
+              area: normalizePlantArea(r.area),
               department: normalizeDepartment(r.department),
               category: r.category,
               itemTitle: String(r.item_title),

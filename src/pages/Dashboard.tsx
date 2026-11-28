@@ -446,7 +446,7 @@ export const Dashboard: React.FC = () => {
                 Cumplimiento Semanal por Área (%)
               </h3>
               <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-                Comparativa diaria de Tornos CNC, Centros de Maquinado y Ensamble
+                Comparativa diaria de GROB 350 y Nakamura-Tome
               </p>
             </div>
             <span className="inline-flex items-center px-3 py-1 rounded-lg bg-[#ECEFF1] dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-bold text-[#0E2A47] dark:text-slate-300 self-start sm:self-auto">
@@ -496,14 +496,13 @@ export const Dashboard: React.FC = () => {
                     }}
                   />
                   <Legend wrapperStyle={{ paddingTop: '12px', fontSize: '12px', fontWeight: 700 }} />
-                  <Bar dataKey="Tornos CNC" fill="#2E75B6" radius={[6, 6, 0, 0]} maxBarSize={24} />
+                  <Bar dataKey="GROB 350" fill="#2E75B6" radius={[6, 6, 0, 0]} maxBarSize={28} />
                   <Bar
-                    dataKey="Centros de Maquinado"
+                    dataKey="Nakamura-Tome"
                     fill="#92C020"
                     radius={[6, 6, 0, 0]}
-                    maxBarSize={24}
+                    maxBarSize={28}
                   />
-                  <Bar dataKey="Ensamble" fill="#F59E0B" radius={[6, 6, 0, 0]} maxBarSize={24} />
                 </BarChart>
               </ResponsiveContainer>
             </div>

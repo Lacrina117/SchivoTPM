@@ -75,14 +75,9 @@ interface FollowUpLog {
   recordedAt: string;
 }
 
-const AREAS: ('Todas' | PlantArea)[] = [
-  'Todas',
-  'Tornos CNC',
-  'Centros de Maquinado',
-  'Ensamble',
-];
+const AREAS: ('Todas' | PlantArea)[] = ['Todas', 'GROB 350', 'Nakamura-Tome'];
 
-const PLANT_AREAS: PlantArea[] = ['Tornos CNC', 'Centros de Maquinado', 'Ensamble'];
+const PLANT_AREAS: PlantArea[] = ['GROB 350', 'Nakamura-Tome'];
 
 const SHIFTS: ('Todos' | ShiftName)[] = ['Todos', 'Turno Día', 'Turno Noche'];
 
@@ -173,7 +168,7 @@ export const Supervision: React.FC = () => {
   const [empNumber, setEmpNumber] = useState('');
   const [empName, setEmpName] = useState('');
   const [empShift, setEmpShift] = useState<ShiftName>('Turno Día');
-  const [empArea, setEmpArea] = useState<PlantArea>('Centros de Maquinado');
+  const [empArea, setEmpArea] = useState<PlantArea>('GROB 350');
   const [empPassword, setEmpPassword] = useState('');
   const [showEmpPassword, setShowEmpPassword] = useState(false);
   const [empError, setEmpError] = useState<string | null>(null);

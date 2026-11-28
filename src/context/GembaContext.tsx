@@ -975,14 +975,10 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const pointsWithData = days
       .map(({ key, label }) => ({
         day: label,
-        'Tornos CNC': avgOrZero(key, 'Tornos CNC'),
-        'Centros de Maquinado': avgOrZero(key, 'Centros de Maquinado'),
-        Ensamble: avgOrZero(key, 'Ensamble'),
+        'GROB 350': avgOrZero(key, 'GROB 350'),
+        'Nakamura-Tome': avgOrZero(key, 'Nakamura-Tome'),
       }))
-      .filter(
-        (p) =>
-          p['Tornos CNC'] > 0 || p['Centros de Maquinado'] > 0 || p.Ensamble > 0
-      );
+      .filter((p) => p['GROB 350'] > 0 || p['Nakamura-Tome'] > 0);
 
     if (pointsWithData.length > 0) return pointsWithData;
 
@@ -996,14 +992,11 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const todayPoint: WeeklyCompliancePoint = {
       day: 'Hoy',
-      'Tornos CNC': computeAreaAvg('Tornos CNC'),
-      'Centros de Maquinado': computeAreaAvg('Centros de Maquinado'),
-      Ensamble: computeAreaAvg('Ensamble'),
+      'GROB 350': computeAreaAvg('GROB 350'),
+      'Nakamura-Tome': computeAreaAvg('Nakamura-Tome'),
     };
 
-    return todayPoint['Tornos CNC'] > 0 ||
-      todayPoint['Centros de Maquinado'] > 0 ||
-      todayPoint.Ensamble > 0
+    return todayPoint['GROB 350'] > 0 || todayPoint['Nakamura-Tome'] > 0
       ? [todayPoint]
       : [];
   }, [assets, auditRuns]);

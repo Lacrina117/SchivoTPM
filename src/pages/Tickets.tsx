@@ -25,12 +25,7 @@ import {
 } from '../utils/reportExporter';
 import type { Finding, FindingStatus, PlantArea, Severity } from '../types';
 
-const AREAS: ('Todas' | PlantArea)[] = [
-  'Todas',
-  'Tornos CNC',
-  'Centros de Maquinado',
-  'Ensamble',
-];
+const AREAS: ('Todas' | PlantArea)[] = ['Todas', 'GROB 350', 'Nakamura-Tome'];
 
 export const Tickets: React.FC = () => {
   const { user } = useAuth();

@@ -21,7 +21,9 @@ export function isOperationalDepartment(department: Department): boolean {
 
 export type SupervisionDepartmentFilter = 'Toda la Planta' | Department;
 
-export type PlantArea = 'Tornos CNC' | 'Centros de Maquinado' | 'Ensamble';
+export type PlantArea = 'GROB 350' | 'Nakamura-Tome';
+
+export const PLANT_AREAS: PlantArea[] = ['GROB 350', 'Nakamura-Tome'];
 
 export type AssetStatus = 'Operativa' | 'Advertencia' | 'Con Falla';
 
@@ -166,7 +168,6 @@ export interface Finding {
 
 export interface WeeklyCompliancePoint {
   day: string;
-  'Tornos CNC': number;
-  'Centros de Maquinado': number;
-  Ensamble: number;
+  'GROB 350': number;
+  'Nakamura-Tome': number;
 }
