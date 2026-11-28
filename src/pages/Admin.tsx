@@ -253,7 +253,7 @@ export const Admin: React.FC = () => {
         role: targetRole,
         shift: empShift,
         department: targetDept,
-        area: targetDept === 'Maquinado' ? empArea : undefined,
+        area: empArea.trim() || undefined,
         password: empPassword.trim(),
       });
       if (!res.ok) {
@@ -523,7 +523,15 @@ export const Admin: React.FC = () => {
                     </label>
                     <select
                       value={empDepartment}
-                      onChange={(e) => setEmpDepartment(e.target.value as Department)}
+                      onChange={(e) => {
+                        const nextDept = e.target.value as Department;
+                        setEmpDepartment(nextDept);
+                        if (nextDept === 'Maquinado') {
+                          setEmpArea('GROB 350');
+                        } else if (empArea === 'GROB 350' || empArea === 'Nakamura-Tome') {
+                          setEmpArea('');
+                        }
+                      }}
                       className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm font-bold text-[#0E2A47] dark:text-white outline-none"
                     >
                       {DEPARTMENTS.map((dept) => (
@@ -617,19 +625,34 @@ export const Admin: React.FC = () => {
 
                   <div className="space-y-1">
                     <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
-                      Área
+                      {(isSuperAdmin ? empDepartment : lockedDept) === 'Maquinado'
+                        ? 'Área CNC'
+                        : 'Área / Celda (Opcional)'}
                     </label>
-                    <select
-                      value={empArea}
-                      onChange={(e) => setEmpArea(e.target.value as PlantArea)}
-                      className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none"
-                    >
-                      {PLANT_AREAS.map((area) => (
-                        <option key={area} value={area}>
-                          {area}
-                        </option>
-                      ))}
-                    </select>
+                    {(isSuperAdmin ? empDepartment : lockedDept) === 'Maquinado' ? (
+                      <select
+                        value={empArea}
+                        onChange={(e) => setEmpArea(e.target.value as PlantArea)}
+                        className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none"
+                      >
+                        {(isSuperAdmin ? empRole : 'maquinista') !== 'maquinista' && (
+                          <option value="">Todas las áreas de Maquinado</option>
+                        )}
+                        {PLANT_AREAS.map((area) => (
+                          <option key={area} value={area}>
+                            {area}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        value={empArea}
+                        onChange={(e) => setEmpArea(e.target.value)}
+                        placeholder="Ej. CMM, Inspección Final, Línea 1..."
+                        className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none focus:border-[#2E75B6]"
+                      />
+                    )}
                   </div>
                 </div>
 

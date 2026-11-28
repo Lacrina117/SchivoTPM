@@ -1,6 +1,10 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import type { AuthUser, Department } from '../types/database';
-import { DEPARTMENTS } from '../types/database';
+import {
+  DEPARTMENTS,
+  canUserReportPlantIncidents,
+  canUserViewPlantIncidents,
+} from '../types/database';
 import { supabaseService } from '../lib/supabase';
 import { getShiftHoursLabel } from '../utils/shiftHandoverCheck';
 
@@ -11,6 +15,8 @@ interface AuthContextValue {
   isAuthenticated: boolean;
   isSupervisor: boolean;
   isSuperAdmin: boolean;
+  canReportPlantIncidents: boolean;
+  canViewPlantIncidents: boolean;
   activeDepartment: Department;
   setActiveDepartment: (department: Department) => void;
   loginMachinist: (
@@ -158,6 +164,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const isSuperAdmin = user?.role === 'super_admin';
   const isSupervisor =
     isSuperAdmin || user?.role === 'supervisor' || user?.role === 'admin';
+  const canReportPlantIncidents = canUserReportPlantIncidents(user);
+  const canViewPlantIncidents = canUserViewPlantIncidents(user);
   const activeDepartment: Department = isSuperAdmin
     ? user?.activeDepartment ?? user?.department ?? 'Maquinado'
     : user?.department ?? 'Maquinado';
@@ -169,6 +177,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isAuthenticated: Boolean(user),
         isSupervisor,
         isSuperAdmin,
+        canReportPlantIncidents,
+        canViewPlantIncidents,
         activeDepartment,
         setActiveDepartment,
         loginMachinist,

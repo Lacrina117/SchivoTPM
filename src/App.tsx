@@ -12,6 +12,7 @@ import { AuditExecution } from './pages/AuditExecution';
 import { Tickets } from './pages/Tickets';
 import { Admin } from './pages/Admin';
 import { Supervision } from './pages/Supervision';
+import { PlantIncidents } from './pages/PlantIncidents';
 
 const ProtectedLayout: React.FC = () => {
   const { isAuthenticated } = useAuth();
@@ -24,6 +25,14 @@ const ProtectedLayout: React.FC = () => {
 const SupervisorGuard: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { isSupervisor } = useAuth();
   if (!isSupervisor) {
+    return <Navigate to="/" replace />;
+  }
+  return <>{children}</>;
+};
+
+const PlantIncidentReporterGuard: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { canReportPlantIncidents } = useAuth();
+  if (!canReportPlantIncidents) {
     return <Navigate to="/" replace />;
   }
   return <>{children}</>;
@@ -59,6 +68,14 @@ export const App: React.FC = () => {
                       <SupervisorGuard>
                         <Supervision />
                       </SupervisorGuard>
+                    }
+                  />
+                  <Route
+                    path="/incidencias-planta"
+                    element={
+                      <PlantIncidentReporterGuard>
+                        <PlantIncidents />
+                      </PlantIncidentReporterGuard>
                     }
                   />
                   <Route path="*" element={<Navigate to="/" replace />} />

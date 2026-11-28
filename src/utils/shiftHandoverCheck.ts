@@ -1,4 +1,55 @@
-import type { Asset, AuditRun, AuthUser, PlantArea, ShiftName } from '../types';
+import type { Asset, AuditRun, AuthUser, Department, PlantArea, ShiftName } from '../types';
+
+export interface HandoverScope {
+  department?: Department;
+  area?: string;
+}
+
+export function normalizeAreaKey(area?: string | null): string {
+  const clean = (area ?? '').trim().toLowerCase();
+  if (!clean) return '';
+  if (clean === 'tornos cnc') return 'nakamura-tome';
+  return clean;
+}
+
+/**
+ * Returns the handover alert scope for the authenticated user:
+ * - `super_admin` sees the whole plant (or selected department in Supervision).
+ * - Operators and supervisors/leaders are scoped to their own `department`
+ *   AND strictly to their own `area` whenever `user.area` is assigned
+ *   (e.g. Nakamura-Tome only sees Nakamura-Tome, GROB 350 only sees GROB 350,
+ *   and future departments isolate by department + area automatically).
+ */
+export function getUserHandoverScope(
+  user: Pick<AuthUser, 'role' | 'department' | 'area'> | null
+): HandoverScope {
+  if (!user) return {};
+  if (user.role === 'super_admin') return {};
+  const trimmedArea = user.area?.trim();
+  return {
+    department: user.department ?? 'Maquinado',
+    area: trimmedArea && trimmedArea.length > 0 ? trimmedArea : undefined,
+  };
+}
+
+export function filterAssetsAndRunsByHandoverScope(
+  assets: Asset[],
+  auditRuns: AuditRun[],
+  scope: HandoverScope
+): { scopedAssets: Asset[]; scopedRuns: AuditRun[] } {
+  const targetAreaKey = normalizeAreaKey(scope.area);
+  const scopedAssets = assets.filter((a) => {
+    const okDept = !scope.department || (a.department ?? 'Maquinado') === scope.department;
+    const okArea = !targetAreaKey || normalizeAreaKey(a.area) === targetAreaKey;
+    return okDept && okArea;
+  });
+  const scopedRuns = auditRuns.filter((r) => {
+    const okDept = !scope.department || (r.department ?? 'Maquinado') === scope.department;
+    const okArea = !targetAreaKey || normalizeAreaKey(r.area) === targetAreaKey;
+    return okDept && okArea;
+  });
+  return { scopedAssets, scopedRuns };
+}
 
 export const SHIFT_HOURS_LABELS: Record<ShiftName, string> = {
   'Turno Día': 'Turno Día (7:00 AM - 7:00 PM)',
@@ -82,8 +133,8 @@ export interface ShiftHandoverReport {
   signature: string;
 }
 
-const HANDOVER_ACK_STORAGE_KEY = 'schivo_shift_handover_ack_v1';
-const NEXT_SHIFT_ENTERED_KEY = 'schivo_next_shift_entered_v1';
+const HANDOVER_ACK_STORAGE_KEY = 'schivo_shift_handover_ack_v2';
+const NEXT_SHIFT_ENTERED_KEY = 'schivo_next_shift_entered_v2';
 
 interface StoredHandoverAck {
   key: string;
@@ -97,50 +148,110 @@ interface StoredNextShiftEntry {
   enteredAt: string;
 }
 
-function buildShiftKey(windowInfo: ShiftWindowInfo): string {
-  return `${windowInfo.dateKey}|${windowInfo.currentShift}`;
+function buildScopeSuffix(scope?: HandoverScope): string {
+  const dept = scope?.department ?? 'ALL_DEPTS';
+  const areaKey = normalizeAreaKey(scope?.area) || 'ALL_AREAS';
+  return `${dept}|${areaKey}`;
+}
+
+function buildShiftKey(windowInfo: ShiftWindowInfo, scope?: HandoverScope): string {
+  return `${windowInfo.dateKey}|${windowInfo.currentShift}|${buildScopeSuffix(scope)}`;
+}
+
+function loadNextShiftEntries(): Record<string, StoredNextShiftEntry> {
+  try {
+    const raw = localStorage.getItem(NEXT_SHIFT_ENTERED_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, StoredNextShiftEntry>;
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return {};
 }
 
 /**
- * Records that someone belonging to the incoming/next shift has logged into the app.
+ * Records that someone belonging to the incoming/next shift in the given (department, area)
+ * has logged into the app, without prematurely triggering alerts for other areas or departments.
  */
 export function markNextShiftEntered(
   windowInfo: ShiftWindowInfo,
-  user: Pick<AuthUser, 'employeeNumber' | 'name' | 'shift'>
+  user: Pick<AuthUser, 'employeeNumber' | 'name' | 'shift' | 'department' | 'area' | 'role'>,
+  explicitScope?: HandoverScope
 ): void {
   if (user.shift !== windowInfo.currentShift) return;
+  const scope = explicitScope ?? getUserHandoverScope(user);
+  const shiftKey = buildShiftKey(windowInfo, scope);
   const payload: StoredNextShiftEntry = {
-    shiftKey: buildShiftKey(windowInfo),
+    shiftKey,
     enteredBy: `${user.name} (#${user.employeeNumber})`,
     enteredAt: new Date().toISOString(),
   };
   try {
-    localStorage.setItem(NEXT_SHIFT_ENTERED_KEY, JSON.stringify(payload));
+    const existing = loadNextShiftEntries();
+    // Prune entries from older dateKeys to keep storage tidy
+    const pruned: Record<string, StoredNextShiftEntry> = {};
+    Object.entries(existing).forEach(([k, v]) => {
+      if (k.startsWith(`${windowInfo.dateKey}|`)) {
+        pruned[k] = v;
+      }
+    });
+    pruned[shiftKey] = payload;
+    // Also mark department-wide scope so a supervisor watching all areas sees the check-in
+    if (scope.department && scope.area) {
+      const deptWideKey = buildShiftKey(windowInfo, { department: scope.department });
+      pruned[deptWideKey] = payload;
+    }
+    localStorage.setItem(NEXT_SHIFT_ENTERED_KEY, JSON.stringify(pruned));
   } catch {
     // Ignore storage errors
   }
 }
 
 /**
- * Returns true ONLY once at least one user from the incoming/next shift has logged into the app
- * (either the currently logged-in user belongs to the incoming shift, someone from that shift
- * already checked in on this device, or an audit run from the incoming shift already exists).
+ * Returns true ONLY once at least one user from the incoming/next shift in the matching
+ * (department, area) scope has logged into the app or recorded a TPM in the current shift.
  */
 export function hasNextShiftEntered(
   windowInfo: ShiftWindowInfo,
   auditRuns: AuditRun[],
-  activeUser: Pick<AuthUser, 'shift'> | null,
+  activeUser: Pick<AuthUser, 'shift' | 'department' | 'area' | 'role'> | null,
+  scope?: HandoverScope,
   now: Date = new Date()
 ): boolean {
+  const effectiveScope = scope ?? getUserHandoverScope(activeUser);
+  const targetAreaKey = normalizeAreaKey(effectiveScope.area);
+
   if (activeUser && activeUser.shift === windowInfo.currentShift) {
-    return true;
+    const userIsSuperAdmin = activeUser.role === 'super_admin';
+    const matchesDept =
+      userIsSuperAdmin ||
+      !effectiveScope.department ||
+      (activeUser.department ?? 'Maquinado') === effectiveScope.department;
+    const matchesArea =
+      userIsSuperAdmin ||
+      !targetAreaKey ||
+      !activeUser.area?.trim() ||
+      normalizeAreaKey(activeUser.area) === targetAreaKey;
+
+    if (matchesDept && matchesArea) {
+      return true;
+    }
   }
 
   try {
-    const raw = localStorage.getItem(NEXT_SHIFT_ENTERED_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as StoredNextShiftEntry;
-      if (parsed.shiftKey === buildShiftKey(windowInfo)) {
+    const entries = loadNextShiftEntries();
+    const expectedKey = buildShiftKey(windowInfo, effectiveScope);
+    if (entries[expectedKey]) {
+      return true;
+    }
+    // If watching all areas of a department (or whole plant), any area check-in in that department activates it
+    if (!targetAreaKey) {
+      const prefix = effectiveScope.department
+        ? `${windowInfo.dateKey}|${windowInfo.currentShift}|${effectiveScope.department}|`
+        : `${windowInfo.dateKey}|${windowInfo.currentShift}|`;
+      if (Object.keys(entries).some((k) => k.startsWith(prefix))) {
         return true;
       }
     }
@@ -148,7 +259,7 @@ export function hasNextShiftEntered(
     // Ignore storage errors
   }
 
-  // Cross-device signal: if any TPM run was already performed by the incoming shift
+  // Cross-device signal: if any TPM run was already performed by the incoming shift in this scope
   return auditRuns.some((r) => isRunInCurrentShift(r, now));
 }
 
@@ -348,26 +459,31 @@ export function evaluatePreviousShiftHandover(
   };
 }
 
-function buildAckKey(windowInfo: ShiftWindowInfo, supervisorEmp: string): string {
-  return `${windowInfo.dateKey}|${windowInfo.currentShift}|${supervisorEmp}`;
+function buildAckKey(
+  windowInfo: ShiftWindowInfo,
+  supervisorEmp: string,
+  scope?: HandoverScope
+): string {
+  return `${windowInfo.dateKey}|${windowInfo.currentShift}|${supervisorEmp}|${buildScopeSuffix(scope)}`;
 }
 
 export function shouldShowHandoverAlert(
   report: ShiftHandoverReport,
-  supervisorEmp: string
+  supervisorEmp: string,
+  scope?: HandoverScope
 ): boolean {
   if (report.totalAssetsEvaluated === 0) return false;
 
-  const expectedKey = buildAckKey(report.windowInfo, supervisorEmp);
+  const expectedKey = buildAckKey(report.windowInfo, supervisorEmp, scope);
   try {
     const raw = localStorage.getItem(HANDOVER_ACK_STORAGE_KEY);
     if (!raw) return true;
     const stored = JSON.parse(raw) as StoredHandoverAck;
 
-    // Different shift, different day, or different supervisor -> show!
+    // Different shift, different day, different area/department, or different user -> show!
     if (stored.key !== expectedKey) return true;
 
-    // Same shift already reviewed: only re-show if new omissions appeared
+    // Same shift & scope already reviewed: only re-show if new omissions appeared
     if (report.omissions.length > 0 && stored.signature !== report.signature) {
       return true;
     }
@@ -380,10 +496,11 @@ export function shouldShowHandoverAlert(
 
 export function acknowledgeShiftHandover(
   report: ShiftHandoverReport,
-  supervisorEmp: string
+  supervisorEmp: string,
+  scope?: HandoverScope
 ): void {
   const payload: StoredHandoverAck = {
-    key: buildAckKey(report.windowInfo, supervisorEmp),
+    key: buildAckKey(report.windowInfo, supervisorEmp, scope),
     signature: report.signature,
     acknowledgedAt: new Date().toISOString(),
   };

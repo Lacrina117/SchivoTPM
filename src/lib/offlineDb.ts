@@ -1,5 +1,12 @@
 import Dexie, { type EntityTable } from 'dexie';
-import type { Asset, AuditRun, AuditTemplate, Finding, UserProfileRecord } from '../types/database';
+import type {
+  Asset,
+  AuditRun,
+  AuditTemplate,
+  Finding,
+  PlantIncident,
+  UserProfileRecord,
+} from '../types/database';
 import { INITIAL_USER_PROFILES } from '../data/mockUsers';
 
 export interface PendingAuditRecord {
@@ -18,6 +25,14 @@ export interface PendingTicketRecord {
   payload: Finding;
 }
 
+export interface PendingPlantIncidentRecord {
+  id: string;
+  type: PlantIncident['type'];
+  severity: PlantIncident['severity'];
+  createdAt: string;
+  payload: PlantIncident;
+}
+
 class GembaOfflineDatabase extends Dexie {
   assets!: EntityTable<Asset, 'id'>;
   templates!: EntityTable<AuditTemplate, 'id'>;
@@ -26,6 +41,8 @@ class GembaOfflineDatabase extends Dexie {
   auditHistory!: EntityTable<AuditRun, 'id'>;
   tickets!: EntityTable<Finding, 'id'>;
   profiles!: EntityTable<UserProfileRecord, 'employeeNumber'>;
+  plantIncidents!: EntityTable<PlantIncident, 'id'>;
+  pendingPlantIncidents!: EntityTable<PendingPlantIncidentRecord, 'id'>;
 
   constructor() {
     super('GembaFlowTPM_DB');
@@ -55,6 +72,17 @@ class GembaOfflineDatabase extends Dexie {
       tickets: 'id, assetId, severity, status, synced, department',
       profiles: 'employeeNumber, id, role, shift, department',
     });
+    this.version(4).stores({
+      assets: 'id, &code, area, status, department',
+      templates: 'id, category, name',
+      pendingAudits: 'id, assetId, templateId, createdAt',
+      pendingTickets: 'id, assetId, severity, createdAt',
+      auditHistory: 'id, assetId, completedAt, synced, department',
+      tickets: 'id, assetId, severity, status, synced, department',
+      profiles: 'employeeNumber, id, role, shift, department',
+      plantIncidents: 'id, type, severity, status, department, shift, createdAtIso, synced',
+      pendingPlantIncidents: 'id, type, severity, createdAt',
+    });
   }
 }
 
@@ -78,6 +106,8 @@ export async function ensureDatabaseSeeded(): Promise<void> {
             offlineDb.pendingTickets,
             offlineDb.auditHistory,
             offlineDb.tickets,
+            offlineDb.plantIncidents,
+            offlineDb.pendingPlantIncidents,
           ],
           async () => {
             await Promise.all([
@@ -87,6 +117,8 @@ export async function ensureDatabaseSeeded(): Promise<void> {
               offlineDb.pendingTickets.clear(),
               offlineDb.auditHistory.clear(),
               offlineDb.tickets.clear(),
+              offlineDb.plantIncidents.clear(),
+              offlineDb.pendingPlantIncidents.clear(),
             ]);
           }
         );

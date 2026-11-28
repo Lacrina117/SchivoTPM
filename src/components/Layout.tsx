@@ -13,7 +13,9 @@ import {
   QrCode,
   RefreshCw,
   Settings,
+  ShieldAlert,
   ShieldCheck,
+  Siren,
   Sun,
   X,
 } from 'lucide-react';
@@ -26,7 +28,15 @@ export const Layout: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const { isDark, toggleTheme } = useTheme();
-  const { user, isSupervisor, isSuperAdmin, activeDepartment, logout } = useAuth();
+  const {
+    user,
+    isSupervisor,
+    isSuperAdmin,
+    canReportPlantIncidents,
+    canViewPlantIncidents,
+    activeDepartment,
+    logout,
+  } = useAuth();
   const {
     isOnline,
     pendingSyncCount,
@@ -34,6 +44,7 @@ export const Layout: React.FC = () => {
     toggleSimulatedOffline,
     syncNow,
     findings,
+    plantIncidents,
   } = useGemba();
 
   const [showNotifPopover, setShowNotifPopover] = useState(false);
@@ -79,6 +90,12 @@ export const Layout: React.FC = () => {
 
   const openFindings = findings.filter((f) => f.status !== 'Resuelto');
   const openFindingsCount = openFindings.length;
+  const openPlantIncidents = useMemo(
+    () => (canViewPlantIncidents ? plantIncidents.filter((i) => i.status !== 'Resuelto') : []),
+    [canViewPlantIncidents, plantIncidents]
+  );
+  const openPlantIncidentsCount = openPlantIncidents.length;
+  const totalAlertCount = openFindingsCount + openPlantIncidentsCount;
   const isRootRoute = location.pathname === '/';
   const isAuditScreen = location.pathname.startsWith('/audit/');
 
@@ -141,12 +158,40 @@ export const Layout: React.FC = () => {
                 </span>
               )}
               {to === '/supervision' && (
-                <span className="px-2 py-0.5 text-[10px] font-black rounded-md bg-[#92C020] text-[#0E2A47]">
-                  {isSuperAdmin ? 'ADMIN' : 'LÍDER'}
+                <span className="flex items-center gap-1.5">
+                  {openPlantIncidentsCount > 0 && (
+                    <span className="px-2 py-0.5 text-[10px] font-black rounded-full bg-[#E05252] text-white">
+                      {openPlantIncidentsCount}
+                    </span>
+                  )}
+                  <span className="px-2 py-0.5 text-[10px] font-black rounded-md bg-[#92C020] text-[#0E2A47]">
+                    {isSuperAdmin ? 'ADMIN' : 'LÍDER'}
+                  </span>
                 </span>
               )}
             </NavLink>
           ))}
+
+          {/* STRICT RBAC: Visible ONLY for role `supervisor` in `Maquinado` or `Calidad` */}
+          {canReportPlantIncidents && (
+            <div className="pt-2 mt-2 border-t border-slate-200 dark:border-slate-800">
+              <NavLink
+                to="/incidencias-planta"
+                className={({ isActive }) =>
+                  `flex items-center justify-between min-h-14 px-3.5 rounded-xl font-black text-xs lg:text-sm transition-all border-2 ${
+                    isActive
+                      ? 'bg-[#E05252] text-white border-[#E05252] shadow-sm'
+                      : 'bg-[#E05252]/10 text-[#b91c1c] dark:text-red-300 border-[#E05252]/40 hover:bg-[#E05252] hover:text-white'
+                  }`
+                }
+              >
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <Siren className="w-5 h-5 shrink-0" />
+                  <span className="leading-tight">Reportar Problema de Planta</span>
+                </span>
+              </NavLink>
+            </div>
+          )}
         </nav>
 
         {/* Active Authenticated User Card */}
@@ -168,7 +213,9 @@ export const Layout: React.FC = () => {
               {user?.name}
             </p>
             <p className="text-[11px] font-bold text-[#2E75B6] dark:text-cyan-400 mt-0.5 truncate">
-              {isSuperAdmin ? `Acceso Total · ${activeDepartment}` : `Depto: ${user?.department ?? 'Maquinado'}`}
+              {isSuperAdmin
+                ? `Acceso Total · ${activeDepartment}`
+                : `Depto: ${user?.department ?? 'Maquinado'}${user?.area ? ` · ${user.area}` : ''}`}
             </p>
             <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5 truncate">
               {user?.shiftHours}
@@ -225,8 +272,21 @@ export const Layout: React.FC = () => {
               </button>
             </div>
 
-            {/* Right: Theme Toggle, Sync, Filters, Notifications, Logout */}
+            {/* Right: Mobile Plant Incident Button (Leaders Maquinado/Calidad only), Theme Toggle, Sync, Filters, Notifications, Logout */}
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              {canReportPlantIncidents && (
+                <button
+                  type="button"
+                  onClick={() => navigate('/incidencias-planta')}
+                  title="Reportar Problema de Planta"
+                  aria-label="Reportar Problema de Planta"
+                  className="md:hidden h-10 px-2.5 rounded-xl bg-[#E05252] hover:bg-[#c83e3e] text-white font-black text-xs flex items-center justify-center gap-1.5 shadow-sm transition-colors cursor-pointer"
+                >
+                  <Siren className="w-4 h-4 shrink-0" />
+                  <span className="hidden xs:inline sm:inline">Planta</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={toggleTheme}
@@ -298,9 +358,9 @@ export const Layout: React.FC = () => {
                   className="relative w-11 h-11 rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors cursor-pointer"
                 >
                   <Bell className="w-5 h-5" />
-                  {openFindingsCount > 0 && (
+                  {totalAlertCount > 0 && (
                     <span className="absolute -top-0.5 -right-0.5 min-w-5 h-5 px-1 rounded-full bg-[#E05252] text-white text-[10px] font-black flex items-center justify-center ring-2 ring-[#0E2A47]">
-                      {openFindingsCount}
+                      {totalAlertCount}
                     </span>
                   )}
                 </button>
@@ -309,7 +369,7 @@ export const Layout: React.FC = () => {
                   <div className="absolute right-0 mt-2 w-80 max-w-[90vw] rounded-2xl bg-white dark:bg-slate-900 text-[#0E2A47] dark:text-slate-100 border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden z-50">
                     <div className="px-4 py-3 bg-[#C2D6E2] dark:bg-slate-800 flex items-center justify-between">
                       <span className="text-xs font-extrabold uppercase tracking-wider text-[#0E2A47] dark:text-white">
-                        Alertas Activas ({openFindingsCount})
+                        Alertas Activas ({totalAlertCount})
                       </span>
                       <button
                         type="button"
@@ -320,7 +380,41 @@ export const Layout: React.FC = () => {
                       </button>
                     </div>
                     <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-72 overflow-y-auto">
-                      {openFindings.length === 0 ? (
+                      {openPlantIncidents.slice(0, 3).map((inc) => (
+                        <button
+                          key={inc.id}
+                          type="button"
+                          onClick={() => {
+                            setShowNotifPopover(false);
+                            navigate('/supervision?tab=incidencias');
+                          }}
+                          className="w-full p-3.5 text-left bg-[#E05252]/6 hover:bg-[#E05252]/12 transition-colors cursor-pointer"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1 font-mono text-xs font-extrabold text-[#E05252]">
+                              <ShieldAlert className="w-3.5 h-3.5" />
+                              PLANTA · {inc.department}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-extrabold ${
+                                inc.severity === 'Critica'
+                                  ? 'bg-[#E05252] text-white'
+                                  : inc.severity === 'Alta'
+                                    ? 'bg-[#F59E0B] text-[#0E2A47]'
+                                    : 'bg-[#2E75B6] text-white'
+                              }`}
+                            >
+                              {inc.severity === 'Critica' ? 'CRÍTICA' : inc.severity.toUpperCase()}
+                            </span>
+                          </div>
+                          <p className="text-xs font-black mt-1 line-clamp-1">{inc.title}</p>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-1">
+                            {inc.operationalImpact}
+                          </p>
+                        </button>
+                      ))}
+
+                      {openFindings.length === 0 && openPlantIncidents.length === 0 ? (
                         <p className="p-4 text-xs text-slate-500 text-center">
                           Sin alertas abiertas en este turno.
                         </p>

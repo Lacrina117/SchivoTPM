@@ -20,7 +20,9 @@ import {
   KeyRound,
   Lock,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
+  Siren,
   Trash2,
   UserCheck,
   UserPlus,
@@ -42,6 +44,8 @@ import {
 import { useGemba } from '../context/GembaContext';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
+import { PlantIncidentAlertBanner } from '../components/PlantIncidentAlertBanner';
+import { PlantIncidentsPanel } from '../components/PlantIncidentsPanel';
 import {
   exportSupervisionReportToCsv,
   exportSupervisionReportToPdf,
@@ -49,10 +53,13 @@ import {
 } from '../utils/reportExporter';
 import {
   evaluatePreviousShiftHandover,
+  filterAssetsAndRunsByHandoverScope,
+  getUserHandoverScope,
   hasNextShiftEntered,
   isRunInCurrentShift,
   isRunWithinDays,
   markNextShiftEntered,
+  normalizeAreaKey,
 } from '../utils/shiftHandoverCheck';
 import {
   DEPARTMENTS,
@@ -67,7 +74,7 @@ import {
 } from '../types/database';
 
 type PeriodView = 'Hoy' | 'Semanal' | 'Mensual';
-type SupervisionTab = 'cumplimiento' | 'tickets' | 'personal';
+type SupervisionTab = 'cumplimiento' | 'tickets' | 'incidencias' | 'personal';
 
 interface FollowUpLog {
   assetId: string;
@@ -104,12 +111,20 @@ export const Supervision: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { isDark } = useTheme();
-  const { user, isSuperAdmin, activeDepartment, setActiveDepartment } = useAuth();
+  const {
+    user,
+    isSuperAdmin,
+    canReportPlantIncidents,
+    canViewPlantIncidents,
+    activeDepartment,
+    setActiveDepartment,
+  } = useAuth();
   const {
     profiles,
     assets,
     auditRuns,
     findings,
+    plantIncidents,
     createQuickTicket,
     refreshFromCloud,
     createEmployeeProfile,
@@ -119,7 +134,10 @@ export const Supervision: React.FC = () => {
   } = useGemba();
 
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [activeTab, setActiveTab] = useState<SupervisionTab>('cumplimiento');
+  const initialTabParam = searchParams.get('tab');
+  const [activeTab, setActiveTab] = useState<SupervisionTab>(
+    initialTabParam === 'incidencias' && canViewPlantIncidents ? 'incidencias' : 'cumplimiento'
+  );
 
   // Department selector: visible & interactive only for super_admin; regular leaders are locked to their own department
   const [selectedDepartment, setSelectedDepartment] = useState<SupervisionDepartmentFilter>(
@@ -187,6 +205,7 @@ export const Supervision: React.FC = () => {
   const [editName, setEditName] = useState('');
   const [editRole, setEditRole] = useState<UserRole>('maquinista');
   const [editDept, setEditDept] = useState<Department>('Maquinado');
+  const [editArea, setEditArea] = useState<string>('');
   const [editShift, setEditShift] = useState<ShiftName>('Turno Día');
   const [editError, setEditError] = useState<string | null>(null);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
@@ -194,13 +213,28 @@ export const Supervision: React.FC = () => {
   useEffect(() => {
     const paramShift = searchParams.get('shift');
     const paramMissed = searchParams.get('onlyMissed') === '1';
+    const paramTab = searchParams.get('tab');
+    const paramArea = searchParams.get('area');
     if (paramShift === 'Turno Día' || paramShift === 'Turno Noche') {
       setShiftFilter(paramShift);
     }
     if (paramMissed) {
       setOnlyMissedFilter(true);
     }
-  }, [searchParams]);
+    if (paramArea && paramArea.trim()) {
+      setAreaFilter(paramArea.trim());
+    }
+    if (paramTab === 'incidencias' && canViewPlantIncidents) {
+      setActiveTab('incidencias');
+    }
+  }, [searchParams, canViewPlantIncidents]);
+
+  // Safety guard: never allow unauthorized departments to stay on the incidencias tab
+  useEffect(() => {
+    if (activeTab === 'incidencias' && !canViewPlantIncidents) {
+      setActiveTab('cumplimiento');
+    }
+  }, [activeTab, canViewPlantIncidents]);
 
   // Keep form department aligned with selectedDepartment for super_admin
   useEffect(() => {
@@ -211,6 +245,18 @@ export const Supervision: React.FC = () => {
       setEmpDepartment(selectedDepartment);
     }
   }, [isSuperAdmin, selectedDepartment, lockedDept]);
+
+  // Reset default area cleanly when switching between Maquinado and future departments
+  useEffect(() => {
+    const dept = isSuperAdmin ? empDepartment : lockedDept;
+    if (dept === 'Maquinado') {
+      setEmpArea((prev) =>
+        prev === 'GROB 350' || prev === 'Nakamura-Tome' || prev === '' ? prev || 'GROB 350' : 'GROB 350'
+      );
+    } else {
+      setEmpArea((prev) => (prev === 'GROB 350' || prev === 'Nakamura-Tome' ? '' : prev));
+    }
+  }, [isSuperAdmin, empDepartment, lockedDept]);
 
   // --- DEPARTMENT-SCOPED DATASETS ---
   const deptAssets = useMemo(() => {
@@ -233,25 +279,54 @@ export const Supervision: React.FC = () => {
     return profiles.filter((p) => (p.department ?? 'Maquinado') === selectedDepartment);
   }, [profiles, selectedDepartment]);
 
+  const scopedPlantIncidents = useMemo(() => {
+    if (!canViewPlantIncidents) return [];
+    if (isSuperAdmin && selectedDepartment !== 'Toda la Planta') {
+      return plantIncidents.filter((inc) => inc.department === selectedDepartment);
+    }
+    return plantIncidents;
+  }, [canViewPlantIncidents, isSuperAdmin, selectedDepartment, plantIncidents]);
+
+  const activePlantIncidentsCount = useMemo(
+    () => scopedPlantIncidents.filter((inc) => inc.status !== 'Resuelto').length,
+    [scopedPlantIncidents]
+  );
+
   const isSelectedDeptConfiguring =
     selectedDepartment !== 'Toda la Planta' && !isOperationalDepartment(selectedDepartment);
 
-  const handoverReport = useMemo(
-    () => evaluatePreviousShiftHandover(deptAssets, deptAuditRuns),
-    [deptAssets, deptAuditRuns]
+  // Scope handover omission alerts strictly to the user's own (department, area)
+  // Super Admin sees all areas of the selected department/plant.
+  const handoverScope = useMemo(() => {
+    if (isSuperAdmin) {
+      return {
+        department: selectedDepartment === 'Toda la Planta' ? undefined : selectedDepartment,
+      };
+    }
+    return getUserHandoverScope(user);
+  }, [isSuperAdmin, selectedDepartment, user]);
+
+  const { scopedAssets: handoverAssets, scopedRuns: handoverRuns } = useMemo(
+    () => filterAssetsAndRunsByHandoverScope(deptAssets, deptAuditRuns, handoverScope),
+    [deptAssets, deptAuditRuns, handoverScope]
   );
 
-  // Alerts only activate once someone from the incoming/next shift has entered the app
+  const handoverReport = useMemo(
+    () => evaluatePreviousShiftHandover(handoverAssets, handoverRuns),
+    [handoverAssets, handoverRuns]
+  );
+
+  // Alerts only activate once someone from the incoming/next shift in the SAME area has entered the app
   const nextShiftActive = useMemo(
-    () => hasNextShiftEntered(handoverReport.windowInfo, deptAuditRuns, user),
-    [handoverReport.windowInfo, deptAuditRuns, user]
+    () => hasNextShiftEntered(handoverReport.windowInfo, handoverRuns, user, handoverScope),
+    [handoverReport.windowInfo, handoverRuns, user, handoverScope]
   );
 
   useEffect(() => {
     if (user && user.shift === handoverReport.windowInfo.currentShift) {
-      markNextShiftEntered(handoverReport.windowInfo, user);
+      markNextShiftEntered(handoverReport.windowInfo, user, handoverScope);
     }
-  }, [handoverReport.windowInfo, user]);
+  }, [handoverReport.windowInfo, user, handoverScope]);
 
   const [followUps, setFollowUps] = useState<Record<string, FollowUpLog>>(loadFollowUps);
   const [activeAlertAsset, setActiveAlertAsset] = useState<{
@@ -393,10 +468,14 @@ export const Supervision: React.FC = () => {
     onlyMissedFilter,
   ]);
 
-  const missedTpmAlerts = useMemo(
-    () => masterRows.filter((row) => row.tpmState === 'NO REALIZADO'),
-    [masterRows]
-  );
+  const missedTpmAlerts = useMemo(() => {
+    const areaKey = !isSuperAdmin ? normalizeAreaKey(handoverScope.area) : '';
+    return masterRows.filter((row) => {
+      if (row.tpmState !== 'NO REALIZADO') return false;
+      if (areaKey && normalizeAreaKey(row.area) !== areaKey) return false;
+      return true;
+    });
+  }, [masterRows, isSuperAdmin, handoverScope.area]);
 
   const filteredRows = useMemo(() => {
     return masterRows.filter((row) => {
@@ -529,7 +608,7 @@ export const Supervision: React.FC = () => {
         role: targetRole,
         shift: empShift,
         department: targetDept,
-        area: targetDept === 'Maquinado' ? empArea : undefined,
+        area: empArea.trim() || undefined,
         password: empPassword.trim(),
       });
 
@@ -587,6 +666,7 @@ export const Supervision: React.FC = () => {
     setEditName(profile.name);
     setEditRole(profile.role);
     setEditDept(profile.department ?? 'Maquinado');
+    setEditArea(profile.area ?? '');
     setEditShift(profile.shift);
     setEditError(null);
   };
@@ -602,6 +682,7 @@ export const Supervision: React.FC = () => {
         name: editName,
         role: editRole,
         department: editDept,
+        area: editArea.trim() || '',
         shift: editShift,
       });
       if (!res.ok) {
@@ -652,6 +733,17 @@ export const Supervision: React.FC = () => {
 
         {/* Export Supervision Reports (PDF / Excel CSV) + Live Cloud Refresh */}
         <div className="flex flex-wrap items-center gap-2">
+          {canReportPlantIncidents && (
+            <button
+              type="button"
+              onClick={() => navigate('/incidencias-planta')}
+              className="min-h-11 px-4 rounded-xl bg-[#E05252] hover:bg-[#c83e3e] text-white font-black text-xs sm:text-sm flex items-center gap-2 shadow-sm cursor-pointer transition-colors"
+            >
+              <Siren className="w-4 h-4" />
+              <span>Reportar Problema de Planta</span>
+            </button>
+          )}
+
           <button
             type="button"
             disabled={isRefreshing}
@@ -761,6 +853,14 @@ export const Supervision: React.FC = () => {
         </section>
       )}
 
+      {/* ACTIVE CRITICAL PLANT INCIDENTS ALERT BANNER (Leaders of Maquinado/Calidad & super_admin) */}
+      {canViewPlantIncidents && (
+        <PlantIncidentAlertBanner
+          incidents={scopedPlantIncidents}
+          onViewIncidents={() => setActiveTab('incidencias')}
+        />
+      )}
+
       {toastMsg && (
         <div className="rounded-xl bg-[#74B85B]/15 border border-[#74B85B] px-4 py-3 text-sm font-bold text-[#2b6318] dark:text-[#98db7f] flex items-center justify-between gap-2">
           <span className="flex items-center gap-2">
@@ -774,7 +874,11 @@ export const Supervision: React.FC = () => {
       )}
 
       {/* SUPERVISION SECTION TABS */}
-      <div className="grid grid-cols-3 gap-2 max-w-2xl">
+      <div
+        className={`grid gap-2 ${
+          canViewPlantIncidents ? 'grid-cols-2 lg:grid-cols-4 max-w-4xl' : 'grid-cols-3 max-w-2xl'
+        }`}
+      >
         <button
           type="button"
           onClick={() => setActiveTab('cumplimiento')}
@@ -801,6 +905,34 @@ export const Supervision: React.FC = () => {
           <span className="truncate">Tickets &amp; Pareto ({deptFindings.length})</span>
         </button>
 
+        {canViewPlantIncidents && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('incidencias')}
+            className={`min-h-12 px-3 rounded-xl font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 border cursor-pointer transition-colors ${
+              activeTab === 'incidencias'
+                ? 'bg-[#E05252] border-[#E05252] text-white shadow-sm'
+                : activePlantIncidentsCount > 0
+                  ? 'bg-[#E05252]/10 dark:bg-[#E05252]/15 border-[#E05252]/50 text-[#b91c1c] dark:text-red-300 hover:bg-[#E05252]/20'
+                  : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-[#0E2A47] dark:text-slate-300 hover:bg-[#C2D6E2]/60'
+            }`}
+          >
+            <ShieldAlert className="w-4 h-4 shrink-0" />
+            <span className="truncate">Incidencias de Planta</span>
+            {activePlantIncidentsCount > 0 && (
+              <span
+                className={`px-1.5 py-0.5 rounded-full text-[10px] font-black ${
+                  activeTab === 'incidencias'
+                    ? 'bg-white text-[#E05252]'
+                    : 'bg-[#E05252] text-white'
+                }`}
+              >
+                {activePlantIncidentsCount}
+              </span>
+            )}
+          </button>
+        )}
+
         <button
           type="button"
           onClick={() => setActiveTab('personal')}
@@ -814,6 +946,16 @@ export const Supervision: React.FC = () => {
           <span className="truncate">Personal del Área ({deptProfiles.length})</span>
         </button>
       </div>
+
+      {/* ===================================================================== */}
+      {/* TAB: INCIDENCIAS GENERALES DE PLANTA (Maquinado, Calidad & super_admin) */}
+      {/* ===================================================================== */}
+      {activeTab === 'incidencias' && canViewPlantIncidents && (
+        <PlantIncidentsPanel
+          selectedDepartment={selectedDepartment}
+          onNotify={setToastMsg}
+        />
+      )}
 
       {/* ===================================================================== */}
       {/* TAB 1: CUMPLIMIENTO TPM/5S & ALERTAS DE ENTREGA DE TURNO              */}
@@ -867,10 +1009,13 @@ export const Supervision: React.FC = () => {
                     <BellRing className="w-5 h-5 animate-pulse shrink-0" />
                     <div>
                       <h2 className="text-sm sm:text-base font-black uppercase tracking-wide">
-                        Alertas de Entrega de Turno ({selectedDepartment})
+                        Alertas de Entrega de Turno ({selectedDepartment}
+                        {!isSuperAdmin && handoverScope.area ? ` · ${handoverScope.area}` : ''})
                       </h2>
                       <p className="text-[11px] sm:text-xs text-white/90 font-medium">
-                        Máquinas activas sin registro de TPM completado en el turno/día actual
+                        {!isSuperAdmin && handoverScope.area
+                          ? `Solo máquinas del área ${handoverScope.area} sin registro de TPM completado en el turno anterior`
+                          : 'Máquinas activas sin registro de TPM completado en el turno/día actual'}
                       </p>
                     </div>
                   </div>
@@ -1641,24 +1786,37 @@ export const Supervision: React.FC = () => {
                     </select>
                   </div>
 
-                  {(isSuperAdmin ? empDepartment : lockedDept) === 'Maquinado' && (
-                    <div className="space-y-1">
-                      <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
-                        Área CNC
-                      </label>
+                  <div className="space-y-1">
+                    <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+                      {(isSuperAdmin ? empDepartment : lockedDept) === 'Maquinado'
+                        ? 'Área CNC'
+                        : 'Área / Celda (Opcional)'}
+                    </label>
+                    {(isSuperAdmin ? empDepartment : lockedDept) === 'Maquinado' ? (
                       <select
                         value={empArea}
                         onChange={(e) => setEmpArea(e.target.value as PlantArea)}
                         className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none"
                       >
+                        {(isSuperAdmin ? empRole : 'maquinista') !== 'maquinista' && (
+                          <option value="">Todas las áreas</option>
+                        )}
                         {PLANT_AREAS.map((area) => (
                           <option key={area} value={area}>
                             {area}
                           </option>
                         ))}
                       </select>
-                    </div>
-                  )}
+                    ) : (
+                      <input
+                        type="text"
+                        value={empArea}
+                        onChange={(e) => setEmpArea(e.target.value)}
+                        placeholder="Ej. CMM, Inspección Final, Línea 1..."
+                        className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none focus:border-[#2E75B6]"
+                      />
+                    )}
+                  </div>
                 </div>
 
                 {/* Mandatory Password Field for ALL Operators & Leaders */}
@@ -2063,7 +2221,13 @@ export const Supervision: React.FC = () => {
                   </label>
                   <select
                     value={editDept}
-                    onChange={(e) => setEditDept(e.target.value as Department)}
+                    onChange={(e) => {
+                      const nextDept = e.target.value as Department;
+                      setEditDept(nextDept);
+                      if (nextDept !== 'Maquinado' && (editArea === 'GROB 350' || editArea === 'Nakamura-Tome')) {
+                        setEditArea('');
+                      }
+                    }}
                     className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none"
                   >
                     {DEPARTMENTS.map((d) => (
@@ -2090,18 +2254,48 @@ export const Supervision: React.FC = () => {
                 </div>
               </div>
 
-              <div className="space-y-1">
-                <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
-                  Turno
-                </label>
-                <select
-                  value={editShift}
-                  onChange={(e) => setEditShift(e.target.value as ShiftName)}
-                  className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none"
-                >
-                  <option value="Turno Día">Turno Día (7:00 AM - 7:00 PM)</option>
-                  <option value="Turno Noche">Turno Noche (7:00 PM - 7:00 AM)</option>
-                </select>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="space-y-1">
+                  <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+                    Turno
+                  </label>
+                  <select
+                    value={editShift}
+                    onChange={(e) => setEditShift(e.target.value as ShiftName)}
+                    className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none"
+                  >
+                    <option value="Turno Día">Turno Día (7:00 AM - 7:00 PM)</option>
+                    <option value="Turno Noche">Turno Noche (7:00 PM - 7:00 AM)</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+                    {editDept === 'Maquinado' ? 'Área CNC (Alertas)' : 'Área / Celda (Alertas)'}
+                  </label>
+                  {editDept === 'Maquinado' ? (
+                    <select
+                      value={editArea}
+                      onChange={(e) => setEditArea(e.target.value)}
+                      className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none"
+                    >
+                      <option value="">Todas las áreas</option>
+                      {PLANT_AREAS.map((area) => (
+                        <option key={area} value={area}>
+                          {area}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={editArea}
+                      onChange={(e) => setEditArea(e.target.value)}
+                      placeholder="Ej. CMM, Línea 1, Almacén..."
+                      className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none focus:border-[#2E75B6]"
+                    />
+                  )}
+                </div>
               </div>
 
               {editError && (

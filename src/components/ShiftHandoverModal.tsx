@@ -14,6 +14,8 @@ import { useGemba } from '../context/GembaContext';
 import {
   acknowledgeShiftHandover,
   evaluatePreviousShiftHandover,
+  filterAssetsAndRunsByHandoverScope,
+  getUserHandoverScope,
   hasNextShiftEntered,
   markNextShiftEntered,
   shouldShowHandoverAlert,
@@ -21,46 +23,41 @@ import {
 
 export const ShiftHandoverModal: React.FC = () => {
   const navigate = useNavigate();
-  const { user, isSupervisor, isSuperAdmin } = useAuth();
+  const { user, isSupervisor } = useAuth();
   const { isReady, assets, auditRuns } = useGemba();
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [showCompliantToast, setShowCompliantToast] = useState(false);
 
+  const handoverScope = useMemo(() => getUserHandoverScope(user), [user]);
+
   const scopedData = useMemo(() => {
     if (!isReady || !user) return null;
-    const scopedAssets = isSuperAdmin
-      ? assets
-      : assets.filter((a) => (a.department ?? 'Maquinado') === (user.department ?? 'Maquinado'));
-    const scopedRuns = isSuperAdmin
-      ? auditRuns
-      : auditRuns.filter((r) => (r.department ?? 'Maquinado') === (user.department ?? 'Maquinado'));
-    return { scopedAssets, scopedRuns };
-  }, [isReady, isSuperAdmin, user, assets, auditRuns]);
+    return filterAssetsAndRunsByHandoverScope(assets, auditRuns, handoverScope);
+  }, [isReady, user, assets, auditRuns, handoverScope]);
 
   const report = useMemo(() => {
     if (!scopedData) return null;
     return evaluatePreviousShiftHandover(scopedData.scopedAssets, scopedData.scopedRuns);
   }, [scopedData]);
 
-  // Register check-in whenever ANY user (operator, supervisor, or admin) from the incoming/next shift enters
+  // Register check-in scoped to the user's own (department, area)
   const nextShiftActive = useMemo(() => {
     if (!report || !user || !scopedData) return false;
-    return hasNextShiftEntered(report.windowInfo, scopedData.scopedRuns, user);
-  }, [report, user, scopedData]);
+    return hasNextShiftEntered(report.windowInfo, scopedData.scopedRuns, user, handoverScope);
+  }, [report, user, scopedData, handoverScope]);
 
   useEffect(() => {
     if (!report || !user) return;
     if (user.shift === report.windowInfo.currentShift) {
-      markNextShiftEntered(report.windowInfo, user);
+      markNextShiftEntered(report.windowInfo, user, handoverScope);
     }
-  }, [report, user]);
+  }, [report, user, handoverScope]);
 
   useEffect(() => {
     if (!report || !user) return;
 
-    // Alerts ONLY trigger once someone from the incoming/next shift has logged into the app!
-    // Outgoing-shift users wrapping up late TPMs near/after exit time will NOT see false alerts.
+    // Alerts ONLY trigger once someone from the incoming/next shift in the SAME area has logged into the app
     if (!nextShiftActive) {
       setIsModalOpen(false);
       return;
@@ -72,35 +69,44 @@ export const ShiftHandoverModal: React.FC = () => {
       return;
     }
 
-    if (!shouldShowHandoverAlert(report, user.employeeNumber)) return;
+    if (!shouldShowHandoverAlert(report, user.employeeNumber, handoverScope)) return;
 
     if (report.omissions.length > 0) {
       setIsModalOpen(true);
       setShowCompliantToast(false);
     } else if (report.isFullyCompliant && isSupervisor) {
-      acknowledgeShiftHandover(report, user.employeeNumber);
+      acknowledgeShiftHandover(report, user.employeeNumber, handoverScope);
       setIsModalOpen(false);
       setShowCompliantToast(true);
       const timer = window.setTimeout(() => setShowCompliantToast(false), 6500);
       return () => window.clearTimeout(timer);
     }
-  }, [report, user, isSupervisor, nextShiftActive]);
+  }, [report, user, isSupervisor, nextShiftActive, handoverScope]);
 
   if (!user || !report || !nextShiftActive) return null;
 
+  const scopeBadgeLabel = handoverScope.area
+    ? `${handoverScope.department ?? user.department} · Área ${handoverScope.area}`
+    : handoverScope.department
+      ? `Depto: ${handoverScope.department}`
+      : 'Toda la Planta';
+
   const handleAcknowledgeAndClose = () => {
-    acknowledgeShiftHandover(report, user.employeeNumber);
+    acknowledgeShiftHandover(report, user.employeeNumber, handoverScope);
     setIsModalOpen(false);
   };
 
   const handlePrimaryAction = () => {
-    acknowledgeShiftHandover(report, user.employeeNumber);
+    acknowledgeShiftHandover(report, user.employeeNumber, handoverScope);
     setIsModalOpen(false);
     if (isSupervisor) {
       const params = new URLSearchParams({
         shift: report.windowInfo.previousShift,
         onlyMissed: '1',
       });
+      if (handoverScope.area) {
+        params.set('area', handoverScope.area);
+      }
       navigate(`/supervision?${params.toString()}`);
     } else {
       navigate('/scan');
@@ -114,7 +120,7 @@ export const ShiftHandoverModal: React.FC = () => {
         <div className="fixed bottom-20 md:bottom-5 right-4 z-50 max-w-sm rounded-2xl bg-[#74B85B] text-white px-4 py-3 shadow-xl border border-white/25 flex items-center gap-3">
           <CheckCircle2 className="w-6 h-6 shrink-0" />
           <div className="text-xs sm:text-sm font-extrabold leading-snug">
-            Entrega de turno anterior completada al 100% (TPM y 5S)
+            Entrega de turno anterior ({scopeBadgeLabel}) completada al 100% (TPM y 5S)
           </div>
           <button
             type="button"
@@ -141,6 +147,12 @@ export const ShiftHandoverModal: React.FC = () => {
                 <BellRing className="w-7 h-7 animate-bounce" />
               </div>
               <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2 mb-1">
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white text-[#b91c1c] text-[11px] font-black uppercase tracking-wider">
+                    <MapPin className="w-3 h-3" />
+                    {scopeBadgeLabel}
+                  </span>
+                </div>
                 <h2
                   id="handover-alert-title"
                   className="text-base sm:text-lg font-black uppercase tracking-wide leading-tight"

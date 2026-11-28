@@ -91,10 +91,52 @@ create table if not exists public.profiles (
   created_at timestamptz default now()
 );
 
+-- Tabla de Incidencias Generales de Planta (Falta de Agua, Apagones, Montacargas, Químicos)
+create table if not exists public.plant_incidents (
+  id text primary key,
+  type text not null check (type in ('falta_agua', 'apagon_luz', 'bajo_combustible', 'falta_quimico')),
+  title text not null,
+  operational_impact text not null,
+  severity text not null check (severity in ('Critica', 'Alta', 'Preventiva')),
+  status text not null check (status in ('Activo', 'En Atención', 'Resuelto')) default 'Activo',
+  chemical_status text check (chemical_status is null or chemical_status in ('por_terminarse', 'agotado')),
+  chemical_name text,
+  department text not null default 'Maquinado',
+  shift text not null default 'Turno Día',
+  reported_by text not null,
+  reported_by_employee_number text,
+  notes text,
+  photo_url text,
+  created_at_label text,
+  attended_at_label text,
+  attended_at timestamptz,
+  attended_by text,
+  resolved_at_label text,
+  resolved_at timestamptz,
+  resolved_by text,
+  resolution_notes text,
+  duration_seconds integer,
+  duration_minutes integer,
+  created_at timestamptz default now()
+);
+
 -- Índices de rendimiento para consultas de planta
 create index if not exists idx_audit_runs_asset_id on public.audit_runs (asset_id);
 create index if not exists idx_tickets_asset_id on public.tickets (asset_id);
 create index if not exists idx_profiles_department on public.profiles (department);
+create index if not exists idx_plant_incidents_department on public.plant_incidents (department);
+create index if not exists idx_plant_incidents_status on public.plant_incidents (status);
+create index if not exists idx_plant_incidents_created_at on public.plant_incidents (created_at desc);
+
+alter table public.plant_incidents enable row level security;
+
+drop policy if exists plant_incidents_all_ops on public.plant_incidents;
+create policy plant_incidents_all_ops
+  on public.plant_incidents
+  for all
+  to anon, authenticated
+  using (true)
+  with check (true);
 
 -- Bucket de Supabase Storage para evidencias fotográficas comprimidas
 insert into storage.buckets (id, name, public)

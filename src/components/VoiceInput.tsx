@@ -48,12 +48,16 @@ interface VoiceInputProps {
   value: string;
   onChange: (nextValue: string) => void;
   placeholder?: string;
+  label?: string;
+  required?: boolean;
 }
 
 export const VoiceInput: React.FC<VoiceInputProps> = ({
   value,
   onChange,
   placeholder = 'Describe la falla o presiona "Dictar por Voz" para hablar sin quitarte los guantes...',
+  label = 'Descripción de la Falla / Acción',
+  required = true,
 }) => {
   const [isListening, setIsListening] = useState(false);
   const [interimText, setInterimText] = useState('');
@@ -152,7 +156,12 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
     <div className="space-y-2.5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
         <label className="text-sm font-extrabold text-[#0E2A47] dark:text-slate-200">
-          Descripción de la Falla / Acción <span className="text-[#E05252]">*</span>
+          {label}{' '}
+          {required ? (
+            <span className="text-[#E05252]">*</span>
+          ) : (
+            <span className="text-slate-500 dark:text-slate-400 font-bold">(Opcional)</span>
+          )}
         </label>
 
         <button

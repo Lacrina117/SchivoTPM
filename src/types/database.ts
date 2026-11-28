@@ -21,9 +21,9 @@ export function isOperationalDepartment(department: Department): boolean {
 
 export type SupervisionDepartmentFilter = 'Toda la Planta' | Department;
 
-export type PlantArea = 'GROB 350' | 'Nakamura-Tome';
+export type PlantArea = 'GROB 350' | 'Nakamura-Tome' | (string & {});
 
-export const PLANT_AREAS: PlantArea[] = ['GROB 350', 'Nakamura-Tome'];
+export const PLANT_AREAS: ('GROB 350' | 'Nakamura-Tome')[] = ['GROB 350', 'Nakamura-Tome'];
 
 export type AssetStatus = 'Operativa' | 'Advertencia' | 'Con Falla';
 
@@ -170,4 +170,134 @@ export interface WeeklyCompliancePoint {
   day: string;
   'GROB 350': number;
   'Nakamura-Tome': number;
+}
+
+// =============================================================================
+// INCIDENCIAS GENERALES DE PLANTA (Schivo Manufacturing Mexico SA de CV)
+// =============================================================================
+
+export type PlantIncidentType =
+  | 'falta_agua'
+  | 'apagon_luz'
+  | 'bajo_combustible'
+  | 'falta_quimico';
+
+export type PlantIncidentSeverity = 'Critica' | 'Alta' | 'Preventiva';
+
+export type PlantIncidentStatus = 'Activo' | 'En Atención' | 'Resuelto';
+
+export type ChemicalStockStatus = 'por_terminarse' | 'agotado';
+
+export const PLANT_INCIDENT_ALLOWED_DEPARTMENTS: Department[] = ['Maquinado', 'Calidad'];
+
+export interface PlantIncidentCategoryMeta {
+  type: PlantIncidentType;
+  label: string;
+  shortLabel: string;
+  operationalImpact: string;
+  defaultSeverity: PlantIncidentSeverity;
+  tracksLiveDuration: boolean;
+}
+
+export const PLANT_INCIDENT_CATEGORIES: Record<PlantIncidentType, PlantIncidentCategoryMeta> = {
+  falta_agua: {
+    type: 'falta_agua',
+    label: 'Falta de Agua',
+    shortLabel: 'Falta de Agua',
+    operationalImpact:
+      'Riesgo/paro de máquinas CNC por falta de coolant y alarmas de nivel.',
+    defaultSeverity: 'Critica',
+    tracksLiveDuration: false,
+  },
+  apagon_luz: {
+    type: 'apagon_luz',
+    label: 'Apagones / Bajones de Luz',
+    shortLabel: 'Apagón / Luz',
+    operationalImpact:
+      'Apagado obligatorio de máquinas CNC hasta regularización. Requiere 1 a 2 horas de warm-up posterior (impacto directo en productividad).',
+    defaultSeverity: 'Critica',
+    tracksLiveDuration: true,
+  },
+  bajo_combustible: {
+    type: 'bajo_combustible',
+    label: 'Bajo Combustible de Montacargas',
+    shortLabel: 'Combustible Montacargas',
+    operationalImpact:
+      'Restricción de movimiento de material (crítico en turno nocturno sin acceso a abastecimiento).',
+    defaultSeverity: 'Alta',
+    tracksLiveDuration: false,
+  },
+  falta_quimico: {
+    type: 'falta_quimico',
+    label: 'Falta de Químico / Pronto a Terminarse',
+    shortLabel: 'Falta de Químico',
+    operationalImpact:
+      'Afectación potencial a operación CNC, limpieza o lubricación por escasez de insumo químico.',
+    defaultSeverity: 'Critica',
+    tracksLiveDuration: false,
+  },
+};
+
+export const PLANT_INCIDENT_CATEGORY_LIST: PlantIncidentCategoryMeta[] = [
+  PLANT_INCIDENT_CATEGORIES.falta_agua,
+  PLANT_INCIDENT_CATEGORIES.apagon_luz,
+  PLANT_INCIDENT_CATEGORIES.bajo_combustible,
+  PLANT_INCIDENT_CATEGORIES.falta_quimico,
+];
+
+export function getChemicalIncidentImpact(stockStatus: ChemicalStockStatus): string {
+  return stockStatus === 'agotado'
+    ? 'Insumo químico agotado en piso (Crítico): riesgo inmediato de paro en procesos CNC o limpieza de piezas.'
+    : 'Insumo químico por terminarse (Preventivo): requiere reabastecimiento oportuno para evitar paro de producción.';
+}
+
+export interface PlantIncident {
+  id: string;
+  type: PlantIncidentType;
+  title: string;
+  operationalImpact: string;
+  severity: PlantIncidentSeverity;
+  status: PlantIncidentStatus;
+  chemicalStatus?: ChemicalStockStatus;
+  chemicalName?: string;
+  department: Department;
+  shift: ShiftName;
+  reportedBy: string;
+  reportedByEmployeeNumber?: string;
+  notes?: string;
+  photoDataUrl?: string;
+  createdAt: string;
+  createdAtIso: string;
+  attendedAt?: string;
+  attendedAtIso?: string;
+  attendedBy?: string;
+  resolvedAt?: string;
+  resolvedAtIso?: string;
+  resolvedBy?: string;
+  resolutionNotes?: string;
+  durationSeconds?: number;
+  durationMinutes?: number;
+  synced: boolean;
+}
+
+/**
+ * STRICT PERMISSION: ONLY users with role `supervisor` (Líder) in `Maquinado` or `Calidad`
+ * can see and access the "Reportar Problema de Planta" button/form.
+ */
+export function canUserReportPlantIncidents(user: Pick<AuthUser, 'role' | 'department'> | null): boolean {
+  if (!user) return false;
+  return (
+    user.role === 'supervisor' &&
+    PLANT_INCIDENT_ALLOWED_DEPARTMENTS.includes(user.department)
+  );
+}
+
+/**
+ * STRICT VISIBILITY: Leaders (`supervisor`) of `Maquinado` or `Calidad`, plus `super_admin`
+ * can view, filter, and track/close plant incidents in `/supervision`.
+ */
+export function canUserViewPlantIncidents(user: Pick<AuthUser, 'role' | 'department'> | null): boolean {
+  if (!user) return false;
+  if (user.role === 'super_admin') return true;
+  return canUserReportPlantIncidents(user);
 }

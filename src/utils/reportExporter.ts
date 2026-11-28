@@ -1,6 +1,7 @@
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import type { AuditRun, AuditTemplate, Finding } from '../types';
+import type { AuditRun, AuditTemplate, Finding, PlantIncident } from '../types';
+import { PLANT_INCIDENT_CATEGORIES } from '../types/database';
 import { CURRENT_OPERATOR } from '../data/mockData';
 import { compressImageDataUrl } from './imageCompressor';
 
@@ -705,5 +706,81 @@ export function exportSupervisionReportToCsv(
   triggerDownload(
     blob,
     `Schivo_Supervision_${periodLabel.replace(/\s+/g, '_')}_${new Date().toISOString().slice(0, 10)}.csv`
+  );
+}
+
+export function exportPlantIncidentsToCsv(
+  incidents: PlantIncident[],
+  periodLabel: string
+): void {
+  const headers = [
+    'Empresa',
+    'Folio',
+    'Periodo',
+    'Tipo_Incidencia',
+    'Titulo',
+    'Severidad',
+    'Estado',
+    'Estado_Quimico',
+    'Quimico_Especifico',
+    'Impacto_Operativo',
+    'Departamento',
+    'Turno',
+    'Reportado_Por',
+    'Fecha_Hora_Inicio',
+    'Hora_Cierre',
+    'Resuelto_Por',
+    'Tiempo_Afectacion_Min',
+    'Notas_Reporte',
+    'Notas_Cierre',
+  ];
+
+  const lines = [
+    headers.join(','),
+    ...incidents.map((inc) => {
+      const elapsedMin =
+        inc.durationMinutes ??
+        (inc.status === 'Resuelto' && inc.durationSeconds !== undefined
+          ? Math.max(1, Math.round(inc.durationSeconds / 60))
+          : Math.max(
+              0,
+              Math.round((Date.now() - Date.parse(inc.createdAtIso)) / 60000)
+            ));
+      return [
+        'Schivo Manufacturing Mexico SA de CV',
+        inc.id,
+        periodLabel,
+        PLANT_INCIDENT_CATEGORIES[inc.type]?.label ?? inc.type,
+        inc.title,
+        inc.severity,
+        inc.status === 'Activo' ? 'Activo / Abierto' : inc.status,
+        inc.chemicalStatus === 'agotado'
+          ? 'Agotado (Crítico)'
+          : inc.chemicalStatus === 'por_terminarse'
+            ? 'Por terminarse (Preventivo)'
+            : '',
+        inc.chemicalName ?? '',
+        inc.operationalImpact,
+        inc.department,
+        inc.shift,
+        inc.reportedBy,
+        new Date(inc.createdAtIso).toLocaleString('es-MX'),
+        inc.resolvedAtIso ? new Date(inc.resolvedAtIso).toLocaleString('es-MX') : '',
+        inc.resolvedBy ?? '',
+        Number.isNaN(elapsedMin) ? '' : elapsedMin,
+        inc.notes ?? '',
+        inc.resolutionNotes ?? '',
+      ]
+        .map(escapeCsvCell)
+        .join(',');
+    }),
+  ];
+
+  const blob = new Blob(['\uFEFF' + lines.join('\r\n')], {
+    type: 'text/csv;charset=utf-8;',
+  });
+  triggerDownload(
+    blob,
+    `Schivo_Incidencias_Planta_${periodLabel.replace(/\s+/g, '_')}_${new Date().toISOString().slice(0, 10)}.csv`
   );
 }

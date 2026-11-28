@@ -4,9 +4,14 @@ import type {
   AuditRun,
   AuditTemplate,
   AuthUser,
+  ChemicalStockStatus,
   Department,
   Finding,
   PlantArea,
+  PlantIncident,
+  PlantIncidentSeverity,
+  PlantIncidentStatus,
+  PlantIncidentType,
   ShiftName,
   UserProfileRecord,
   UserRole,
@@ -43,9 +48,22 @@ function normalizeDepartment(raw: unknown): Department {
 }
 
 function normalizePlantArea(raw: unknown): PlantArea {
-  if (raw === 'GROB 350' || raw === 'Nakamura-Tome') return raw;
-  if (raw === 'Tornos CNC') return 'Nakamura-Tome';
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed === 'Tornos CNC') return 'Nakamura-Tome';
+    if (trimmed.length > 0) return trimmed;
+  }
   return 'GROB 350';
+}
+
+function normalizeOptionalArea(raw: unknown): PlantArea | undefined {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    if (trimmed === 'Tornos CNC') return 'Nakamura-Tome';
+    return trimmed;
+  }
+  return undefined;
 }
 
 async function dataUrlToBlob(dataUrl: string): Promise<{ blob: Blob; ext: string }> {
@@ -116,7 +134,7 @@ function mapProfileRow(row: Record<string, unknown>): UserProfileRecord {
     shift,
     shiftHours: getShiftHoursLabel(shift),
     department,
-    area: row.area ? normalizePlantArea(row.area) : undefined,
+    area: normalizeOptionalArea(row.area),
     plant: PLANT_OFFICIAL_NAME,
     password: String(row.password_hash ?? ''),
     active: row.active !== false,
@@ -252,6 +270,74 @@ export const supabaseService = {
     } catch (err) {
       return {
         ticket: { ...ticket, synced: false },
+        result: {
+          mode: 'supabase',
+          ok: false,
+          error: err instanceof Error ? err.message : 'Error de red Supabase',
+        },
+      };
+    }
+  },
+
+  async syncPlantIncident(
+    incident: PlantIncident
+  ): Promise<{ incident: PlantIncident; result: RemoteSyncResult }> {
+    if (!supabase) {
+      return { incident, result: { mode: 'local-fallback', ok: true } };
+    }
+
+    try {
+      const uploadedPhotoUrl = await uploadEvidencePhoto(
+        incident.photoDataUrl,
+        `plant-incidents/${incident.department}/${incident.id}`
+      );
+
+      const enrichedIncident: PlantIncident = {
+        ...incident,
+        photoDataUrl: uploadedPhotoUrl,
+        synced: true,
+      };
+
+      const { error } = await supabase.from('plant_incidents').upsert({
+        id: enrichedIncident.id,
+        type: enrichedIncident.type,
+        title: enrichedIncident.title,
+        operational_impact: enrichedIncident.operationalImpact,
+        severity: enrichedIncident.severity,
+        status: enrichedIncident.status,
+        chemical_status: enrichedIncident.chemicalStatus ?? null,
+        chemical_name: enrichedIncident.chemicalName ?? null,
+        department: enrichedIncident.department,
+        shift: enrichedIncident.shift,
+        reported_by: enrichedIncident.reportedBy,
+        reported_by_employee_number: enrichedIncident.reportedByEmployeeNumber ?? null,
+        notes: enrichedIncident.notes ?? null,
+        photo_url: enrichedIncident.photoDataUrl ?? null,
+        created_at_label: enrichedIncident.createdAt,
+        attended_at_label: enrichedIncident.attendedAt ?? null,
+        attended_at: enrichedIncident.attendedAtIso ?? null,
+        attended_by: enrichedIncident.attendedBy ?? null,
+        resolved_at_label: enrichedIncident.resolvedAt ?? null,
+        resolved_at: enrichedIncident.resolvedAtIso ?? null,
+        resolved_by: enrichedIncident.resolvedBy ?? null,
+        resolution_notes: enrichedIncident.resolutionNotes ?? null,
+        duration_seconds: enrichedIncident.durationSeconds ?? null,
+        duration_minutes: enrichedIncident.durationMinutes ?? null,
+        created_at: enrichedIncident.createdAtIso,
+      });
+
+      if (error) {
+        console.warn('[Schivo TPM plant_incidents sync error]', error.message);
+        return {
+          incident: { ...incident, photoDataUrl: uploadedPhotoUrl, synced: false },
+          result: { mode: 'supabase', ok: false, error: error.message },
+        };
+      }
+
+      return { incident: enrichedIncident, result: { mode: 'supabase', ok: true } };
+    } catch (err) {
+      return {
+        incident: { ...incident, synced: false },
         result: {
           mode: 'supabase',
           ok: false,
@@ -430,15 +516,21 @@ export const supabaseService = {
     templates?: AuditTemplate[];
     auditRuns?: AuditRun[];
     tickets?: Finding[];
+    plantIncidents?: PlantIncident[];
   }> {
     if (!supabase) return { pulled: false };
     try {
-      const [profRes, assetRes, tplRes, runRes, ticketRes] = await Promise.all([
+      const [profRes, assetRes, tplRes, runRes, ticketRes, plantIncRes] = await Promise.all([
         supabase.from('profiles').select('*').order('employee_number'),
         supabase.from('assets').select('*').order('code'),
         supabase.from('templates').select('*'),
         supabase.from('audit_runs').select('*').order('created_at', { ascending: false }).limit(1000),
         supabase.from('tickets').select('*').order('created_at', { ascending: false }).limit(1000),
+        supabase
+          .from('plant_incidents')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .limit(500),
       ]);
 
       const profiles =
@@ -537,7 +629,49 @@ export const supabaseService = {
             }))
           : undefined;
 
-      return { pulled: true, profiles, assets, templates, auditRuns, tickets };
+      const plantIncidents: PlantIncident[] | undefined =
+        !plantIncRes.error && plantIncRes.data
+          ? plantIncRes.data.map((r) => ({
+              id: String(r.id),
+              type: (r.type as PlantIncidentType) || 'falta_agua',
+              title: String(r.title || ''),
+              operationalImpact: String(r.operational_impact || ''),
+              severity: (r.severity as PlantIncidentSeverity) || 'Critica',
+              status: (r.status as PlantIncidentStatus) || 'Activo',
+              chemicalStatus: r.chemical_status
+                ? (r.chemical_status as ChemicalStockStatus)
+                : undefined,
+              chemicalName: r.chemical_name ? String(r.chemical_name) : undefined,
+              department: normalizeDepartment(r.department),
+              shift: r.shift === 'Turno Noche' ? 'Turno Noche' : 'Turno Día',
+              reportedBy: String(r.reported_by || 'Líder de Área'),
+              reportedByEmployeeNumber: r.reported_by_employee_number
+                ? String(r.reported_by_employee_number)
+                : undefined,
+              notes: r.notes ? String(r.notes) : undefined,
+              photoDataUrl: r.photo_url ? String(r.photo_url) : undefined,
+              createdAt: String(r.created_at_label || ''),
+              createdAtIso: r.created_at ? String(r.created_at) : new Date().toISOString(),
+              attendedAt: r.attended_at_label ? String(r.attended_at_label) : undefined,
+              attendedAtIso: r.attended_at ? String(r.attended_at) : undefined,
+              attendedBy: r.attended_by ? String(r.attended_by) : undefined,
+              resolvedAt: r.resolved_at_label ? String(r.resolved_at_label) : undefined,
+              resolvedAtIso: r.resolved_at ? String(r.resolved_at) : undefined,
+              resolvedBy: r.resolved_by ? String(r.resolved_by) : undefined,
+              resolutionNotes: r.resolution_notes ? String(r.resolution_notes) : undefined,
+              durationSeconds:
+                r.duration_seconds !== null && r.duration_seconds !== undefined
+                  ? Number(r.duration_seconds)
+                  : undefined,
+              durationMinutes:
+                r.duration_minutes !== null && r.duration_minutes !== undefined
+                  ? Number(r.duration_minutes)
+                  : undefined,
+              synced: true,
+            }))
+          : undefined;
+
+      return { pulled: true, profiles, assets, templates, auditRuns, tickets, plantIncidents };
     } catch (err) {
       console.warn('[Schivo TPM pullCloudSnapshot fallback]', err);
       return { pulled: false };

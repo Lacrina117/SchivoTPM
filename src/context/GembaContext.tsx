@@ -5,14 +5,24 @@ import type {
   AuditRun,
   AuditTemplate,
   ChecklistItem,
+  ChemicalStockStatus,
   Department,
   Finding,
   FindingStatus,
   PlantArea,
+  PlantIncident,
+  PlantIncidentStatus,
+  PlantIncidentType,
   ShiftName,
   UserRole,
   WeeklyCompliancePoint,
 } from '../types';
+import {
+  PLANT_INCIDENT_CATEGORIES,
+  canUserReportPlantIncidents,
+  canUserViewPlantIncidents,
+  getChemicalIncidentImpact,
+} from '../types/database';
 import {
   AUDIT_TEMPLATES,
   CURRENT_OPERATOR,
@@ -28,7 +38,7 @@ import {
 } from '../lib/offlineDb';
 import { syncService, type SyncStatusSnapshot } from '../lib/syncService';
 import { isSupabaseConfigured, supabaseService } from '../lib/supabase';
-import { getShiftHoursLabel } from '../utils/shiftHandoverCheck';
+import { getCurrentShiftBounds, getShiftHoursLabel } from '../utils/shiftHandoverCheck';
 import { useAuth } from './AuthContext';
 
 export interface ResolveTicketPayload {
@@ -67,6 +77,19 @@ export interface UpdateEmployeePayload {
   title?: string;
 }
 
+export interface CreatePlantIncidentPayload {
+  type: PlantIncidentType;
+  chemicalStatus?: ChemicalStockStatus;
+  chemicalName?: string;
+  notes?: string;
+  photoDataUrl?: string;
+}
+
+export interface ResolvePlantIncidentPayload {
+  resolutionNotes?: string;
+  resolvedBy?: string;
+}
+
 interface GembaContextValue {
   isReady: boolean;
   isSupabaseEnabled: boolean;
@@ -75,12 +98,14 @@ interface GembaContextValue {
   templates: AuditTemplate[];
   findings: Finding[];
   auditRuns: AuditRun[];
+  plantIncidents: PlantIncident[];
   weeklyData: WeeklyCompliancePoint[];
   isOnline: boolean;
   simulatedOffline: boolean;
   pendingSyncCount: number;
   pendingAuditsCount: number;
   pendingTicketsCount: number;
+  pendingPlantIncidentsCount: number;
   isSyncing: boolean;
   lastSyncedAt: string;
   toggleSimulatedOffline: () => void;
@@ -102,6 +127,17 @@ interface GembaContextValue {
     findingId: string,
     payload: ResolveTicketPayload
   ) => Promise<{ assetRestoredToOperational: boolean }>;
+  createPlantIncident: (
+    payload: CreatePlantIncidentPayload
+  ) => Promise<{ ok: boolean; error?: string; incident?: PlantIncident }>;
+  updatePlantIncidentStatus: (
+    incidentId: string,
+    status: Extract<PlantIncidentStatus, 'Activo' | 'En Atención'>
+  ) => Promise<{ ok: boolean; error?: string }>;
+  resolvePlantIncident: (
+    incidentId: string,
+    payload?: ResolvePlantIncidentPayload
+  ) => Promise<{ ok: boolean; error?: string; incident?: PlantIncident }>;
   updateAssetStatus: (assetId: string, status: AssetStatus) => Promise<void>;
   addAsset: (
     input: Pick<Asset, 'code' | 'name' | 'model' | 'area' | 'operator' | 'defaultTemplateId'>
@@ -149,6 +185,14 @@ function getFindingSortTime(finding: Finding): number {
   return 0;
 }
 
+function getPlantIncidentSortTime(incident: PlantIncident): number {
+  if (incident.createdAtIso) {
+    const parsed = Date.parse(incident.createdAtIso);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  return 0;
+}
+
 export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { user, isSuperAdmin, activeDepartment, syncActiveUserProfile } = useAuth();
   const [isReady, setIsReady] = useState(false);
@@ -159,6 +203,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [templates, setTemplates] = useState<AuditTemplate[]>(AUDIT_TEMPLATES);
   const [findings, setFindings] = useState<Finding[]>(INITIAL_FINDINGS);
   const [auditRuns, setAuditRuns] = useState<AuditRun[]>(INITIAL_AUDIT_RUNS);
+  const [plantIncidents, setPlantIncidents] = useState<PlantIncident[]>([]);
   const [simulatedOffline, setSimulatedOffline] = useState<boolean>(false);
   const [browserOnline, setBrowserOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true
@@ -166,6 +211,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [syncSnapshot, setSyncSnapshot] = useState<SyncStatusSnapshot>({
     pendingAuditsCount: 0,
     pendingTicketsCount: 0,
+    pendingPlantIncidentsCount: 0,
     totalPendingCount: 0,
     isSyncing: false,
     lastSyncedAt: 'Hace un momento',
@@ -176,13 +222,15 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const isOnline = browserOnline && !simulatedOffline;
 
   const refreshFromDb = useCallback(async () => {
-    const [dbProfiles, dbAssets, dbTemplates, dbFindings, dbRuns] = await Promise.all([
-      offlineDb.profiles.toArray(),
-      offlineDb.assets.toArray(),
-      offlineDb.templates.toArray(),
-      offlineDb.tickets.toArray(),
-      offlineDb.auditHistory.toArray(),
-    ]);
+    const [dbProfiles, dbAssets, dbTemplates, dbFindings, dbRuns, dbPlantIncidents] =
+      await Promise.all([
+        offlineDb.profiles.toArray(),
+        offlineDb.assets.toArray(),
+        offlineDb.templates.toArray(),
+        offlineDb.tickets.toArray(),
+        offlineDb.auditHistory.toArray(),
+        offlineDb.plantIncidents.toArray(),
+      ]);
 
     const normalizedFindings = dbFindings.map((f) =>
       (f.status as string) === 'Cerrado' ? { ...f, status: 'Resuelto' as FindingStatus } : f
@@ -205,6 +253,12 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return diff !== 0 ? diff : b.id.localeCompare(a.id);
       })
     );
+    setPlantIncidents(
+      [...dbPlantIncidents].sort((a, b) => {
+        const diff = getPlantIncidentSortTime(b) - getPlantIncidentSortTime(a);
+        return diff !== 0 ? diff : b.id.localeCompare(a.id);
+      })
+    );
   }, []);
 
   const refreshFromCloud = useCallback(async () => {
@@ -213,12 +267,13 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return;
     }
 
-    // Drain any queued offline audits/tickets FIRST so local plant records are never clobbered by stale cloud state
-    const [pendingA, pendingT] = await Promise.all([
+    // Drain any queued offline records FIRST so local plant records are never clobbered by stale cloud state
+    const [pendingA, pendingT, pendingP] = await Promise.all([
       offlineDb.pendingAudits.count(),
       offlineDb.pendingTickets.count(),
+      offlineDb.pendingPlantIncidents.count(),
     ]);
-    if (pendingA > 0 || pendingT > 0) {
+    if (pendingA > 0 || pendingT > 0 || pendingP > 0) {
       await syncService.syncPendingQueue('auto-online');
     }
 
@@ -233,8 +288,10 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         offlineDb.templates,
         offlineDb.auditHistory,
         offlineDb.tickets,
+        offlineDb.plantIncidents,
         offlineDb.pendingAudits,
         offlineDb.pendingTickets,
+        offlineDb.pendingPlantIncidents,
       ],
       async () => {
         if (cloud.profiles && cloud.profiles.length > 0) {
@@ -281,6 +338,21 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
           if (localPendingTickets.length > 0) {
             await offlineDb.tickets.bulkPut(localPendingTickets);
+          }
+        }
+        if (cloud.plantIncidents) {
+          const pendingIncidentIds = new Set(
+            (await offlineDb.pendingPlantIncidents.toArray()).map((p) => p.id)
+          );
+          const localPendingIncidents = (await offlineDb.plantIncidents.toArray()).filter((i) =>
+            pendingIncidentIds.has(i.id)
+          );
+          await offlineDb.plantIncidents.clear();
+          if (cloud.plantIncidents.length > 0) {
+            await offlineDb.plantIncidents.bulkPut(cloud.plantIncidents);
+          }
+          if (localPendingIncidents.length > 0) {
+            await offlineDb.plantIncidents.bulkPut(localPendingIncidents);
           }
         }
       }
@@ -754,6 +826,216 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return { assetRestoredToOperational };
   };
 
+  // =========================================================================
+  // INCIDENCIAS GENERALES DE PLANTA (Offline Dexie + Supabase Sync)
+  // =========================================================================
+
+  const createPlantIncident: GembaContextValue['createPlantIncident'] = async (payload) => {
+    if (!canUserReportPlantIncidents(user) || !user) {
+      return {
+        ok: false,
+        error:
+          'Solo los Líderes (Supervisores) de Maquinado o Calidad pueden reportar incidencias generales de planta.',
+      };
+    }
+
+    const meta = PLANT_INCIDENT_CATEGORIES[payload.type];
+    let severity = meta.defaultSeverity;
+    let operationalImpact = meta.operationalImpact;
+    let title = meta.label;
+    let chemicalStatus: ChemicalStockStatus | undefined;
+    let chemicalName: string | undefined;
+
+    if (payload.type === 'falta_quimico') {
+      if (!payload.chemicalStatus) {
+        return {
+          ok: false,
+          error: 'Selecciona el estado del químico (Por terminarse o Agotado).',
+        };
+      }
+      const trimmedChem = payload.chemicalName?.trim() ?? '';
+      if (!trimmedChem) {
+        return {
+          ok: false,
+          error: 'Indica qué químico específico hace falta.',
+        };
+      }
+      chemicalStatus = payload.chemicalStatus;
+      chemicalName = trimmedChem;
+      severity = chemicalStatus === 'agotado' ? 'Critica' : 'Preventiva';
+      operationalImpact = getChemicalIncidentImpact(chemicalStatus);
+      title =
+        chemicalStatus === 'agotado'
+          ? `Químico Agotado: ${trimmedChem}`
+          : `Químico Por Terminarse: ${trimmedChem}`;
+    }
+
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const nowLabel = formatNowTime();
+    const autoShift = getCurrentShiftBounds(now).shift;
+
+    const incident: PlantIncident = {
+      id: generateShortId('INC'),
+      type: payload.type,
+      title,
+      operationalImpact,
+      severity,
+      status: 'Activo',
+      chemicalStatus,
+      chemicalName,
+      department: user.department,
+      shift: autoShift,
+      reportedBy: `${user.name} (#${user.employeeNumber})`,
+      reportedByEmployeeNumber: user.employeeNumber,
+      notes: payload.notes?.trim() || undefined,
+      photoDataUrl: payload.photoDataUrl,
+      createdAt: nowLabel,
+      createdAtIso: nowIso,
+      synced: false,
+    };
+
+    await offlineDb.transaction(
+      'rw',
+      [offlineDb.plantIncidents, offlineDb.pendingPlantIncidents],
+      async () => {
+        await offlineDb.plantIncidents.put(incident);
+        await offlineDb.pendingPlantIncidents.put({
+          id: incident.id,
+          type: incident.type,
+          severity: incident.severity,
+          createdAt: nowLabel,
+          payload: incident,
+        });
+      }
+    );
+
+    await refreshFromDb();
+    await syncService.emitStatus();
+
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
+    }
+
+    const latest = (await offlineDb.plantIncidents.get(incident.id)) ?? incident;
+    return { ok: true, incident: latest };
+  };
+
+  const updatePlantIncidentStatus: GembaContextValue['updatePlantIncidentStatus'] = async (
+    incidentId,
+    status
+  ) => {
+    if (!canUserViewPlantIncidents(user) || !user) {
+      return { ok: false, error: 'Sin permisos para actualizar incidencias de planta.' };
+    }
+
+    const existing = await offlineDb.plantIncidents.get(incidentId);
+    if (!existing) {
+      return { ok: false, error: 'Incidencia no encontrada.' };
+    }
+
+    const nowLabel = formatNowTime();
+    const nowIso = new Date().toISOString();
+    const actor = `${user.name} (#${user.employeeNumber})`;
+
+    const updated: PlantIncident = {
+      ...existing,
+      status,
+      attendedAt: status === 'En Atención' ? existing.attendedAt ?? nowLabel : existing.attendedAt,
+      attendedAtIso:
+        status === 'En Atención' ? existing.attendedAtIso ?? nowIso : existing.attendedAtIso,
+      attendedBy: status === 'En Atención' ? existing.attendedBy ?? actor : existing.attendedBy,
+      synced: false,
+    };
+
+    await offlineDb.transaction(
+      'rw',
+      [offlineDb.plantIncidents, offlineDb.pendingPlantIncidents],
+      async () => {
+        await offlineDb.plantIncidents.put(updated);
+        await offlineDb.pendingPlantIncidents.put({
+          id: updated.id,
+          type: updated.type,
+          severity: updated.severity,
+          createdAt: updated.createdAt,
+          payload: updated,
+        });
+      }
+    );
+
+    await refreshFromDb();
+    await syncService.emitStatus();
+
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
+    }
+
+    return { ok: true };
+  };
+
+  const resolvePlantIncident: GembaContextValue['resolvePlantIncident'] = async (
+    incidentId,
+    payload
+  ) => {
+    if (!canUserViewPlantIncidents(user) || !user) {
+      return { ok: false, error: 'Sin permisos para cerrar incidencias de planta.' };
+    }
+
+    const existing = await offlineDb.plantIncidents.get(incidentId);
+    if (!existing) {
+      return { ok: false, error: 'Incidencia no encontrada.' };
+    }
+
+    const now = new Date();
+    const resolvedAtIso = now.toISOString();
+    const resolvedAtLabel = formatNowTime();
+    const startedMs = Date.parse(existing.createdAtIso);
+    const durationSeconds = !Number.isNaN(startedMs)
+      ? Math.max(0, Math.round((now.getTime() - startedMs) / 1000))
+      : 0;
+    const durationMinutes = Math.max(1, Math.round(durationSeconds / 60));
+
+    const resolvedIncident: PlantIncident = {
+      ...existing,
+      status: 'Resuelto',
+      resolvedAt: resolvedAtLabel,
+      resolvedAtIso,
+      resolvedBy: payload?.resolvedBy ?? `${user.name} (#${user.employeeNumber})`,
+      resolutionNotes: payload?.resolutionNotes?.trim() || existing.resolutionNotes,
+      durationSeconds,
+      durationMinutes,
+      synced: false,
+    };
+
+    await offlineDb.transaction(
+      'rw',
+      [offlineDb.plantIncidents, offlineDb.pendingPlantIncidents],
+      async () => {
+        await offlineDb.plantIncidents.put(resolvedIncident);
+        await offlineDb.pendingPlantIncidents.put({
+          id: resolvedIncident.id,
+          type: resolvedIncident.type,
+          severity: resolvedIncident.severity,
+          createdAt: resolvedIncident.createdAt,
+          payload: resolvedIncident,
+        });
+      }
+    );
+
+    await refreshFromDb();
+    await syncService.emitStatus();
+
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
+    }
+
+    const latest = (await offlineDb.plantIncidents.get(incidentId)) ?? resolvedIncident;
+    return { ok: true, incident: latest };
+  };
+
   const updateAssetStatus = async (assetId: string, status: AssetStatus) => {
     await offlineDb.assets.update(assetId, { status });
     const updated = await offlineDb.assets.get(assetId);
@@ -924,7 +1206,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       shift: payload.shift,
       shiftHours: getShiftHoursLabel(payload.shift),
       department: payload.department,
-      area: payload.department === 'Maquinado' ? payload.area : undefined,
+      area: payload.area?.trim() || undefined,
       plant: PLANT_OFFICIAL_NAME,
       password: cleanPwd,
       active: true,
@@ -962,7 +1244,10 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       shift: payload.shift,
       shiftHours: getShiftHoursLabel(payload.shift),
       department: payload.department,
-      area: payload.department === 'Maquinado' ? payload.area ?? existing.area : undefined,
+      area:
+        payload.area !== undefined
+          ? payload.area.trim() || undefined
+          : existing.area,
       title:
         payload.title?.trim() ||
         (payload.role === 'super_admin'
@@ -1114,12 +1399,14 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         templates,
         findings,
         auditRuns,
+        plantIncidents,
         weeklyData,
         isOnline,
         simulatedOffline,
         pendingSyncCount: syncSnapshot.totalPendingCount,
         pendingAuditsCount: syncSnapshot.pendingAuditsCount,
         pendingTicketsCount: syncSnapshot.pendingTicketsCount,
+        pendingPlantIncidentsCount: syncSnapshot.pendingPlantIncidentsCount,
         isSyncing: syncSnapshot.isSyncing,
         lastSyncedAt: syncSnapshot.lastSyncedAt,
         toggleSimulatedOffline,
@@ -1131,6 +1418,9 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         createQuickTicket,
         updateFindingStatus,
         resolveFinding,
+        createPlantIncident,
+        updatePlantIncidentStatus,
+        resolvePlantIncident,
         updateAssetStatus,
         addAsset,
         deleteAsset,

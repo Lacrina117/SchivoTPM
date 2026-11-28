@@ -4,6 +4,7 @@ import { isSupabaseConfigured, supabaseService } from './supabase';
 export interface SyncStatusSnapshot {
   pendingAuditsCount: number;
   pendingTicketsCount: number;
+  pendingPlantIncidentsCount: number;
   totalPendingCount: number;
   isSyncing: boolean;
   lastSyncedAt: string;
@@ -73,14 +74,17 @@ class OfflineSyncService {
   }
 
   async getSnapshot(): Promise<SyncStatusSnapshot> {
-    const [pendingAuditsCount, pendingTicketsCount] = await Promise.all([
-      offlineDb.pendingAudits.count(),
-      offlineDb.pendingTickets.count(),
-    ]);
+    const [pendingAuditsCount, pendingTicketsCount, pendingPlantIncidentsCount] =
+      await Promise.all([
+        offlineDb.pendingAudits.count(),
+        offlineDb.pendingTickets.count(),
+        offlineDb.pendingPlantIncidents.count(),
+      ]);
     return {
       pendingAuditsCount,
       pendingTicketsCount,
-      totalPendingCount: pendingAuditsCount + pendingTicketsCount,
+      pendingPlantIncidentsCount,
+      totalPendingCount: pendingAuditsCount + pendingTicketsCount + pendingPlantIncidentsCount,
       isSyncing: this.isSyncing,
       lastSyncedAt: this.lastSyncedAt,
       lastSyncSummary: this.lastSyncSummary,
@@ -107,12 +111,14 @@ class OfflineSyncService {
       return 0;
     }
 
-    const [queuedAudits, queuedTickets] = await Promise.all([
+    const [queuedAudits, queuedTickets, queuedPlantIncidents] = await Promise.all([
       offlineDb.pendingAudits.toArray(),
       offlineDb.pendingTickets.toArray(),
+      offlineDb.pendingPlantIncidents.toArray(),
     ]);
 
-    const total = queuedAudits.length + queuedTickets.length;
+    const total =
+      queuedAudits.length + queuedTickets.length + queuedPlantIncidents.length;
     if (total === 0) {
       await this.emitStatus();
       return 0;
@@ -142,16 +148,26 @@ class OfflineSyncService {
         })
       );
 
+      const plantIncidentResults = await Promise.all(
+        queuedPlantIncidents.map(async (rec) => {
+          const { incident, result } = await supabaseService.syncPlantIncident(rec.payload);
+          return { id: rec.id, incident, ok: result.ok };
+        })
+      );
+
       const succeededAudits = auditResults.filter((a) => a.ok);
       const succeededTickets = ticketResults.filter((t) => t.ok);
+      const succeededIncidents = plantIncidentResults.filter((p) => p.ok);
 
       await offlineDb.transaction(
         'rw',
         [
           offlineDb.pendingAudits,
           offlineDb.pendingTickets,
+          offlineDb.pendingPlantIncidents,
           offlineDb.auditHistory,
           offlineDb.tickets,
+          offlineDb.plantIncidents,
         ],
         async () => {
           for (const item of succeededAudits) {
@@ -162,6 +178,11 @@ class OfflineSyncService {
           for (const item of succeededTickets) {
             await offlineDb.tickets.put({ ...item.ticket, synced: true });
             await offlineDb.pendingTickets.delete(item.id);
+          }
+
+          for (const item of succeededIncidents) {
+            await offlineDb.plantIncidents.put({ ...item.incident, synced: true });
+            await offlineDb.pendingPlantIncidents.delete(item.id);
           }
         }
       );
@@ -182,7 +203,8 @@ class OfflineSyncService {
         );
       }
 
-      const syncedCount = succeededAudits.length + succeededTickets.length;
+      const syncedCount =
+        succeededAudits.length + succeededTickets.length + succeededIncidents.length;
       const failedCount = total - syncedCount;
 
       if (syncedCount > 0) {
@@ -191,7 +213,7 @@ class OfflineSyncService {
       this.lastSyncSummary =
         failedCount > 0
           ? `${syncedCount} sincronizado(s), ${failedCount} pendiente(s) por reintentar`
-          : `${succeededAudits.length} auditoría(s) y ${succeededTickets.length} ticket(s) sincronizados (${
+          : `${succeededAudits.length} auditoría(s), ${succeededTickets.length} ticket(s) y ${succeededIncidents.length} incidencia(s) sincronizados (${
               isSupabaseConfigured ? 'Supabase' : 'Local'
             })`;
       return syncedCount;

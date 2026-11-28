@@ -15,6 +15,7 @@ import {
   QrCode,
   RefreshCw,
   Search,
+  Siren,
   Trash2,
   Users,
   Wrench,
@@ -32,6 +33,7 @@ import {
 import { KPICard } from '../components/KPICard';
 import { HourlyComplianceBoard } from '../components/HourlyComplianceBoard';
 import { ScheduleCalendar } from '../components/ScheduleCalendar';
+import { PlantIncidentAlertBanner } from '../components/PlantIncidentAlertBanner';
 import { useGemba } from '../context/GembaContext';
 import { useTheme } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
@@ -57,13 +59,21 @@ function formatSpanishDateHeading(): string {
 export const Dashboard: React.FC = () => {
   const navigate = useNavigate();
   const { isDark } = useTheme();
-  const { user, isSupervisor, isSuperAdmin, setActiveDepartment } = useAuth();
+  const {
+    user,
+    isSupervisor,
+    isSuperAdmin,
+    canReportPlantIncidents,
+    canViewPlantIncidents,
+    setActiveDepartment,
+  } = useAuth();
   const {
     profiles,
     assets: allAssets,
     templates,
     findings: allFindings,
     auditRuns: allAuditRuns,
+    plantIncidents,
     isOnline,
     pendingSyncCount,
     isSyncing,
@@ -316,6 +326,17 @@ export const Dashboard: React.FC = () => {
               )}
             </span>
 
+            {canReportPlantIncidents && (
+              <button
+                type="button"
+                onClick={() => navigate('/incidencias-planta')}
+                className="min-h-10 px-3.5 rounded-xl bg-[#E05252] hover:bg-[#c83e3e] text-white text-xs font-black inline-flex items-center gap-1.5 shadow-sm cursor-pointer transition-colors"
+              >
+                <Siren className="w-4 h-4 shrink-0" />
+                <span>Reportar Problema de Planta</span>
+              </button>
+            )}
+
             {pendingSyncCount > 0 && isOnline && (
               <button
                 type="button"
@@ -329,6 +350,14 @@ export const Dashboard: React.FC = () => {
           </div>
         </div>
       </section>
+
+      {/* ACTIVE CRITICAL PLANT INCIDENTS BANNER (Visible strictly to Maquinado/Calidad Leaders & super_admin) */}
+      {canViewPlantIncidents && (
+        <PlantIncidentAlertBanner
+          incidents={plantIncidents}
+          onViewIncidents={() => navigate('/supervision?tab=incidencias')}
+        />
+      )}
 
       {/* SUPER_ADMIN DEPARTMENT SELECTOR ON INICIO (Todas las áreas o área específica) */}
       {isSuperAdmin && (

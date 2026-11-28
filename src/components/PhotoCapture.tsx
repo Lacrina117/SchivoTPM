@@ -7,6 +7,7 @@ interface PhotoCaptureProps {
   onChange: (dataUrl: string | undefined) => void;
   assetCode: string;
   itemTitle: string;
+  optional?: boolean;
 }
 
 function createSimulatedPhotoSvg(assetCode: string, itemTitle: string): string {
@@ -33,6 +34,7 @@ export const PhotoCapture: React.FC<PhotoCaptureProps> = ({
   onChange,
   assetCode,
   itemTitle,
+  optional = false,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [isCompressing, setIsCompressing] = useState(false);
@@ -86,7 +88,12 @@ export const PhotoCapture: React.FC<PhotoCaptureProps> = ({
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <span className="text-sm font-extrabold text-[#0E2A47] dark:text-slate-200">
-          Fotografía de Evidencia <span className="text-[#E05252]">* (Obligatoria)</span>
+          Fotografía de Evidencia{' '}
+          {optional ? (
+            <span className="text-slate-500 dark:text-slate-400 font-bold">(Opcional)</span>
+          ) : (
+            <span className="text-[#E05252]">* (Obligatoria)</span>
+          )}
         </span>
         {photoDataUrl && (
           <span className="inline-flex items-center gap-1 text-xs font-extrabold text-[#3f7c2a] dark:text-[#74B85B]">
