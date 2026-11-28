@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import type { AuthUser } from '../types';
+import type { AuthUser, Department } from '../types/database';
+import { DEPARTMENTS } from '../types/database';
 import { supabaseService } from '../lib/supabase';
 import { getShiftHoursLabel } from '../utils/shiftHandoverCheck';
 
@@ -9,10 +10,18 @@ interface AuthContextValue {
   user: AuthUser | null;
   isAuthenticated: boolean;
   isSupervisor: boolean;
-  loginMachinist: (employeeNumber: string) => Promise<{ ok: boolean; error?: string }>;
+  isSuperAdmin: boolean;
+  activeDepartment: Department;
+  setActiveDepartment: (department: Department) => void;
+  loginMachinist: (
+    employeeNumber: string,
+    password: string,
+    department: Department
+  ) => Promise<{ ok: boolean; error?: string }>;
   loginSupervisor: (
     employeeNumber: string,
-    password: string
+    password: string,
+    department: Department
   ) => Promise<{ ok: boolean; error?: string }>;
   syncActiveUserProfile: (nextUser: AuthUser) => void;
   logout: () => void;
@@ -24,14 +33,25 @@ function normalizeShiftHours(shift: AuthUser['shift']): string {
   return getShiftHoursLabel(shift);
 }
 
+function normalizeDept(raw: unknown): Department {
+  if (typeof raw === 'string' && (DEPARTMENTS as string[]).includes(raw)) {
+    return raw as Department;
+  }
+  return 'Maquinado';
+}
+
 function loadPersistedUser(): AuthUser | null {
   try {
     const raw = localStorage.getItem(AUTH_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as AuthUser;
     if (parsed && parsed.employeeNumber && parsed.name && parsed.role) {
+      const dept = normalizeDept(parsed.department);
+      const activeDept = normalizeDept(parsed.activeDepartment ?? dept);
       return {
         ...parsed,
+        department: dept,
+        activeDepartment: parsed.role === 'super_admin' ? activeDept : dept,
         shiftHours: normalizeShiftHours(parsed.shift),
       };
     }
@@ -56,10 +76,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [user]);
 
-  const loginMachinist = async (employeeNumber: string) => {
+  const loginMachinist = async (
+    employeeNumber: string,
+    password: string,
+    department: Department
+  ) => {
     const res = await supabaseService.authenticateEmployee({
       employeeNumber,
+      password,
       expectedRoleGroup: 'maquinista',
+      department,
     });
     if (res.user) {
       setUser(res.user);
@@ -68,11 +94,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return { ok: false, error: res.error };
   };
 
-  const loginSupervisor = async (employeeNumber: string, password: string) => {
+  const loginSupervisor = async (
+    employeeNumber: string,
+    password: string,
+    department: Department
+  ) => {
     const res = await supabaseService.authenticateEmployee({
       employeeNumber,
       password,
       expectedRoleGroup: 'supervisor',
+      department,
     });
     if (res.user) {
       setUser(res.user);
@@ -81,20 +112,42 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return { ok: false, error: res.error };
   };
 
+  const setActiveDepartment = useCallback((department: Department) => {
+    setUser((prev) => {
+      if (!prev || prev.role !== 'super_admin') return prev;
+      if (prev.activeDepartment === department) return prev;
+      return { ...prev, activeDepartment: department };
+    });
+  }, []);
+
   const syncActiveUserProfile = useCallback((nextUser: AuthUser) => {
     setUser((prev) => {
       if (!prev || prev.employeeNumber !== nextUser.employeeNumber) return prev;
+      const nextDept = normalizeDept(nextUser.department);
+      const nextActiveDept =
+        nextUser.role === 'super_admin'
+          ? prev.activeDepartment ?? nextDept
+          : nextDept;
+      const normalizedShiftHours = normalizeShiftHours(nextUser.shift);
+
       if (
         prev.name === nextUser.name &&
         prev.role === nextUser.role &&
         prev.shift === nextUser.shift &&
-        prev.shiftHours === nextUser.shiftHours &&
-        prev.area === nextUser.area &&
+        prev.shiftHours === normalizedShiftHours &&
+        prev.department === nextDept &&
+        prev.activeDepartment === nextActiveDept &&
+        (prev.area ?? undefined) === (nextUser.area ?? undefined) &&
         prev.title === nextUser.title
       ) {
         return prev;
       }
-      return { ...nextUser, shiftHours: normalizeShiftHours(nextUser.shift) };
+      return {
+        ...nextUser,
+        department: nextDept,
+        activeDepartment: nextActiveDept,
+        shiftHours: normalizedShiftHours,
+      };
     });
   }, []);
 
@@ -102,7 +155,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setUser(null);
   };
 
-  const isSupervisor = user?.role === 'supervisor' || user?.role === 'admin';
+  const isSuperAdmin = user?.role === 'super_admin';
+  const isSupervisor =
+    isSuperAdmin || user?.role === 'supervisor' || user?.role === 'admin';
+  const activeDepartment: Department = isSuperAdmin
+    ? user?.activeDepartment ?? user?.department ?? 'Maquinado'
+    : user?.department ?? 'Maquinado';
 
   return (
     <AuthContext.Provider
@@ -110,6 +168,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         user,
         isAuthenticated: Boolean(user),
         isSupervisor,
+        isSuperAdmin,
+        activeDepartment,
+        setActiveDepartment,
         loginMachinist,
         loginSupervisor,
         syncActiveUserProfile,

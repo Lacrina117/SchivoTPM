@@ -7,9 +7,9 @@ import type {
 } from '../types';
 
 export const CURRENT_OPERATOR = {
-  name: 'Supervisor Principal',
-  badge: '9001',
-  role: 'Supervisor / Líder',
+  name: 'Admin',
+  badge: '3100',
+  role: 'Admin',
   shift: 'Turno Día (7:00 AM - 7:00 PM)',
   plant: 'Schivo Manufacturing Mexico SA de CV',
 };

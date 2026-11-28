@@ -7,6 +7,7 @@ create table if not exists public.assets (
   name text not null,
   model text not null,
   area text not null,
+  department text not null default 'Maquinado',
   status text not null default 'Operativa',
   last_audit_at text,
   last_compliance integer default 100,
@@ -32,6 +33,7 @@ create table if not exists public.audit_runs (
   asset_code text not null,
   asset_name text not null,
   area text not null,
+  department text not null default 'Maquinado',
   template_id text,
   template_name text not null,
   category text not null,
@@ -56,6 +58,7 @@ create table if not exists public.tickets (
   asset_code text not null,
   asset_name text not null,
   area text not null,
+  department text not null default 'Maquinado',
   category text not null,
   item_title text not null,
   description text not null,
@@ -73,16 +76,17 @@ create table if not exists public.tickets (
   created_at timestamptz default now()
 );
 
--- Tabla de perfiles y roles (Maquinista / Supervisor / Admin)
+-- Tabla de perfiles y roles (Maquinista / Supervisor / Admin / Admin Principal)
 create table if not exists public.profiles (
   id uuid primary key default gen_random_uuid(),
   employee_number text unique not null,
   full_name text not null,
-  role text not null check (role in ('maquinista', 'supervisor', 'admin')) default 'maquinista',
+  role text not null check (role in ('maquinista', 'supervisor', 'admin', 'super_admin')) default 'maquinista',
   title text,
   shift text not null default 'Turno Día',
+  department text not null default 'Maquinado',
   area text,
-  password_hash text, -- Requerido únicamente para roles supervisor / admin
+  password_hash text not null, -- Obligatorio para todo el personal (Operadores, Supervisores y Admin)
   active boolean default true,
   created_at timestamptz default now()
 );

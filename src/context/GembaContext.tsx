@@ -5,6 +5,7 @@ import type {
   AuditRun,
   AuditTemplate,
   ChecklistItem,
+  Department,
   Finding,
   FindingStatus,
   PlantArea,
@@ -51,8 +52,19 @@ export interface CreateEmployeePayload {
   role: UserRole;
   title?: string;
   shift: ShiftName;
+  department: Department;
   area?: PlantArea;
-  password?: string;
+  password: string;
+}
+
+export interface UpdateEmployeePayload {
+  employeeNumber: string;
+  name: string;
+  role: UserRole;
+  shift: ShiftName;
+  department: Department;
+  area?: PlantArea;
+  title?: string;
 }
 
 interface GembaContextValue {
@@ -97,6 +109,8 @@ interface GembaContextValue {
   saveTemplate: (template: AuditTemplate) => Promise<void>;
   deleteTemplate: (templateId: string) => Promise<void>;
   createEmployeeProfile: (payload: CreateEmployeePayload) => Promise<{ ok: boolean; error?: string; profile?: UserProfileRecord }>;
+  updateEmployeeProfile: (payload: UpdateEmployeePayload) => Promise<{ ok: boolean; error?: string; profile?: UserProfileRecord }>;
+  resetEmployeePassword: (employeeNumber: string, newPassword: string) => Promise<{ ok: boolean; error?: string }>;
   deleteEmployeeProfile: (employeeNumber: string) => Promise<void>;
   resetDemoData: () => Promise<void>;
 }
@@ -134,7 +148,7 @@ function getFindingSortTime(finding: Finding): number {
 }
 
 export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { user, syncActiveUserProfile } = useAuth();
+  const { user, activeDepartment, syncActiveUserProfile } = useAuth();
   const [isReady, setIsReady] = useState(false);
   const lastPulledUserEmpRef = useRef<string | null>(null);
   const initialPullDoneRef = useRef(false);
@@ -349,6 +363,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const savedRun: AuditRun = {
       ...runInput,
       id: runId,
+      department: runInput.department ?? activeDepartment ?? 'Maquinado',
       createdAtIso: nowIso,
       synced: false,
     };
@@ -373,6 +388,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           assetCode: runInput.assetCode,
           assetName: runInput.assetName,
           area: runInput.area,
+          department: runInput.department ?? activeDepartment ?? 'Maquinado',
           category: runInput.category,
           itemTitle: item?.title ?? `Punto #${idx + 1}`,
           description:
@@ -468,6 +484,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       assetCode: asset.code,
       assetName: asset.name,
       area: asset.area,
+      department: asset.department ?? activeDepartment ?? 'Maquinado',
       category: payload.category,
       itemTitle: payload.itemTitle,
       description: payload.description.trim(),
@@ -656,6 +673,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       name: input.name.trim(),
       model: input.model.trim() || 'Equipo Industrial CNC',
       area: input.area,
+      department: activeDepartment ?? 'Maquinado',
       status: 'Operativa',
       lastAuditAt: 'Sin recorrido',
       lastCompliance: 100,
@@ -772,11 +790,15 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const createEmployeeProfile: GembaContextValue['createEmployeeProfile'] = async (payload) => {
     const cleanEmp = payload.employeeNumber.trim().replace(/^#/, '');
+    const cleanPwd = payload.password.trim();
     if (!cleanEmp || !payload.name.trim()) {
       return { ok: false, error: 'Ingresa el número de empleado y nombre completo.' };
     }
-    if ((payload.role === 'supervisor' || payload.role === 'admin') && !payload.password?.trim()) {
-      return { ok: false, error: 'Los supervisores / líderes requieren una contraseña.' };
+    if (!cleanPwd || cleanPwd.length < 4) {
+      return {
+        ok: false,
+        error: 'La contraseña es obligatoria para todo el personal (mínimo 4 caracteres).',
+      };
     }
 
     const existing = await offlineDb.profiles.get(cleanEmp);
@@ -791,12 +813,17 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       role: payload.role,
       title:
         payload.title?.trim() ||
-        (payload.role === 'maquinista' ? 'Maquinista CNC' : 'Supervisor / Líder'),
+        (payload.role === 'super_admin'
+          ? 'Admin Principal'
+          : payload.role === 'maquinista'
+            ? `Operador de ${payload.department}`
+            : `Supervisor / Líder de ${payload.department}`),
       shift: payload.shift,
       shiftHours: getShiftHoursLabel(payload.shift),
-      area: payload.area,
+      department: payload.department,
+      area: payload.department === 'Maquinado' ? payload.area : undefined,
       plant: PLANT_OFFICIAL_NAME,
-      password: payload.role === 'maquinista' ? undefined : payload.password?.trim(),
+      password: cleanPwd,
       active: true,
     };
 
@@ -814,6 +841,80 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
     await refreshFromDb();
     return { ok: true, profile: record };
+  };
+
+  const updateEmployeeProfile: GembaContextValue['updateEmployeeProfile'] = async (payload) => {
+    const existing = await offlineDb.profiles.get(payload.employeeNumber);
+    if (!existing) {
+      return { ok: false, error: `No se encontró el usuario #${payload.employeeNumber}.` };
+    }
+    if (!payload.name.trim()) {
+      return { ok: false, error: 'El nombre completo es obligatorio.' };
+    }
+
+    const updated: UserProfileRecord = {
+      ...existing,
+      name: payload.name.trim(),
+      role: payload.role,
+      shift: payload.shift,
+      shiftHours: getShiftHoursLabel(payload.shift),
+      department: payload.department,
+      area: payload.department === 'Maquinado' ? payload.area ?? existing.area : undefined,
+      title:
+        payload.title?.trim() ||
+        (payload.role === 'super_admin'
+          ? 'Admin Principal'
+          : payload.role === 'maquinista'
+            ? `Operador de ${payload.department}`
+            : `Supervisor / Líder de ${payload.department}`),
+    };
+
+    await offlineDb.profiles.put(updated);
+    if (syncService.isEffectivelyOnline()) {
+      const syncRes = await supabaseService.upsertProfile(updated);
+      if (!syncRes.ok) {
+        await offlineDb.profiles.put(existing);
+        await refreshFromDb();
+        return {
+          ok: false,
+          error: `No se pudo actualizar en Supabase: ${syncRes.error ?? 'Error de conexión'}`,
+        };
+      }
+    }
+    await refreshFromDb();
+    return { ok: true, profile: updated };
+  };
+
+  const resetEmployeePassword: GembaContextValue['resetEmployeePassword'] = async (
+    employeeNumber,
+    newPassword
+  ) => {
+    const cleanPwd = newPassword.trim();
+    if (!cleanPwd || cleanPwd.length < 4) {
+      return { ok: false, error: 'La nueva contraseña debe tener al menos 4 caracteres.' };
+    }
+    const existing = await offlineDb.profiles.get(employeeNumber);
+    if (!existing) {
+      return { ok: false, error: `No se encontró el empleado #${employeeNumber}.` };
+    }
+
+    const updated: UserProfileRecord = { ...existing, password: cleanPwd };
+    await offlineDb.profiles.put(updated);
+
+    if (syncService.isEffectivelyOnline()) {
+      const syncRes = await supabaseService.resetProfilePassword(employeeNumber, cleanPwd);
+      if (!syncRes.ok) {
+        await offlineDb.profiles.put(existing);
+        await refreshFromDb();
+        return {
+          ok: false,
+          error: `No se pudo restablecer en Supabase: ${syncRes.error ?? 'Error de conexión'}`,
+        };
+      }
+    }
+
+    await refreshFromDb();
+    return { ok: true };
   };
 
   const deleteEmployeeProfile = async (employeeNumber: string) => {
@@ -939,6 +1040,8 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         saveTemplate,
         deleteTemplate,
         createEmployeeProfile,
+        updateEmployeeProfile,
+        resetEmployeePassword,
         deleteEmployeeProfile,
         resetDemoData,
       }}

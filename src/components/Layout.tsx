@@ -26,7 +26,7 @@ export const Layout: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const { isDark, toggleTheme } = useTheme();
-  const { user, isSupervisor, logout } = useAuth();
+  const { user, isSupervisor, isSuperAdmin, activeDepartment, logout } = useAuth();
   const {
     isOnline,
     pendingSyncCount,
@@ -142,7 +142,7 @@ export const Layout: React.FC = () => {
               )}
               {to === '/supervision' && (
                 <span className="px-2 py-0.5 text-[10px] font-black rounded-md bg-[#92C020] text-[#0E2A47]">
-                  LÍDER
+                  {isSuperAdmin ? 'ADMIN' : 'LÍDER'}
                 </span>
               )}
             </NavLink>
@@ -154,7 +154,11 @@ export const Layout: React.FC = () => {
           <div className="rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3.5">
             <div className="flex items-center justify-between mb-1">
               <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                {isSupervisor ? 'Supervisor / Líder' : 'Maquinista'}
+                {isSuperAdmin
+                  ? 'Admin Principal'
+                  : isSupervisor
+                    ? 'Supervisor / Líder'
+                    : 'Operador'}
               </span>
               <span className="text-[11px] font-mono font-extrabold text-[#2E75B6] dark:text-cyan-400">
                 #{user?.employeeNumber}
@@ -162,6 +166,9 @@ export const Layout: React.FC = () => {
             </div>
             <p className="text-sm font-extrabold text-[#0E2A47] dark:text-white truncate">
               {user?.name}
+            </p>
+            <p className="text-[11px] font-bold text-[#2E75B6] dark:text-cyan-400 mt-0.5 truncate">
+              {isSuperAdmin ? `Acceso Total · ${activeDepartment}` : `Depto: ${user?.department ?? 'Maquinado'}`}
             </p>
             <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5 truncate">
               {user?.shiftHours}
@@ -179,7 +186,7 @@ export const Layout: React.FC = () => {
       </aside>
 
       {/* Main Content Shell */}
-      <div className="flex-1 flex flex-col md:pl-60 lg:pl-68 min-h-screen">
+      <div className="flex-1 min-w-0 w-full flex flex-col md:pl-60 lg:pl-68 min-h-screen overflow-x-clip">
         {/* Fixed Corporate Navy Header */}
         <header className="sticky top-0 z-30 bg-[#0E2A47] dark:bg-[#091A2C] text-white border-b border-[#0E2A47] dark:border-slate-800 shadow-md">
           <div className="max-w-7xl mx-auto px-3 sm:px-6 min-h-[72px] py-2 flex items-center justify-between gap-2">
@@ -190,23 +197,26 @@ export const Layout: React.FC = () => {
                   type="button"
                   onClick={() => navigate(-1)}
                   aria-label="Regresar"
-                  className="w-12 h-12 rounded-xl bg-white/10 hover:bg-white/20 active:scale-95 text-white flex items-center justify-center shrink-0 transition-all cursor-pointer"
+                  className="w-10 h-10 sm:w-12 sm:h-12 rounded-xl bg-white/10 hover:bg-white/20 active:scale-95 text-white flex items-center justify-center shrink-0 transition-all cursor-pointer"
                 >
-                  <ChevronLeft className="w-6 h-6" />
+                  <ChevronLeft className="w-5 h-5 sm:w-6 sm:h-6" />
                 </button>
               )}
 
               <button
                 type="button"
                 onClick={() => navigate('/')}
-                className="flex items-center gap-2.5 text-left min-w-0 cursor-pointer"
+                className="flex items-center gap-2 text-left min-w-0 cursor-pointer"
               >
-                <div className="md:hidden w-10 h-10 rounded-lg bg-[#92C020] text-[#0E2A47] flex items-center justify-center shrink-0">
-                  <ShieldCheck className="w-5 h-5 stroke-[2.5]" />
-                </div>
+                {isRootRoute && (
+                  <div className="md:hidden w-9 h-9 rounded-lg bg-[#92C020] text-[#0E2A47] flex items-center justify-center shrink-0">
+                    <ShieldCheck className="w-5 h-5 stroke-[2.5]" />
+                  </div>
+                )}
                 <div className="min-w-0">
-                  <h1 className="text-base sm:text-lg font-extrabold tracking-tight text-white leading-tight truncate">
-                    Schivo Manufacturing
+                  <h1 className="text-sm sm:text-lg font-extrabold tracking-tight text-white leading-tight truncate">
+                    <span className="sm:hidden">Schivo TPM</span>
+                    <span className="hidden sm:inline">Schivo Manufacturing</span>
                   </h1>
                   <p className="hidden sm:block text-xs text-[#C2D6E2] font-medium truncate">
                     Mexico SA de CV • TPM &amp; Gemba
@@ -216,13 +226,13 @@ export const Layout: React.FC = () => {
             </div>
 
             {/* Right: Theme Toggle, Sync, Filters, Notifications, Logout */}
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               <button
                 type="button"
                 onClick={toggleTheme}
                 title={isDark ? 'Cambiar a Modo Claro Corporativo' : 'Cambiar a Modo Oscuro Turno Nocturno'}
                 aria-label="Cambiar tema claro/oscuro"
-                className="w-12 h-12 rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors cursor-pointer"
+                className="w-10 h-10 sm:w-12 sm:h-12 rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors cursor-pointer"
               >
                 {isDark ? (
                   <Sun className="w-5 h-5 text-[#F59E0B]" />
@@ -242,7 +252,7 @@ export const Layout: React.FC = () => {
                       : 'Sincronizado — Toca para simular modo Offline'
                 }
                 aria-label="Sincronización"
-                className="relative h-12 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                className="relative h-10 sm:h-12 px-2.5 sm:px-3 rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
               >
                 {!isOnline ? (
                   <CloudOff className="w-5 h-5 text-[#F59E0B]" />
@@ -382,7 +392,7 @@ export const Layout: React.FC = () => {
 
         {/* Main Content */}
         <main
-          className={`flex-1 max-w-7xl w-full mx-auto px-3.5 sm:px-6 py-4 sm:py-6 ${
+          className={`flex-1 min-w-0 max-w-7xl w-full mx-auto px-3.5 sm:px-6 py-4 sm:py-6 ${
             isAuditScreen ? 'pb-28 md:pb-10' : 'pb-24 md:pb-10'
           }`}
         >

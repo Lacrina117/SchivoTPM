@@ -4,16 +4,15 @@ import type {
   AuditRun,
   AuditTemplate,
   AuthUser,
+  Department,
   Finding,
   PlantArea,
   ShiftName,
+  UserProfileRecord,
   UserRole,
-} from '../types';
-import {
-  INITIAL_SUPERVISOR_PROFILES,
-  PLANT_OFFICIAL_NAME,
-  type UserProfileRecord,
-} from '../data/mockUsers';
+} from '../types/database';
+import { DEPARTMENTS } from '../types/database';
+import { INITIAL_USER_PROFILES, PLANT_OFFICIAL_NAME } from '../data/mockUsers';
 import { ensureDatabaseSeeded, offlineDb } from './offlineDb';
 import { getShiftHoursLabel } from '../utils/shiftHandoverCheck';
 
@@ -35,6 +34,13 @@ export const supabase: SupabaseClient | null = isSupabaseConfigured
       },
     })
   : null;
+
+function normalizeDepartment(raw: unknown): Department {
+  if (typeof raw === 'string' && (DEPARTMENTS as string[]).includes(raw)) {
+    return raw as Department;
+  }
+  return 'Maquinado';
+}
 
 async function dataUrlToBlob(dataUrl: string): Promise<{ blob: Blob; ext: string }> {
   const res = await fetch(dataUrl);
@@ -87,17 +93,26 @@ export interface RemoteSyncResult {
 function mapProfileRow(row: Record<string, unknown>): UserProfileRecord {
   const role = ((row.role as UserRole) || 'maquinista') as UserRole;
   const shift: ShiftName = row.shift === 'Turno Noche' ? 'Turno Noche' : 'Turno Día';
+  const department = normalizeDepartment(row.department);
   return {
     id: String(row.id),
     employeeNumber: String(row.employee_number),
     name: String(row.full_name),
     role,
-    title: String(row.title || (role === 'maquinista' ? 'Maquinista CNC' : 'Supervisor / Líder')),
+    title: String(
+      row.title ||
+        (role === 'super_admin'
+          ? 'Admin Principal'
+          : role === 'maquinista'
+            ? 'Operador / Maquinista'
+            : 'Supervisor / Líder')
+    ),
     shift,
     shiftHours: getShiftHoursLabel(shift),
+    department,
     area: (row.area as PlantArea | null) ?? undefined,
     plant: PLANT_OFFICIAL_NAME,
-    password: (row.password_hash as string | null) ?? undefined,
+    password: String(row.password_hash ?? ''),
     active: row.active !== false,
   };
 }
@@ -122,7 +137,12 @@ export const supabaseService = {
         })
       );
 
-      const enrichedRun: AuditRun = { ...run, answers: uploadedAnswers, synced: true };
+      const enrichedRun: AuditRun = {
+        ...run,
+        department: run.department ?? 'Maquinado',
+        answers: uploadedAnswers,
+        synced: true,
+      };
 
       const { error } = await supabase.from('audit_runs').upsert({
         id: enrichedRun.id,
@@ -130,6 +150,7 @@ export const supabaseService = {
         asset_code: enrichedRun.assetCode,
         asset_name: enrichedRun.assetName,
         area: enrichedRun.area,
+        department: enrichedRun.department,
         template_id: enrichedRun.templateId,
         template_name: enrichedRun.templateName,
         category: enrichedRun.category,
@@ -183,6 +204,7 @@ export const supabaseService = {
 
       const enrichedTicket: Finding = {
         ...ticket,
+        department: ticket.department ?? 'Maquinado',
         photoDataUrl: beforeUrl,
         afterPhotoDataUrl: afterUrl,
         synced: true,
@@ -195,6 +217,7 @@ export const supabaseService = {
         asset_code: enrichedTicket.assetCode,
         asset_name: enrichedTicket.assetName,
         area: enrichedTicket.area,
+        department: enrichedTicket.department,
         category: enrichedTicket.category,
         item_title: enrichedTicket.itemTitle,
         description: enrichedTicket.description,
@@ -241,6 +264,7 @@ export const supabaseService = {
         name: asset.name,
         model: asset.model,
         area: asset.area,
+        department: asset.department ?? 'Maquinado',
         status: asset.status,
         last_audit_at: asset.lastAuditAt,
         last_compliance: asset.lastCompliance,
@@ -311,8 +335,9 @@ export const supabaseService = {
           role: profile.role,
           title: profile.title,
           shift: profile.shift,
+          department: profile.department ?? 'Maquinado',
           area: profile.area ?? null,
-          password_hash: profile.role === 'maquinista' ? null : profile.password ?? null,
+          password_hash: profile.password,
           active: profile.active !== false,
         },
         { onConflict: 'employee_number' }
@@ -328,21 +353,40 @@ export const supabaseService = {
     }
   },
 
+  async resetProfilePassword(
+    employeeNumber: string,
+    newPassword: string
+  ): Promise<RemoteSyncResult> {
+    if (!supabase) return { mode: 'local-fallback', ok: true };
+    try {
+      const { error } = await supabase
+        .from('profiles')
+        .update({ password_hash: newPassword })
+        .eq('employee_number', employeeNumber);
+      if (error) return { mode: 'supabase', ok: false, error: error.message };
+      return { mode: 'supabase', ok: true };
+    } catch (err) {
+      return {
+        mode: 'supabase',
+        ok: false,
+        error: err instanceof Error ? err.message : 'Error al actualizar contraseña en Supabase',
+      };
+    }
+  },
+
   async deleteProfileRemote(employeeNumber: string): Promise<void> {
     if (!supabase) return;
     try {
-      const { error } = await supabase.from('profiles').delete().eq('employee_number', employeeNumber);
+      const { error } = await supabase
+        .from('profiles')
+        .delete()
+        .eq('employee_number', employeeNumber);
       if (error) console.warn('[Schivo TPM deleteProfileRemote]', error.message);
     } catch (err) {
       console.warn('[Schivo TPM deleteProfileRemote]', err);
     }
   },
 
-  /**
-   * Pulls latest operational records (profiles, assets, templates, audit_runs, tickets)
-   * from Supabase into local IndexedDB so leaders immediately see TPMs submitted by machinists
-   * from other devices.
-   */
   async pullCloudSnapshot(): Promise<{
     pulled: boolean;
     profiles?: UserProfileRecord[];
@@ -374,6 +418,7 @@ export const supabaseService = {
               name: String(r.name),
               model: String(r.model || 'Equipo CNC'),
               area: (r.area as PlantArea) || 'Centros de Maquinado',
+              department: normalizeDepartment(r.department),
               status: (r.status as Asset['status']) || 'Operativa',
               lastAuditAt: String(r.last_audit_at || 'Sin recorrido'),
               lastCompliance: Number(r.last_compliance ?? 100),
@@ -405,6 +450,7 @@ export const supabaseService = {
               assetCode: String(r.asset_code),
               assetName: String(r.asset_name),
               area: (r.area as PlantArea) || 'Centros de Maquinado',
+              department: normalizeDepartment(r.department),
               templateId: String(r.template_id || ''),
               templateName: String(r.template_name),
               category: r.category,
@@ -435,6 +481,7 @@ export const supabaseService = {
               assetCode: String(r.asset_code),
               assetName: String(r.asset_name),
               area: (r.area as PlantArea) || 'Centros de Maquinado',
+              department: normalizeDepartment(r.department),
               category: r.category,
               itemTitle: String(r.item_title),
               description: String(r.description),
@@ -462,18 +509,24 @@ export const supabaseService = {
   },
 
   /**
-   * Authenticates an employee against Supabase `profiles` table first, falling back
-   * to local IndexedDB `profiles` (managed exclusively by Supervisors/Leaders in Admin).
-   * No hardcoded mock machinists exist — machinists must be registered by a Supervisor.
+   * Authenticates an employee against Supabase `profiles` first, falling back to local Dexie/Mock.
+   * Requires employeeNumber + password for ALL roles (operators, supervisors, admin, super_admin)
+   * and validates department match (except `super_admin`, who can enter any department freely).
    */
   async authenticateEmployee(params: {
     employeeNumber: string;
-    password?: string;
+    password: string;
     expectedRoleGroup: 'maquinista' | 'supervisor';
+    department: Department;
   }): Promise<{ user: AuthUser | null; error?: string; source: 'supabase' | 'local-fallback' }> {
     const cleanEmp = params.employeeNumber.trim().replace(/^#/, '');
+    const cleanPwd = params.password.trim();
+
     if (!cleanEmp) {
       return { user: null, error: 'Ingresa tu número de empleado.', source: 'local-fallback' };
+    }
+    if (!cleanPwd) {
+      return { user: null, error: 'La contraseña es obligatoria.', source: 'local-fallback' };
     }
 
     await ensureDatabaseSeeded();
@@ -492,7 +545,6 @@ export const supabaseService = {
         if (!error && data) {
           foundProfile = mapProfileRow(data as Record<string, unknown>);
           source = 'supabase';
-          // Cache in IndexedDB for offline login later
           await offlineDb.profiles.put(foundProfile);
         }
       } catch (err) {
@@ -506,7 +558,7 @@ export const supabaseService = {
         foundProfile = localFound;
       } else {
         foundProfile =
-          INITIAL_SUPERVISOR_PROFILES.find((p) => p.employeeNumber === cleanEmp) ?? null;
+          INITIAL_USER_PROFILES.find((p) => p.employeeNumber === cleanEmp) ?? null;
       }
     }
 
@@ -515,38 +567,62 @@ export const supabaseService = {
         user: null,
         error:
           params.expectedRoleGroup === 'maquinista'
-            ? `El empleado #${cleanEmp} no está registrado. Solicita a tu Supervisor / Líder que te dé de alta en Admin.`
+            ? `El operador #${cleanEmp} no está registrado. Solicita a tu Líder de Área que te dé de alta.`
             : `No se encontró el Supervisor / Líder #${cleanEmp}. Verifica tu número de empleado.`,
         source,
       };
     }
 
-    const isElevated = foundProfile.role === 'supervisor' || foundProfile.role === 'admin';
+    const isSuperAdmin = foundProfile.role === 'super_admin';
+    const isElevated =
+      isSuperAdmin || foundProfile.role === 'supervisor' || foundProfile.role === 'admin';
 
-    if (params.expectedRoleGroup === 'supervisor') {
-      if (!isElevated) {
-        return {
-          user: null,
-          error: `El empleado #${cleanEmp} (${foundProfile.name}) tiene rol Maquinista. Ingresa en la pestaña "Maquinista".`,
-          source,
-        };
-      }
-      if (!params.password || params.password !== foundProfile.password) {
-        return {
-          user: null,
-          error: 'Contraseña incorrecta para acceso de Supervisor / Líder.',
-          source,
-        };
-      }
-    } else if (isElevated) {
+    // 1. Validate password for EVERY user (operators + leaders + super_admin)
+    if (!foundProfile.password || cleanPwd !== foundProfile.password) {
       return {
         user: null,
-        error: `El empleado #${cleanEmp} es Supervisor / Líder y requiere contraseña en la pestaña "Supervisor / Líder".`,
+        error: 'Contraseña incorrecta. Verifica tus credenciales o solicita un restablecimiento a tu Líder.',
+        source,
+      };
+    }
+
+    // 2. Validate role tab
+    if (params.expectedRoleGroup === 'supervisor' && !isElevated) {
+      return {
+        user: null,
+        error: `El empleado #${cleanEmp} (${foundProfile.name}) tiene rol Operador / Maquinista. Ingresa en la pestaña "Operador / Maquinista".`,
+        source,
+      };
+    }
+
+    if (params.expectedRoleGroup === 'maquinista' && isElevated) {
+      return {
+        user: null,
+        error: isSuperAdmin
+          ? `El usuario #${cleanEmp} (${foundProfile.name}) es Admin Principal. Ingresa en la pestaña "Supervisor / Líder".`
+          : `El empleado #${cleanEmp} (${foundProfile.name}) es Supervisor / Líder. Ingresa en la pestaña "Supervisor / Líder".`,
+        source,
+      };
+    }
+
+    // 3. Validate department (Admin Principal has universal free access to any department)
+    const userDept = foundProfile.department ?? 'Maquinado';
+    if (!isSuperAdmin && userDept !== params.department) {
+      return {
+        user: null,
+        error: `El empleado #${cleanEmp} (${foundProfile.name}) pertenece al departamento de ${userDept}, no a ${params.department}. Selecciona tu departamento correcto.`,
         source,
       };
     }
 
     const { password: _pwd, active: _act, ...safeUser } = foundProfile;
-    return { user: safeUser, source };
+    return {
+      user: {
+        ...safeUser,
+        department: userDept,
+        activeDepartment: isSuperAdmin ? params.department : userDept,
+      },
+      source,
+    };
   },
 };

@@ -1,12 +1,8 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  Award,
   CheckCircle2,
   ClipboardCheck,
-  Gauge,
-  Package,
-  ShieldAlert,
   Wrench,
   X,
 } from 'lucide-react';
@@ -41,15 +37,6 @@ const MOSAIC_ITEMS: MosaicAction[] = [
     templateCategory: 'TPM',
   },
   {
-    key: 'calidad',
-    label: 'Calidad',
-    subtitle: 'Auditoría LPA / Metrología',
-    icon: Award,
-    mode: 'checklist',
-    preferredTemplateId: 'lpa-seguridad',
-    templateCategory: 'LPA',
-  },
-  {
     key: 'mantenimiento',
     label: 'Mantenimiento',
     subtitle: 'Reportar falla / paro',
@@ -57,33 +44,6 @@ const MOSAIC_ITEMS: MosaicAction[] = [
     mode: 'andon',
     templateCategory: 'TPM',
     defaultSeverity: 'Critica',
-  },
-  {
-    key: 'material',
-    label: 'Material',
-    subtitle: 'Faltante / suministro',
-    icon: Package,
-    mode: 'andon',
-    templateCategory: '5S',
-    defaultSeverity: 'Media',
-  },
-  {
-    key: 'seguridad',
-    label: 'Seguridad',
-    subtitle: 'Condición insegura / EPP',
-    icon: ShieldAlert,
-    mode: 'andon',
-    templateCategory: 'Seguridad',
-    defaultSeverity: 'Critica',
-  },
-  {
-    key: 'eficiencia',
-    label: 'Eficiencia / Otros',
-    subtitle: 'Auditoría 5S / Mejora',
-    icon: Gauge,
-    mode: 'checklist',
-    preferredTemplateId: '5s-celda-cnc',
-    templateCategory: '5S',
   },
 ];
 
@@ -196,7 +156,7 @@ export const StationQuickGrid: React.FC<StationQuickGridProps> = ({ asset }) => 
           </div>
         )}
 
-        {/* Symmetric 2x3 Giant Tactile Mosaic Grid */}
+        {/* Symmetric 2-column Giant Tactile Mosaic Grid */}
         <div className="grid grid-cols-2 gap-3 sm:gap-4">
           {MOSAIC_ITEMS.map((item) => {
             const Icon = item.icon;
@@ -224,7 +184,7 @@ export const StationQuickGrid: React.FC<StationQuickGridProps> = ({ asset }) => 
         </div>
       </div>
 
-      {/* Instant Andon / Red-Tag Report Modal for Mantenimiento / Material / Seguridad */}
+      {/* Instant Andon / Red-Tag Report Modal for Mantenimiento */}
       {andonAction && (
         <div
           className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"

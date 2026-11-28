@@ -92,13 +92,13 @@ html.dark ::-webkit-scrollbar-thumb {
     position: fixed !important;
     inset: 0 !important;
     margin: auto !important;
-    width: 98mm !important;
+    width: 90mm !important;
     height: fit-content !important;
     background: #ffffff !important;
-    color: #0E2A47 !important;
-    border: 3px solid #0E2A47 !important;
+    color: #000000 !important;
+    border: none !important;
     box-shadow: none !important;
-    border-radius: 12px !important;
-    padding: 8mm !important;
+    border-radius: 0 !important;
+    padding: 6mm !important;
   }
 }

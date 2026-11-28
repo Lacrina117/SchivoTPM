@@ -461,8 +461,8 @@ export const Dashboard: React.FC = () => {
               </p>
             </div>
           ) : (
-            <div className="w-full h-72 sm:h-80">
-              <ResponsiveContainer width="100%" height="100%">
+            <div className="w-full min-w-0 h-72 sm:h-80">
+              <ResponsiveContainer width="100%" height="100%" minWidth={0}>
                 <BarChart data={weeklyData} margin={{ top: 8, right: 12, left: -16, bottom: 4 }}>
                   <CartesianGrid
                     strokeDasharray="3 3"

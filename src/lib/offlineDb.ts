@@ -1,7 +1,6 @@
 import Dexie, { type EntityTable } from 'dexie';
-import type { Asset, AuditRun, AuditTemplate, Finding } from '../types';
-import type { UserProfileRecord } from '../data/mockUsers';
-import { INITIAL_SUPERVISOR_PROFILES } from '../data/mockUsers';
+import type { Asset, AuditRun, AuditTemplate, Finding, UserProfileRecord } from '../types/database';
+import { INITIAL_USER_PROFILES } from '../data/mockUsers';
 
 export interface PendingAuditRecord {
   id: string;
@@ -47,18 +46,27 @@ class GembaOfflineDatabase extends Dexie {
       tickets: 'id, assetId, severity, status, synced',
       profiles: 'employeeNumber, id, role, shift',
     });
+    this.version(3).stores({
+      assets: 'id, &code, area, status, department',
+      templates: 'id, category, name',
+      pendingAudits: 'id, assetId, templateId, createdAt',
+      pendingTickets: 'id, assetId, severity, createdAt',
+      auditHistory: 'id, assetId, completedAt, synced, department',
+      tickets: 'id, assetId, severity, status, synced, department',
+      profiles: 'employeeNumber, id, role, shift, department',
+    });
   }
 }
 
 export const offlineDb = new GembaOfflineDatabase();
 
 const CLEAN_SLATE_KEY = 'schivo_production_clean_slate_v3';
+const PROFILES_SEED_V2_KEY = 'schivo_profiles_multidept_seed_v1';
 let seedPromise: Promise<void> | null = null;
 
 export async function ensureDatabaseSeeded(): Promise<void> {
   if (!seedPromise) {
     seedPromise = (async () => {
-      // Purge any test handover records cached locally; real data is re-pulled from Supabase immediately
       const alreadyCleaned = localStorage.getItem(CLEAN_SLATE_KEY) === 'true';
       if (!alreadyCleaned) {
         await offlineDb.transaction(
@@ -89,8 +97,28 @@ export async function ensureDatabaseSeeded(): Promise<void> {
       }
 
       const profileCount = await offlineDb.profiles.count();
-      if (profileCount === 0) {
-        await offlineDb.profiles.bulkPut(INITIAL_SUPERVISOR_PROFILES);
+      const seededMultiDept = localStorage.getItem(PROFILES_SEED_V2_KEY) === 'true';
+
+      if (profileCount === 0 || !seededMultiDept) {
+        const existingProfiles = await offlineDb.profiles.toArray();
+        const existingNumbers = new Set(existingProfiles.map((p) => p.employeeNumber));
+        const missingDefaults = INITIAL_USER_PROFILES.filter(
+          (p) => !existingNumbers.has(p.employeeNumber)
+        );
+        if (missingDefaults.length > 0) {
+          await offlineDb.profiles.bulkPut(missingDefaults);
+        }
+        // Normalize existing local profiles that lacked department or password
+        for (const prof of existingProfiles) {
+          if (!prof.department || !prof.password) {
+            await offlineDb.profiles.put({
+              ...prof,
+              department: prof.department ?? 'Maquinado',
+              password: prof.password || '1234',
+            });
+          }
+        }
+        localStorage.setItem(PROFILES_SEED_V2_KEY, 'true');
       }
     })();
   }
@@ -101,5 +129,6 @@ export async function ensureDatabaseSeeded(): Promise<void> {
 export async function resetOfflineDatabase(): Promise<void> {
   seedPromise = null;
   localStorage.removeItem(CLEAN_SLATE_KEY);
+  localStorage.removeItem(PROFILES_SEED_V2_KEY);
   await ensureDatabaseSeeded();
 }

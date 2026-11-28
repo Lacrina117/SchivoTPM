@@ -9,8 +9,12 @@ import {
   ClipboardList,
   Cpu,
   Edit3,
+  Eye,
+  EyeOff,
   HardHat,
+  KeyRound,
   ListChecks,
+  Lock,
   Plus,
   Printer,
   QrCode,
@@ -25,15 +29,18 @@ import {
 import { useGemba } from '../context/GembaContext';
 import { useAuth } from '../context/AuthContext';
 import { QrLabelModal } from '../components/QrLabelModal';
-import type {
-  Asset,
-  AssetStatus,
-  AuditTemplate,
-  ChecklistCategory,
-  ChecklistItem,
-  PlantArea,
-  ShiftName,
-  UserRole,
+import {
+  DEPARTMENTS,
+  type Asset,
+  type AssetStatus,
+  type AuditTemplate,
+  type ChecklistCategory,
+  type ChecklistItem,
+  type Department,
+  type PlantArea,
+  type ShiftName,
+  type UserProfileRecord,
+  type UserRole,
 } from '../types';
 
 type AdminTab = 'personnel' | 'assets' | 'templates';
@@ -44,7 +51,7 @@ const ADMIN_QR_READER_ID = 'schivo-admin-qr-reader';
 
 export const Admin: React.FC = () => {
   const navigate = useNavigate();
-  const { user: currentUser } = useAuth();
+  const { user: currentUser, isSuperAdmin, activeDepartment } = useAuth();
   const {
     profiles,
     assets,
@@ -57,6 +64,7 @@ export const Admin: React.FC = () => {
     saveTemplate,
     deleteTemplate,
     createEmployeeProfile,
+    resetEmployeePassword,
     deleteEmployeeProfile,
   } = useGemba();
 
@@ -65,14 +73,24 @@ export const Admin: React.FC = () => {
   const [globalNotice, setGlobalNotice] = useState<string | null>(null);
 
   // --- PERSONNEL / MACHINIST CREATION STATE ---
+  const lockedDept: Department = currentUser?.department ?? 'Maquinado';
   const [empRole, setEmpRole] = useState<UserRole>('maquinista');
+  const [empDepartment, setEmpDepartment] = useState<Department>(
+    isSuperAdmin ? activeDepartment : lockedDept
+  );
   const [empNumber, setEmpNumber] = useState('');
   const [empName, setEmpName] = useState('');
   const [empShift, setEmpShift] = useState<ShiftName>('Turno Día');
   const [empArea, setEmpArea] = useState<PlantArea>('Centros de Maquinado');
   const [empPassword, setEmpPassword] = useState('');
+  const [showEmpPassword, setShowEmpPassword] = useState(false);
   const [empError, setEmpError] = useState<string | null>(null);
   const [isSavingEmp, setIsSavingEmp] = useState(false);
+  const [resetTarget, setResetTarget] = useState<UserProfileRecord | null>(null);
+  const [resetPwdValue, setResetPwdValue] = useState('');
+  const [showResetPwd, setShowResetPwd] = useState(false);
+  const [resetPwdError, setResetPwdError] = useState<string | null>(null);
+  const [isResettingPwd, setIsResettingPwd] = useState(false);
 
   // --- NEW ASSET FORM STATE ---
   const [showNewAssetForm, setShowNewAssetForm] = useState(false);
@@ -221,28 +239,58 @@ export const Admin: React.FC = () => {
   const handleCreateEmployee = async (e: React.FormEvent) => {
     e.preventDefault();
     setEmpError(null);
+    const targetDept: Department = isSuperAdmin ? empDepartment : lockedDept;
+    const targetRole: UserRole = isSuperAdmin ? empRole : 'maquinista';
+    if (!empPassword.trim() || empPassword.trim().length < 4) {
+      setEmpError('La contraseña es obligatoria para todo el personal (mínimo 4 caracteres).');
+      return;
+    }
     setIsSavingEmp(true);
     try {
       const res = await createEmployeeProfile({
         employeeNumber: empNumber,
         name: empName,
-        role: empRole,
+        role: targetRole,
         shift: empShift,
-        area: empArea,
-        password: empRole === 'maquinista' ? undefined : empPassword,
+        department: targetDept,
+        area: targetDept === 'Maquinado' ? empArea : undefined,
+        password: empPassword.trim(),
       });
       if (!res.ok) {
         setEmpError(res.error ?? 'No se pudo registrar el usuario.');
         return;
       }
       setGlobalNotice(
-        `${empRole === 'maquinista' ? 'Maquinista' : 'Supervisor / Líder'} #${res.profile?.employeeNumber} (${res.profile?.name}) registrado correctamente.`
+        `${targetRole === 'maquinista' ? 'Operador / Maquinista' : 'Supervisor / Líder'} #${res.profile?.employeeNumber} (${res.profile?.name}) registrado correctamente en ${targetDept}.`
       );
       setEmpNumber('');
       setEmpName('');
       setEmpPassword('');
+      setShowEmpPassword(false);
     } finally {
       setIsSavingEmp(false);
+    }
+  };
+
+  const handleResetPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetTarget) return;
+    setResetPwdError(null);
+    setIsResettingPwd(true);
+    try {
+      const res = await resetEmployeePassword(resetTarget.employeeNumber, resetPwdValue);
+      if (!res.ok) {
+        setResetPwdError(res.error ?? 'No se pudo restablecer la contraseña.');
+        return;
+      }
+      setGlobalNotice(
+        `Contraseña restablecida para #${resetTarget.employeeNumber} (${resetTarget.name}).`
+      );
+      setResetTarget(null);
+      setResetPwdValue('');
+      setShowResetPwd(false);
+    } finally {
+      setIsResettingPwd(false);
     }
   };
 
@@ -368,8 +416,11 @@ export const Admin: React.FC = () => {
     });
   };
 
-  const machinistsCount = profiles.filter((p) => p.role === 'maquinista').length;
-  const supervisorsCount = profiles.filter((p) => p.role !== 'maquinista').length;
+  const visibleProfiles = isSuperAdmin
+    ? profiles
+    : profiles.filter((p) => (p.department ?? 'Maquinado') === lockedDept);
+  const machinistsCount = visibleProfiles.filter((p) => p.role === 'maquinista').length;
+  const supervisorsCount = visibleProfiles.filter((p) => p.role !== 'maquinista').length;
 
   return (
     <div className="space-y-6">
@@ -407,7 +458,7 @@ export const Admin: React.FC = () => {
           }`}
         >
           <Users className="w-4 h-4" />
-          <span>Personal ({profiles.length})</span>
+          <span>Personal ({visibleProfiles.length})</span>
         </button>
 
         <button
@@ -458,38 +509,66 @@ export const Admin: React.FC = () => {
                     Dar de Alta Personal
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Los maquinistas ingresan únicamente con su # de empleado
+                    Contraseña obligatoria para todo el personal
                   </p>
                 </div>
               </div>
 
-              {/* Role Toggle */}
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setEmpRole('maquinista')}
-                  className={`min-h-12 rounded-xl border-2 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
-                    empRole === 'maquinista'
-                      ? 'bg-[#0E2A47] border-[#0E2A47] text-white dark:bg-[#2E75B6] dark:border-[#2E75B6]'
-                      : 'bg-[#ECEFF1] dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-[#0E2A47] dark:text-slate-400'
-                  }`}
-                >
-                  <HardHat className="w-4 h-4" />
-                  <span>Maquinista</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEmpRole('supervisor')}
-                  className={`min-h-12 rounded-xl border-2 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
-                    empRole === 'supervisor'
-                      ? 'bg-[#0E2A47] border-[#0E2A47] text-white dark:bg-[#2E75B6] dark:border-[#2E75B6]'
-                      : 'bg-[#ECEFF1] dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-[#0E2A47] dark:text-slate-400'
-                  }`}
-                >
-                  <Users className="w-4 h-4" />
-                  <span>Supervisor / Líder</span>
-                </button>
-              </div>
+              {/* Role & Department (super_admin vs locked department leader) */}
+              {isSuperAdmin ? (
+                <div className="space-y-2.5">
+                  <div className="space-y-1">
+                    <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+                      Departamento *
+                    </label>
+                    <select
+                      value={empDepartment}
+                      onChange={(e) => setEmpDepartment(e.target.value as Department)}
+                      className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm font-bold text-[#0E2A47] dark:text-white outline-none"
+                    >
+                      {DEPARTMENTS.map((dept) => (
+                        <option key={dept} value={dept}>
+                          {dept}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setEmpRole('maquinista')}
+                      className={`min-h-12 rounded-xl border-2 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                        empRole === 'maquinista'
+                          ? 'bg-[#0E2A47] border-[#0E2A47] text-white dark:bg-[#2E75B6] dark:border-[#2E75B6]'
+                          : 'bg-[#ECEFF1] dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-[#0E2A47] dark:text-slate-400'
+                      }`}
+                    >
+                      <HardHat className="w-4 h-4" />
+                      <span>Operador / Maquinista</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEmpRole('supervisor')}
+                      className={`min-h-12 rounded-xl border-2 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                        empRole === 'supervisor'
+                          ? 'bg-[#0E2A47] border-[#0E2A47] text-white dark:bg-[#2E75B6] dark:border-[#2E75B6]'
+                          : 'bg-[#ECEFF1] dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-[#0E2A47] dark:text-slate-400'
+                      }`}
+                    >
+                      <Users className="w-4 h-4" />
+                      <span>Supervisor / Líder</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-xl bg-[#C2D6E2]/45 dark:bg-slate-800/80 border border-[#2E75B6]/30 px-3.5 py-2.5 flex items-center gap-2 text-xs font-extrabold text-[#0E2A47] dark:text-slate-200">
+                  <Lock className="w-4 h-4 text-[#2E75B6] shrink-0" />
+                  <span>
+                    Candado de área: solo personal operativo para <strong>{lockedDept}</strong>
+                  </span>
+                </div>
+              )}
 
               <div className="space-y-3">
                 <div className="space-y-1">
@@ -554,21 +633,30 @@ export const Admin: React.FC = () => {
                   </div>
                 </div>
 
-                {empRole !== 'maquinista' && (
-                  <div className="space-y-1">
-                    <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
-                      Contraseña de Acceso *
-                    </label>
+                <div className="space-y-1">
+                  <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+                    Contraseña de Acceso *
+                  </label>
+                  <div className="relative">
                     <input
-                      type="password"
+                      type={showEmpPassword ? 'text' : 'password'}
                       required
+                      minLength={4}
                       value={empPassword}
                       onChange={(e) => setEmpPassword(e.target.value)}
-                      placeholder="Contraseña para Supervisor / Líder"
-                      className="w-full min-h-12 px-3.5 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-[#2E75B6] text-sm text-[#0E2A47] dark:text-white outline-none"
+                      placeholder="Mínimo 4 caracteres (obligatoria)"
+                      className="w-full min-h-12 pl-3.5 pr-12 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-[#2E75B6] text-sm font-bold text-[#0E2A47] dark:text-white outline-none"
                     />
+                    <button
+                      type="button"
+                      onClick={() => setShowEmpPassword((prev) => !prev)}
+                      aria-label={showEmpPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 flex items-center justify-center cursor-pointer"
+                    >
+                      {showEmpPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
                   </div>
-                )}
+                </div>
               </div>
 
               {empError && (
@@ -626,14 +714,19 @@ export const Admin: React.FC = () => {
                 </button>
               </div>
 
-              {profiles.length === 0 ? (
+              {visibleProfiles.length === 0 ? (
                 <p className="text-sm text-slate-500 py-8 text-center">
-                  Aún no hay personal registrado. Da de alta a tus maquinistas en el formulario.
+                  Aún no hay personal registrado. Da de alta a tus operadores en el formulario.
                 </p>
               ) : (
                 <div className="space-y-2.5 max-h-[520px] overflow-y-auto pr-1">
-                  {profiles.map((emp) => {
+                  {visibleProfiles.map((emp) => {
                     const isSelf = emp.employeeNumber === currentUser?.employeeNumber;
+                    const canManage =
+                      !isSelf &&
+                      (isSuperAdmin ||
+                        (emp.role === 'maquinista' &&
+                          (emp.department ?? 'Maquinado') === lockedDept));
                     return (
                       <div
                         key={emp.employeeNumber}
@@ -646,12 +739,21 @@ export const Admin: React.FC = () => {
                             </span>
                             <span
                               className={`px-2 py-0.5 rounded text-[10px] font-black uppercase ${
-                                emp.role === 'maquinista'
-                                  ? 'bg-[#92C020] text-[#0E2A47]'
-                                  : 'bg-[#0E2A47] text-white dark:bg-[#2E75B6]'
+                                emp.role === 'super_admin'
+                                  ? 'bg-[#F59E0B] text-[#0E2A47]'
+                                  : emp.role === 'maquinista'
+                                    ? 'bg-[#92C020] text-[#0E2A47]'
+                                    : 'bg-[#0E2A47] text-white dark:bg-[#2E75B6]'
                               }`}
                             >
-                              {emp.role === 'maquinista' ? 'Maquinista' : 'Supervisor / Líder'}
+                              {emp.role === 'super_admin'
+                                ? 'Admin Principal'
+                                : emp.role === 'maquinista'
+                                  ? 'Operador'
+                                  : 'Supervisor / Líder'}
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px] font-extrabold text-[#0E2A47] dark:text-slate-300">
+                              {emp.department ?? 'Maquinado'}
                             </span>
                             <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
                               {emp.shift}
@@ -665,27 +767,106 @@ export const Admin: React.FC = () => {
                           )}
                         </div>
 
-                        {!isSelf && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (
-                                window.confirm(
-                                  `¿Eliminar al usuario #${emp.employeeNumber} (${emp.name})?`
-                                )
-                              ) {
-                                void deleteEmployeeProfile(emp.employeeNumber);
-                              }
-                            }}
-                            title="Eliminar usuario"
-                            className="w-10 h-10 rounded-xl bg-[#E05252]/12 hover:bg-[#E05252] text-[#E05252] hover:text-white border border-[#E05252]/30 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                        {canManage && (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setResetTarget(emp);
+                                setResetPwdValue('');
+                                setShowResetPwd(false);
+                                setResetPwdError(null);
+                              }}
+                              title="Restablecer Contraseña"
+                              className="w-10 h-10 rounded-xl bg-[#2E75B6]/12 hover:bg-[#2E75B6] text-[#2E75B6] hover:text-white border border-[#2E75B6]/30 flex items-center justify-center transition-colors cursor-pointer"
+                            >
+                              <KeyRound className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (
+                                  window.confirm(
+                                    `¿Eliminar al usuario #${emp.employeeNumber} (${emp.name})?`
+                                  )
+                                ) {
+                                  void deleteEmployeeProfile(emp.employeeNumber);
+                                }
+                              }}
+                              title="Eliminar usuario"
+                              className="w-10 h-10 rounded-xl bg-[#E05252]/12 hover:bg-[#E05252] text-[#E05252] hover:text-white border border-[#E05252]/30 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
                         )}
                       </div>
                     );
                   })}
+                </div>
+              )}
+
+              {resetTarget && (
+                <div
+                  className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
+                  onClick={() => setResetTarget(null)}
+                >
+                  <div
+                    className="max-w-md w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 overflow-hidden shadow-2xl"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div className="px-5 py-4 bg-[#0E2A47] dark:bg-[#091A2C] text-white flex items-center justify-between gap-2">
+                      <div>
+                        <p className="text-[11px] font-black uppercase tracking-wider text-[#92C020]">
+                          #{resetTarget.employeeNumber} · {resetTarget.name}
+                        </p>
+                        <h3 className="text-base font-extrabold">Restablecer Contraseña</h3>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setResetTarget(null)}
+                        className="w-10 h-10 rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+                      >
+                        <X className="w-5 h-5" />
+                      </button>
+                    </div>
+                    <form onSubmit={handleResetPassword} className="p-5 space-y-4">
+                      <div className="relative">
+                        <input
+                          type={showResetPwd ? 'text' : 'password'}
+                          required
+                          minLength={4}
+                          autoFocus
+                          value={resetPwdValue}
+                          onChange={(e) => {
+                            setResetPwdError(null);
+                            setResetPwdValue(e.target.value);
+                          }}
+                          placeholder="Nueva contraseña (mín. 4 caracteres)"
+                          className="w-full min-h-12 pl-4 pr-12 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border-2 border-slate-300 dark:border-slate-700 focus:border-[#2E75B6] text-sm font-bold text-[#0E2A47] dark:text-white outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowResetPwd((prev) => !prev)}
+                          className="absolute right-1.5 top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 flex items-center justify-center cursor-pointer"
+                        >
+                          {showResetPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                      {resetPwdError && (
+                        <p className="text-xs font-bold text-[#b52b2b] dark:text-red-300 bg-[#E05252]/15 border border-[#E05252]/40 rounded-lg px-3 py-2">
+                          {resetPwdError}
+                        </p>
+                      )}
+                      <button
+                        type="submit"
+                        disabled={isResettingPwd}
+                        className="w-full min-h-12 rounded-xl bg-[#2E75B6] hover:bg-[#235d94] disabled:opacity-60 text-white font-black text-sm cursor-pointer"
+                      >
+                        {isResettingPwd ? 'Guardando...' : 'Guardar Nueva Contraseña'}
+                      </button>
+                    </form>
+                  </div>
                 </div>
               )}
             </div>

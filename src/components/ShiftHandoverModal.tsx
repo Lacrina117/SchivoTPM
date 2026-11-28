@@ -19,7 +19,7 @@ import {
 
 export const ShiftHandoverModal: React.FC = () => {
   const navigate = useNavigate();
-  const { user, isSupervisor } = useAuth();
+  const { user, isSupervisor, isSuperAdmin } = useAuth();
   const { isReady, assets, auditRuns } = useGemba();
 
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -27,8 +27,14 @@ export const ShiftHandoverModal: React.FC = () => {
 
   const report = useMemo(() => {
     if (!isReady || !isSupervisor || !user) return null;
-    return evaluatePreviousShiftHandover(assets, auditRuns);
-  }, [isReady, isSupervisor, user, assets, auditRuns]);
+    const scopedAssets = isSuperAdmin
+      ? assets
+      : assets.filter((a) => (a.department ?? 'Maquinado') === (user.department ?? 'Maquinado'));
+    const scopedRuns = isSuperAdmin
+      ? auditRuns
+      : auditRuns.filter((r) => (r.department ?? 'Maquinado') === (user.department ?? 'Maquinado'));
+    return evaluatePreviousShiftHandover(scopedAssets, scopedRuns);
+  }, [isReady, isSupervisor, isSuperAdmin, user, assets, auditRuns]);
 
   useEffect(() => {
     if (!report || !isSupervisor || !user) return;
@@ -66,9 +72,9 @@ export const ShiftHandoverModal: React.FC = () => {
 
   return (
     <>
-      {/* 100% Compliant Discreet Green Toast */}
+      {/* 100% Compliant Discreet Green Toast (Bottom-Right so it never overlaps page headers) */}
       {showCompliantToast && (
-        <div className="fixed top-20 right-4 z-50 max-w-md rounded-2xl bg-[#74B85B] text-white px-4 py-3.5 shadow-xl border border-white/25 flex items-center gap-3">
+        <div className="fixed bottom-20 md:bottom-5 right-4 z-50 max-w-sm rounded-2xl bg-[#74B85B] text-white px-4 py-3 shadow-xl border border-white/25 flex items-center gap-3">
           <CheckCircle2 className="w-6 h-6 shrink-0" />
           <div className="text-xs sm:text-sm font-extrabold leading-snug">
             Entrega de turno anterior completada al 100% (TPM y 5S)
