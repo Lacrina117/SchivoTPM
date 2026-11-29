@@ -82,6 +82,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [user]);
 
+  // Multi-tab session sync: logging out or switching accounts in one tab updates all open tabs
+  useEffect(() => {
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== AUTH_STORAGE_KEY) return;
+      setUser(loadPersistedUser());
+    };
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
+  }, []);
+
   const loginMachinist = async (
     employeeNumber: string,
     password: string,
@@ -150,6 +160,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       return {
         ...nextUser,
+        sessionToken: prev.sessionToken,
         department: nextDept,
         activeDepartment: nextActiveDept,
         shiftHours: normalizedShiftHours,
@@ -157,9 +168,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
   }, []);
 
-  const logout = () => {
-    setUser(null);
-  };
+  const logout = useCallback(() => {
+    setUser((prev) => {
+      if (prev?.sessionToken) {
+        void supabaseService.logoutSession(prev.sessionToken);
+      }
+      return null;
+    });
+  }, []);
 
   const isSuperAdmin = user?.role === 'super_admin';
   const isSupervisor =

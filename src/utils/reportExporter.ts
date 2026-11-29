@@ -150,30 +150,31 @@ export async function exportAuditRunToPdf(
   doc.setDrawColor(203, 213, 225);
   doc.roundedRect(14, 36, 182, 28, 3, 3, 'FD');
 
-  doc.setFontSize(9);
+  doc.setFontSize(8.5);
   doc.setTextColor(15, 23, 42);
   doc.setFont('helvetica', 'bold');
-  doc.text(`Activo: ${run.assetCode} — ${run.assetName}`, 18, 43);
-  doc.text(`Área: ${run.area}`, 18, 49);
-  doc.text(`Operador: ${run.operatorName}`, 18, 55);
-  doc.text(`Turno: ${run.shift}`, 18, 61);
+  doc.text(`Activo: ${run.assetCode} — ${run.assetName}`, 18, 43, { maxWidth: 96 });
+  doc.text(`Área: ${run.area}`, 18, 49, { maxWidth: 96 });
+  doc.text(`Operador: ${run.operatorName}`, 18, 55, { maxWidth: 96 });
+  doc.text(`Turno: ${run.shift}`, 18, 61, { maxWidth: 96 });
 
-  doc.text(`Fecha/Hora: ${run.completedAt}`, 122, 43);
-  doc.text(`Duración: ${formatDuration(run.durationSeconds)}`, 122, 49);
-  doc.text(`Categoría: ${run.category}`, 122, 55);
+  doc.text(`Fecha/Hora: ${run.completedAt}`, 118, 43, { maxWidth: 74 });
+  doc.text(`Duración: ${formatDuration(run.durationSeconds)}`, 118, 49, { maxWidth: 74 });
+  doc.text(`Categoría: ${run.category}`, 118, 55, { maxWidth: 74 });
 
   // Compliance Score highlight
   const scoreRgb: [number, number, number] =
     run.score >= 92 ? [16, 185, 129] : run.score >= 80 ? [245, 158, 11] : [239, 68, 68];
   doc.setTextColor(...scoreRgb);
-  doc.setFontSize(11);
+  doc.setFontSize(9.5);
   doc.text(
     `Cumplimiento: ${run.score}% (${run.cumpleCount} OK / ${run.noCumpleCount} NOK / ${run.naCount} N/A)`,
-    122,
-    61
+    118,
+    61,
+    { maxWidth: 74 }
   );
 
-  // Build checkpoint table rows
+  // Build checkpoint table rows (never fabricate CUMPLE rows when no detailed answers exist)
   const rows =
     run.answers.length > 0
       ? run.answers.map((ans, idx) => {
@@ -192,13 +193,7 @@ export async function exportAuditRunToPdf(
             ans.comment?.trim() || (ans.status === 'CUMPLE' ? 'Dentro de estándar' : '—'),
           ];
         })
-      : (template?.items ?? []).map((item) => [
-          String(item.order),
-          item.title,
-          'CUMPLE',
-          '—',
-          'Verificado dentro de estándar',
-        ]);
+      : [['—', 'Sin respuestas detalladas registradas para este recorrido', '—', '—', '—']];
 
   autoTable(doc, {
     startY: 69,
@@ -268,22 +263,38 @@ export async function exportAuditRunToPdf(
       }
 
       const item = template?.items.find((i) => i.id === ans.itemId);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9.5);
+      const titleLines = doc.splitTextToSize(
+        `${item?.title ?? ans.itemId} (${ans.severity ?? 'Media'})`,
+        92
+      );
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8.5);
+      const wrapped = doc.splitTextToSize(ans.comment || 'Sin observaciones adicionales.', 92);
+      const textBlockHeight = titleLines.length * 4.5 + wrapped.length * 4 + 14;
+      const cardHeight = Math.max(58, textBlockHeight);
+
+      if (cursorY + cardHeight > 278) {
+        doc.addPage();
+        cursorY = 20;
+      }
+
       doc.setDrawColor(239, 68, 68);
-      doc.roundedRect(14, cursorY, 182, 58, 2, 2, 'S');
+      doc.roundedRect(14, cursorY, 182, cardHeight, 2, 2, 'S');
       addContainedJpeg(doc, jpeg, 17, cursorY + 3, 76, 52);
 
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(9.5);
       doc.setTextColor(153, 27, 27);
-      doc.text(`${item?.title ?? ans.itemId} (${ans.severity ?? 'Media'})`, 98, cursorY + 10);
+      doc.text(titleLines, 98, cursorY + 9);
 
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(8.5);
       doc.setTextColor(30, 41, 59);
-      const wrapped = doc.splitTextToSize(ans.comment || 'Sin observaciones adicionales.', 92);
-      doc.text(wrapped, 98, cursorY + 17);
+      doc.text(wrapped, 98, cursorY + 11 + titleLines.length * 4.5);
 
-      cursorY += 64;
+      cursorY += cardHeight + 6;
     }
   }
 

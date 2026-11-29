@@ -86,9 +86,14 @@ export const ScheduleCalendar: React.FC<ScheduleCalendarProps> = ({
 
   const shiftAnchor = (delta: number) => {
     const next = new Date(anchorDate);
-    if (view === 'Mes') next.setMonth(next.getMonth() + delta);
-    else if (view === 'Semana') next.setDate(next.getDate() + delta * 7);
-    else next.setDate(next.getDate() + delta);
+    if (view === 'Mes') {
+      next.setDate(1);
+      next.setMonth(next.getMonth() + delta);
+    } else if (view === 'Semana') {
+      next.setDate(next.getDate() + delta * 7);
+    } else {
+      next.setDate(next.getDate() + delta);
+    }
     setAnchorDate(next);
   };
 
@@ -96,9 +101,11 @@ export const ScheduleCalendar: React.FC<ScheduleCalendarProps> = ({
     const year = anchorDate.getFullYear();
     const month = anchorDate.getMonth();
     const firstOfMonth = new Date(year, month, 1);
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
     const startOffset = firstOfMonth.getDay();
+    const totalCells = Math.ceil((startOffset + daysInMonth) / 7) * 7;
     const gridStart = new Date(year, month, 1 - startOffset);
-    return Array.from({ length: 35 }, (_, i) => {
+    return Array.from({ length: totalCells }, (_, i) => {
       const d = new Date(gridStart);
       d.setDate(gridStart.getDate() + i);
       return d;
@@ -140,64 +147,62 @@ export const ScheduleCalendar: React.FC<ScheduleCalendarProps> = ({
   };
 
   return (
-    <section className="hidden md:block rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
-      <div className="h-1.5 bg-[#2E75B6]" />
-      <div className="p-5 space-y-4">
+    <section className="hidden md:block rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-5 space-y-4">
         {/* Calendar Toolbar */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-[#C2D6E2] dark:bg-slate-800 text-[#0E2A47] dark:text-cyan-400 flex items-center justify-center">
-              <CalendarIcon className="w-5 h-5" />
+            <div className="w-9 h-9 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center">
+              <CalendarIcon className="w-4 h-4" />
             </div>
             <div>
-              <h3 className="text-lg font-extrabold text-[#0E2A47] dark:text-white capitalize">
-                Calendario de Programación — {headerTitle}
+              <h3 className="text-[15px] sm:text-base font-bold text-slate-900 dark:text-white tracking-tight">
+                Calendario de Programación — {headerTitle.charAt(0).toUpperCase() + headerTitle.slice(1)}
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Vista Supervisor · Haz clic en cualquier barra programada para iniciar el recorrido
+                Haz clic en cualquier evento programado para iniciar el recorrido
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
             {/* Navigation controls */}
-            <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden bg-[#ECEFF1] dark:bg-slate-950">
+            <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden bg-white dark:bg-slate-900">
               <button
                 type="button"
                 onClick={() => setAnchorDate(new Date())}
-                className="min-h-10 px-3.5 text-xs font-extrabold text-[#0E2A47] dark:text-slate-200 hover:bg-[#C2D6E2] dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                className="h-9 px-3 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
               >
                 Hoy
               </button>
               <button
                 type="button"
                 onClick={() => shiftAnchor(-1)}
-                className="min-h-10 px-3 border-l border-slate-200 dark:border-slate-700 text-xs font-bold text-[#0E2A47] dark:text-slate-200 hover:bg-[#C2D6E2] dark:hover:bg-slate-800 flex items-center gap-1 cursor-pointer"
+                className="h-9 px-2.5 border-l border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-1 cursor-pointer"
               >
-                <ChevronLeft className="w-4 h-4" />
+                <ChevronLeft className="w-3.5 h-3.5" />
                 Atrás
               </button>
               <button
                 type="button"
                 onClick={() => shiftAnchor(1)}
-                className="min-h-10 px-3 border-l border-slate-200 dark:border-slate-700 text-xs font-bold text-[#0E2A47] dark:text-slate-200 hover:bg-[#C2D6E2] dark:hover:bg-slate-800 flex items-center gap-1 cursor-pointer"
+                className="h-9 px-2.5 border-l border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-1 cursor-pointer"
               >
                 Siguiente
-                <ChevronRight className="w-4 h-4" />
+                <ChevronRight className="w-3.5 h-3.5" />
               </button>
             </div>
 
             {/* View Switcher: Mes | Semana | Día */}
-            <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden bg-[#ECEFF1] dark:bg-slate-950 p-0.5">
+            <div className="inline-flex rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 p-0.5">
               {(['Mes', 'Semana', 'Dia'] as CalendarView[]).map((mode) => (
                 <button
                   key={mode}
                   type="button"
                   onClick={() => setView(mode)}
-                  className={`min-h-9 px-3.5 rounded-lg text-xs font-extrabold transition-colors cursor-pointer ${
+                  className={`h-8 px-3 rounded-md text-xs font-semibold transition-all cursor-pointer ${
                     view === mode
-                      ? 'bg-[#2E75B6] text-white shadow-xs'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-[#0E2A47] dark:hover:text-white'
+                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
                   {mode === 'Dia' ? 'Día' : mode}
@@ -209,12 +214,12 @@ export const ScheduleCalendar: React.FC<ScheduleCalendarProps> = ({
 
         {/* MONTH VIEW */}
         {view === 'Mes' && (
-          <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-            <div className="grid grid-cols-7 bg-[#C2D6E2]/60 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700">
+          <div className="border border-slate-200/90 dark:border-slate-800 rounded-lg overflow-hidden">
+            <div className="grid grid-cols-7 bg-slate-50 dark:bg-slate-900/70 border-b border-slate-200/90 dark:border-slate-800">
               {WEEKDAYS_SHORT.map((day) => (
                 <div
                   key={day}
-                  className="py-2 text-center text-xs font-extrabold uppercase tracking-wider text-[#0E2A47] dark:text-slate-200"
+                  className="py-2 text-center text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400"
                 >
                   {day}
                 </div>
@@ -347,7 +352,6 @@ export const ScheduleCalendar: React.FC<ScheduleCalendarProps> = ({
             )}
           </div>
         )}
-      </div>
     </section>
   );
 };

@@ -86,7 +86,8 @@ function compressLoadedImage(
   const naturalW = img.naturalWidth || img.width || maxWidth;
   const naturalH = img.naturalHeight || img.height || 600;
 
-  const scale = naturalW > maxWidth ? maxWidth / naturalW : 1;
+  const maxDim = Math.max(naturalW, naturalH);
+  const scale = maxDim > maxWidth ? maxWidth / maxDim : 1;
   const targetWidth = Math.max(1, Math.round(naturalW * scale));
   const targetHeight = Math.max(1, Math.round(naturalH * scale));
 

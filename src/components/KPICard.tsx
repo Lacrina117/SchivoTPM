@@ -15,35 +15,30 @@ interface KPICardProps {
 const ACCENT_STYLES: Record<
   KPIAccent,
   {
-    topBar: string;
-    iconBg: string;
+    dot: string;
     iconText: string;
-    badgeBg: string;
+    badge: string;
   }
 > = {
   emerald: {
-    topBar: 'bg-[#92C020]',
-    iconBg: 'bg-[#74B85B]/15 border-[#74B85B]/30',
-    iconText: 'text-[#3f7c2a] dark:text-[#74B85B]',
-    badgeBg: 'bg-[#74B85B]/15 text-[#336b20] dark:text-[#98db7f] border-[#74B85B]/35',
+    dot: 'bg-emerald-500',
+    iconText: 'text-emerald-600 dark:text-emerald-400',
+    badge: 'text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200/80 dark:border-emerald-500/20',
   },
   red: {
-    topBar: 'bg-[#E05252]',
-    iconBg: 'bg-[#E05252]/15 border-[#E05252]/30',
-    iconText: 'text-[#c93636] dark:text-[#f07575]',
-    badgeBg: 'bg-[#E05252]/15 text-[#b52b2b] dark:text-[#fca5a5] border-[#E05252]/35',
+    dot: 'bg-rose-500',
+    iconText: 'text-rose-600 dark:text-rose-400',
+    badge: 'text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-500/10 border-rose-200/80 dark:border-rose-500/20',
   },
   amber: {
-    topBar: 'bg-[#F59E0B]',
-    iconBg: 'bg-[#F59E0B]/15 border-[#F59E0B]/35',
-    iconText: 'text-[#b45309] dark:text-[#fbbf24]',
-    badgeBg: 'bg-[#F59E0B]/15 text-[#92400e] dark:text-[#fcd34d] border-[#F59E0B]/35',
+    dot: 'bg-amber-500',
+    iconText: 'text-amber-600 dark:text-amber-400',
+    badge: 'text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-500/10 border-amber-200/80 dark:border-amber-500/20',
   },
   cyan: {
-    topBar: 'bg-[#2E75B6]',
-    iconBg: 'bg-[#2E75B6]/15 border-[#2E75B6]/30',
-    iconText: 'text-[#2E75B6] dark:text-[#60a5fa]',
-    badgeBg: 'bg-[#C2D6E2]/70 text-[#0E2A47] dark:bg-[#2E75B6]/20 dark:text-[#93c5fd] border-[#2E75B6]/30',
+    dot: 'bg-slate-400 dark:bg-slate-500',
+    iconText: 'text-slate-600 dark:text-slate-300',
+    badge: 'text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 border-slate-200/80 dark:border-slate-700',
   },
 };
 
@@ -58,35 +53,31 @@ export const KPICard: React.FC<KPICardProps> = ({
   const styles = ACCENT_STYLES[accent];
 
   return (
-    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-sm overflow-hidden flex flex-col justify-between transition-colors">
-      <div className={`h-1.5 w-full ${styles.topBar}`} />
-      <div className="p-4 sm:p-5 flex-1 flex flex-col justify-between gap-3">
-        <div className="flex items-start justify-between gap-2">
-          <span className="text-xs sm:text-sm font-bold text-slate-500 dark:text-slate-400 leading-snug">
-            {title}
-          </span>
-          <div
-            className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${styles.iconBg} ${styles.iconText}`}
-          >
-            <Icon className="w-5 h-5" />
-          </div>
+    <div className="bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 rounded-xl p-4 sm:p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] flex flex-col justify-between gap-3.5 transition-colors">
+      <div className="flex items-start justify-between gap-3">
+        <span className="text-[13px] font-medium text-slate-500 dark:text-slate-400 leading-snug">
+          {title}
+        </span>
+        <div className={`w-8 h-8 rounded-lg bg-slate-50 dark:bg-slate-800/80 border border-slate-200/70 dark:border-slate-700/70 flex items-center justify-center shrink-0 ${styles.iconText}`}>
+          <Icon className="w-4 h-4" />
         </div>
+      </div>
 
-        <div>
-          <div className="flex items-baseline gap-2 flex-wrap">
-            <span className="text-2xl sm:text-3xl font-black tracking-tight text-[#0E2A47] dark:text-white">
-              {value}
+      <div>
+        <div className="flex items-baseline gap-2.5 flex-wrap">
+          <span className="text-2xl sm:text-[28px] font-mono font-bold tracking-tight tabular-nums text-slate-900 dark:text-white leading-none">
+            {value}
+          </span>
+          {badge && (
+            <span
+              className={`inline-flex items-center gap-1.5 text-[11px] font-semibold px-2 py-0.5 rounded-md border ${styles.badge}`}
+            >
+              <span className={`w-1.5 h-1.5 rounded-full ${styles.dot}`} />
+              {badge}
             </span>
-            {badge && (
-              <span
-                className={`text-xs font-extrabold px-2 py-0.5 rounded-md border ${styles.badgeBg}`}
-              >
-                {badge}
-              </span>
-            )}
-          </div>
-          <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">{subtitle}</p>
+          )}
         </div>
+        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5">{subtitle}</p>
       </div>
     </div>
   );

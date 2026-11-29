@@ -37,7 +37,7 @@ import {
   resetOfflineDatabase,
 } from '../lib/offlineDb';
 import { syncService, type SyncStatusSnapshot } from '../lib/syncService';
-import { isSupabaseConfigured, supabaseService } from '../lib/supabase';
+import { computeOfflineVerifier, isSupabaseConfigured, supabaseService } from '../lib/supabase';
 import { getCurrentShiftBounds, getShiftHoursLabel } from '../utils/shiftHandoverCheck';
 import { useAuth } from './AuthContext';
 
@@ -101,6 +101,7 @@ interface GembaContextValue {
   plantIncidents: PlantIncident[];
   weeklyData: WeeklyCompliancePoint[];
   isOnline: boolean;
+  isBrowserOnline: boolean;
   simulatedOffline: boolean;
   pendingSyncCount: number;
   pendingAuditsCount: number;
@@ -116,7 +117,7 @@ interface GembaContextValue {
     createdFindings: Finding[];
   }>;
   deleteAuditRun: (runId: string) => Promise<{ ok: boolean; error?: string }>;
-  clearAuditHistory: () => Promise<{ ok: boolean; error?: string }>;
+  clearAuditHistory: (department?: Department) => Promise<{ ok: boolean; error?: string }>;
   createQuickTicket: (payload: QuickTicketPayload) => Promise<Finding | null>;
   updateFindingStatus: (
     findingId: string,
@@ -138,18 +139,20 @@ interface GembaContextValue {
     incidentId: string,
     payload?: ResolvePlantIncidentPayload
   ) => Promise<{ ok: boolean; error?: string; incident?: PlantIncident }>;
-  updateAssetStatus: (assetId: string, status: AssetStatus) => Promise<void>;
+  updateAssetStatus: (assetId: string, status: AssetStatus) => Promise<{ ok: boolean; error?: string }>;
   addAsset: (
-    input: Pick<Asset, 'code' | 'name' | 'model' | 'area' | 'operator' | 'defaultTemplateId'>
-  ) => Promise<Asset>;
-  deleteAsset: (assetId: string) => Promise<void>;
+    input: Pick<Asset, 'code' | 'name' | 'model' | 'area' | 'operator' | 'defaultTemplateId'> & {
+      department?: Department;
+    }
+  ) => Promise<{ ok: boolean; error?: string; asset?: Asset }>;
+  deleteAsset: (assetId: string) => Promise<{ ok: boolean; error?: string }>;
   saveMachineChecklist: (assetId: string, items: ChecklistItem[], checklistTitle?: string) => Promise<AuditTemplate | null>;
-  saveTemplate: (template: AuditTemplate) => Promise<void>;
-  deleteTemplate: (templateId: string) => Promise<void>;
+  saveTemplate: (template: AuditTemplate) => Promise<{ ok: boolean; error?: string }>;
+  deleteTemplate: (templateId: string) => Promise<{ ok: boolean; error?: string }>;
   createEmployeeProfile: (payload: CreateEmployeePayload) => Promise<{ ok: boolean; error?: string; profile?: UserProfileRecord }>;
   updateEmployeeProfile: (payload: UpdateEmployeePayload) => Promise<{ ok: boolean; error?: string; profile?: UserProfileRecord }>;
   resetEmployeePassword: (employeeNumber: string, newPassword: string) => Promise<{ ok: boolean; error?: string }>;
-  deleteEmployeeProfile: (employeeNumber: string) => Promise<void>;
+  deleteEmployeeProfile: (employeeNumber: string) => Promise<{ ok: boolean; error?: string }>;
   resetDemoData: () => Promise<void>;
 }
 
@@ -166,6 +169,10 @@ function generateShortId(prefix: string, extra = ''): string {
   const timePart = Date.now().toString(36).toUpperCase().slice(-5);
   const randPart = Math.floor(100 + Math.random() * 900);
   return `${prefix}-${timePart}${randPart}${extra}`;
+}
+
+function makeQueueRevision(): string {
+  return `${new Date().toISOString()}#${Math.random().toString(36).slice(2, 7)}`;
 }
 
 function getAuditRunSortTime(run: AuditRun): number {
@@ -194,10 +201,13 @@ function getPlantIncidentSortTime(incident: PlantIncident): number {
 }
 
 export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { user, isSuperAdmin, activeDepartment, syncActiveUserProfile } = useAuth();
+  const { user, isSuperAdmin, activeDepartment, syncActiveUserProfile, logout } = useAuth();
   const [isReady, setIsReady] = useState(false);
   const lastPulledUserEmpRef = useRef<string | null>(null);
   const initialPullDoneRef = useRef(false);
+  const cloudProfilesSyncedRef = useRef(false);
+  const refreshSeqRef = useRef(0);
+  const prevWasSyncingRef = useRef(false);
   const [profiles, setProfiles] = useState<UserProfileRecord[]>([]);
   const [assets, setAssets] = useState<Asset[]>(INITIAL_ASSETS);
   const [templates, setTemplates] = useState<AuditTemplate[]>(AUDIT_TEMPLATES);
@@ -222,6 +232,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const isOnline = browserOnline && !simulatedOffline;
 
   const refreshFromDb = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     const [dbProfiles, dbAssets, dbTemplates, dbFindings, dbRuns, dbPlantIncidents] =
       await Promise.all([
         offlineDb.profiles.toArray(),
@@ -231,6 +242,9 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         offlineDb.auditHistory.toArray(),
         offlineDb.plantIncidents.toArray(),
       ]);
+
+    // Ignore out-of-order stale reads if a newer refresh already started
+    if (seq !== refreshSeqRef.current) return;
 
     const normalizedFindings = dbFindings.map((f) =>
       (f.status as string) === 'Cerrado' ? { ...f, status: 'Resuelto' as FindingStatus } : f
@@ -295,8 +309,21 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       ],
       async () => {
         if (cloud.profiles && cloud.profiles.length > 0) {
+          // Preserve salted SHA-256 offlineVerifier per device so tablets can still log in offline
+          // without ever storing plaintext passwords in IndexedDB.
+          const existingLocal = await offlineDb.profiles.toArray();
+          const verifierByEmp = new Map<string, string>();
+          for (const lp of existingLocal) {
+            if (lp.offlineVerifier) {
+              verifierByEmp.set(lp.employeeNumber, lp.offlineVerifier);
+            }
+          }
+          const mergedProfiles = cloud.profiles.map((cp) => {
+            const localVerifier = verifierByEmp.get(cp.employeeNumber);
+            return localVerifier ? { ...cp, offlineVerifier: localVerifier } : cp;
+          });
           await offlineDb.profiles.clear();
-          await offlineDb.profiles.bulkPut(cloud.profiles);
+          await offlineDb.profiles.bulkPut(mergedProfiles);
         }
         if (cloud.assets) {
           await offlineDb.assets.clear();
@@ -358,6 +385,10 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     );
 
+    if (cloud.profiles && cloud.profiles.length > 0) {
+      cloudProfilesSyncedRef.current = true;
+    }
+
     await refreshFromDb();
     syncService.markCloudSynced();
   }, [refreshFromDb]);
@@ -367,9 +398,11 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const unsubscribe = syncService.subscribe((snapshot) => {
       setSyncSnapshot(snapshot);
-      if (!snapshot.isSyncing) {
+      // Refresh local UI state only when an active sync finishes (avoids redundant double DB reads)
+      if (prevWasSyncingRef.current && !snapshot.isSyncing) {
         void refreshFromDb();
       }
+      prevWasSyncingRef.current = snapshot.isSyncing;
     });
 
     const init = async () => {
@@ -401,11 +434,16 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   }, [refreshFromDb, refreshFromCloud]);
 
-  // Pull fresh cloud data when switching accounts (skip duplicate pull right after initial boot)
+  // Pull fresh cloud data when switching or re-logging accounts (skip duplicate pull right after initial boot)
   useEffect(() => {
-    if (!user || !isReady) return;
+    if (!user) {
+      lastPulledUserEmpRef.current = null;
+      return;
+    }
+    if (!isReady) return;
     if (lastPulledUserEmpRef.current === null && initialPullDoneRef.current) {
       lastPulledUserEmpRef.current = user.employeeNumber;
+      initialPullDoneRef.current = false;
       return;
     }
     if (lastPulledUserEmpRef.current !== user.employeeNumber) {
@@ -414,15 +452,19 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, [user, isReady, refreshFromCloud]);
 
-  // Keep active user session metadata aligned with latest cloud profiles
+  // Keep active user session metadata aligned with latest cloud profiles; auto-logout if removed/deactivated
   useEffect(() => {
     if (!user || profiles.length === 0) return;
     const latest = profiles.find((p) => p.employeeNumber === user.employeeNumber);
-    if (latest) {
-      const { password: _pwd, active: _act, ...safeUser } = latest;
-      syncActiveUserProfile(safeUser);
+    if (!latest || latest.active === false) {
+      if (cloudProfilesSyncedRef.current) {
+        logout();
+      }
+      return;
     }
-  }, [profiles, user, syncActiveUserProfile]);
+    const { password: _pwd, offlineVerifier: _ver, active: _act, ...safeUser } = latest;
+    syncActiveUserProfile(safeUser);
+  }, [profiles, user, syncActiveUserProfile, logout]);
 
   const toggleSimulatedOffline = () => {
     setSimulatedOffline((prev) => {
@@ -480,14 +522,11 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           reportedBy: user ? `${user.name} (#${user.employeeNumber})` : CURRENT_OPERATOR.name,
           createdAt: nowLabel,
           createdAtIso: nowIso,
-          responseMinutes: sev === 'Critica' ? 5 : 12,
           assignedTo: sev === 'Critica' ? 'Mantenimiento Urgente' : 'Pendiente asignar',
           synced: false,
         });
       }
     });
-
-    let updatedAssetForSync: Asset | null = null;
 
     await offlineDb.transaction(
       'rw',
@@ -499,12 +538,13 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         offlineDb.assets,
       ],
       async () => {
+        const rev = makeQueueRevision();
         await offlineDb.auditHistory.put(savedRun);
         await offlineDb.pendingAudits.put({
           id: savedRun.id,
           assetId: savedRun.assetId,
           templateId: savedRun.templateId,
-          createdAt: nowLabel,
+          createdAt: rev,
           payload: savedRun,
         });
 
@@ -514,18 +554,30 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             id: ticket.id,
             assetId: ticket.assetId,
             severity: ticket.severity,
-            createdAt: nowLabel,
+            createdAt: rev,
             payload: ticket,
           });
         }
 
         const existingAsset = await offlineDb.assets.get(runInput.assetId);
         if (existingAsset) {
-          let nextStatus: AssetStatus = 'Operativa';
-          if (hasCritical) nextStatus = 'Con Falla';
-          else if (hasMedium || runInput.noCumpleCount > 0) nextStatus = 'Advertencia';
+          // Respect existing unresolved tickets so a clean checklist never clears an active Red-Tag fault
+          const assetTickets = await offlineDb.tickets
+            .where('assetId')
+            .equals(runInput.assetId)
+            .toArray();
+          const openTickets = assetTickets.filter(
+            (t) => t.status !== 'Resuelto' && (t.status as string) !== 'Cerrado'
+          );
+          const hasAnyOpenCritical = hasCritical || openTickets.some((t) => t.severity === 'Critica');
+          const hasAnyOpenNonCritical =
+            hasMedium || runInput.noCumpleCount > 0 || openTickets.some((t) => t.severity !== 'Critica');
 
-          updatedAssetForSync = {
+          let nextStatus: AssetStatus = 'Operativa';
+          if (hasAnyOpenCritical) nextStatus = 'Con Falla';
+          else if (hasAnyOpenNonCritical) nextStatus = 'Advertencia';
+
+          const updatedAssetForSync: Asset = {
             ...existingAsset,
             status: nextStatus,
             lastAuditAt: nowLabel,
@@ -542,9 +594,6 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     if (syncService.isEffectivelyOnline()) {
       await syncService.syncPendingQueue('post-save');
-      if (updatedAssetForSync) {
-        await supabaseService.syncAsset(updatedAssetForSync);
-      }
       await refreshFromDb();
       const updatedRun = (await offlineDb.auditHistory.get(savedRun.id)) ?? savedRun;
       return { savedRun: updatedRun, createdFindings };
@@ -556,6 +605,12 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const deleteAuditRun: GembaContextValue['deleteAuditRun'] = async (runId) => {
     if (!isSuperAdmin) {
       return { ok: false, error: 'Solo el Admin Principal puede eliminar auditorías del historial.' };
+    }
+    if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
+      return {
+        ok: false,
+        error: 'Se requiere conexión a internet para eliminar auditorías del historial en la nube.',
+      };
     }
 
     const existingRun = await offlineDb.auditHistory.get(runId);
@@ -608,9 +663,15 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return { ok: true };
   };
 
-  const clearAuditHistory: GembaContextValue['clearAuditHistory'] = async () => {
+  const clearAuditHistory: GembaContextValue['clearAuditHistory'] = async (department) => {
     if (!isSuperAdmin) {
       return { ok: false, error: 'Solo el Admin Principal puede limpiar el historial de auditorías.' };
+    }
+    if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
+      return {
+        ok: false,
+        error: 'Se requiere conexión a internet para limpiar el historial en la nube.',
+      };
     }
 
     const resetAssets: Asset[] = [];
@@ -618,23 +679,46 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       'rw',
       [offlineDb.auditHistory, offlineDb.pendingAudits, offlineDb.assets],
       async () => {
-        await offlineDb.auditHistory.clear();
-        await offlineDb.pendingAudits.clear();
-        const allAssets = await offlineDb.assets.toArray();
-        for (const a of allAssets) {
-          const updated: Asset = {
-            ...a,
-            lastAuditAt: 'Sin recorrido',
-            lastCompliance: 100,
-          };
-          await offlineDb.assets.put(updated);
-          resetAssets.push(updated);
+        if (department) {
+          const runsToDelete = (await offlineDb.auditHistory.toArray()).filter(
+            (r) => (r.department ?? 'Maquinado') === department
+          );
+          const idsToDelete = runsToDelete.map((r) => r.id);
+          if (idsToDelete.length > 0) {
+            await offlineDb.auditHistory.bulkDelete(idsToDelete);
+            await offlineDb.pendingAudits.bulkDelete(idsToDelete);
+          }
+          const deptAssets = (await offlineDb.assets.toArray()).filter(
+            (a) => (a.department ?? 'Maquinado') === department
+          );
+          for (const a of deptAssets) {
+            const updated: Asset = {
+              ...a,
+              lastAuditAt: 'Sin recorrido',
+              lastCompliance: 100,
+            };
+            await offlineDb.assets.put(updated);
+            resetAssets.push(updated);
+          }
+        } else {
+          await offlineDb.auditHistory.clear();
+          await offlineDb.pendingAudits.clear();
+          const allAssets = await offlineDb.assets.toArray();
+          for (const a of allAssets) {
+            const updated: Asset = {
+              ...a,
+              lastAuditAt: 'Sin recorrido',
+              lastCompliance: 100,
+            };
+            await offlineDb.assets.put(updated);
+            resetAssets.push(updated);
+          }
         }
       }
     );
 
     if (syncService.isEffectivelyOnline()) {
-      const res = await supabaseService.clearAllAuditRunsRemote();
+      const res = await supabaseService.clearAllAuditRunsRemote(department);
       if (!res.ok) {
         await refreshFromCloud();
         return { ok: false, error: res.error };
@@ -669,13 +753,10 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       reportedBy: user ? `${user.name} (#${user.employeeNumber})` : CURRENT_OPERATOR.name,
       createdAt: nowLabel,
       createdAtIso: nowIso,
-      responseMinutes: payload.severity === 'Critica' ? 4 : 10,
       assignedTo:
         payload.severity === 'Critica' ? 'Mantenimiento Urgente' : 'Equipo de Soporte',
       synced: false,
     };
-
-    let updatedAsset: Asset | null = null;
 
     await offlineDb.transaction(
       'rw',
@@ -686,16 +767,14 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           id: ticket.id,
           assetId: ticket.assetId,
           severity: ticket.severity,
-          createdAt: nowLabel,
+          createdAt: makeQueueRevision(),
           payload: ticket,
         });
 
         if (payload.severity === 'Critica') {
-          updatedAsset = { ...asset, status: 'Con Falla' };
-          await offlineDb.assets.put(updatedAsset);
+          await offlineDb.assets.put({ ...asset, status: 'Con Falla' });
         } else if (asset.status === 'Operativa') {
-          updatedAsset = { ...asset, status: 'Advertencia' };
-          await offlineDb.assets.put(updatedAsset);
+          await offlineDb.assets.put({ ...asset, status: 'Advertencia' });
         }
       }
     );
@@ -705,9 +784,6 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     if (syncService.isEffectivelyOnline()) {
       await syncService.syncPendingQueue('post-save');
-      if (updatedAsset) {
-        await supabaseService.syncAsset(updatedAsset);
-      }
       await refreshFromDb();
     }
 
@@ -722,10 +798,19 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const existing = await offlineDb.tickets.get(findingId);
     if (!existing) return;
 
+    let responseMinutes = existing.responseMinutes;
+    if (status === 'En Proceso' && responseMinutes === undefined && existing.createdAtIso) {
+      const startMs = Date.parse(existing.createdAtIso);
+      if (!Number.isNaN(startMs)) {
+        responseMinutes = Math.max(1, Math.round((Date.now() - startMs) / 60000));
+      }
+    }
+
     const updated: Finding = {
       ...existing,
       status,
       assignedTo: assignedTo ?? existing.assignedTo,
+      responseMinutes,
       synced: false,
     };
 
@@ -735,7 +820,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         id: updated.id,
         assetId: updated.assetId,
         severity: updated.severity,
-        createdAt: updated.createdAt,
+        createdAt: makeQueueRevision(),
         payload: updated,
       });
     });
@@ -754,6 +839,14 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!existing) return { assetRestoredToOperational: false };
 
     const nowLabel = formatNowTime();
+    let responseMinutes = existing.responseMinutes;
+    if (responseMinutes === undefined && existing.createdAtIso) {
+      const startMs = Date.parse(existing.createdAtIso);
+      if (!Number.isNaN(startMs)) {
+        responseMinutes = Math.max(1, Math.round((Date.now() - startMs) / 60000));
+      }
+    }
+
     const resolvedTicket: Finding = {
       ...existing,
       status: 'Resuelto',
@@ -767,11 +860,11 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         existing.assignedTo && existing.assignedTo !== 'Pendiente asignar'
           ? existing.assignedTo
           : 'Mantenimiento',
+      responseMinutes,
       synced: false,
     };
 
     let assetRestoredToOperational = false;
-    let updatedAsset: Asset | null = null;
 
     await offlineDb.transaction(
       'rw',
@@ -782,7 +875,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           id: resolvedTicket.id,
           assetId: resolvedTicket.assetId,
           severity: resolvedTicket.severity,
-          createdAt: resolvedTicket.createdAt,
+          createdAt: makeQueueRevision(),
           payload: resolvedTicket,
         });
 
@@ -801,11 +894,15 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const hasOtherOpenNonCritical = otherOpenTickets.some((t) => t.severity !== 'Critica');
 
         const asset = await offlineDb.assets.get(resolvedTicket.assetId);
-        if (asset && !hasOtherOpenCritical) {
+        // Only downgrade a 'Con Falla' machine when resolving a Critical ticket (avoids overriding manual fault lock)
+        if (
+          asset &&
+          !hasOtherOpenCritical &&
+          (asset.status !== 'Con Falla' || resolvedTicket.severity === 'Critica')
+        ) {
           const nextStatus: AssetStatus = hasOtherOpenNonCritical ? 'Advertencia' : 'Operativa';
           if (asset.status !== nextStatus) {
-            updatedAsset = { ...asset, status: nextStatus };
-            await offlineDb.assets.put(updatedAsset);
+            await offlineDb.assets.put({ ...asset, status: nextStatus });
             assetRestoredToOperational = nextStatus === 'Operativa';
           }
         }
@@ -817,9 +914,6 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     if (syncService.isEffectivelyOnline()) {
       await syncService.syncPendingQueue('post-save');
-      if (updatedAsset) {
-        await supabaseService.syncAsset(updatedAsset);
-      }
       await refreshFromDb();
     }
 
@@ -904,7 +998,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           id: incident.id,
           type: incident.type,
           severity: incident.severity,
-          createdAt: nowLabel,
+          createdAt: makeQueueRevision(),
           payload: incident,
         });
       }
@@ -958,7 +1052,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           id: updated.id,
           type: updated.type,
           severity: updated.severity,
-          createdAt: updated.createdAt,
+          createdAt: makeQueueRevision(),
           payload: updated,
         });
       }
@@ -1018,7 +1112,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           id: resolvedIncident.id,
           type: resolvedIncident.type,
           severity: resolvedIncident.severity,
-          createdAt: resolvedIncident.createdAt,
+          createdAt: makeQueueRevision(),
           payload: resolvedIncident,
         });
       }
@@ -1036,29 +1130,63 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return { ok: true, incident: latest };
   };
 
-  const updateAssetStatus = async (assetId: string, status: AssetStatus) => {
-    await offlineDb.assets.update(assetId, { status });
-    const updated = await offlineDb.assets.get(assetId);
-    if (updated && syncService.isEffectivelyOnline()) {
-      await supabaseService.syncAsset(updated);
+  const updateAssetStatus: GembaContextValue['updateAssetStatus'] = async (assetId, status) => {
+    const previous = await offlineDb.assets.get(assetId);
+    if (!previous) return { ok: false, error: 'Máquina no encontrada.' };
+    if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
+      return {
+        ok: false,
+        error: 'Se requiere conexión a internet para cambiar el estado de la máquina en la nube.',
+      };
+    }
+
+    const updated: Asset = { ...previous, status };
+    await offlineDb.assets.put(updated);
+    if (syncService.isEffectivelyOnline()) {
+      const res = await supabaseService.syncAsset(updated);
+      if (!res.ok) {
+        await offlineDb.assets.put(previous);
+        await refreshFromDb();
+        return { ok: false, error: res.error ?? 'Error al actualizar estado en Supabase.' };
+      }
     }
     await refreshFromDb();
+    return { ok: true };
   };
 
   const addAsset: GembaContextValue['addAsset'] = async (input) => {
+    if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
+      return {
+        ok: false,
+        error: 'Se requiere conexión a internet para registrar nuevas máquinas.',
+      };
+    }
+
     const normalizedCode = input.code.trim().toUpperCase();
     const slug = normalizedCode
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-+|-+$/g, '');
     const id = slug || `asset-${Date.now()}`;
+
+    const existingAssets = await offlineDb.assets.toArray();
+    const collision = existingAssets.find(
+      (a) => a.id === id || a.code.trim().toUpperCase() === normalizedCode
+    );
+    if (collision) {
+      return {
+        ok: false,
+        error: `Ya existe una máquina con código o identificador similar (${collision.code}).`,
+      };
+    }
+
     const newAsset: Asset = {
       id,
       code: normalizedCode,
       name: input.name.trim(),
       model: input.model.trim() || 'Equipo Industrial CNC',
       area: input.area,
-      department: activeDepartment ?? 'Maquinado',
+      department: input.department ?? activeDepartment ?? 'Maquinado',
       status: 'Operativa',
       lastAuditAt: 'Sin recorrido',
       lastCompliance: 100,
@@ -1067,25 +1195,49 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
     await offlineDb.assets.put(newAsset);
     if (syncService.isEffectivelyOnline()) {
-      await supabaseService.syncAsset(newAsset);
+      const res = await supabaseService.syncAsset(newAsset);
+      if (!res.ok) {
+        await offlineDb.assets.delete(newAsset.id);
+        await refreshFromDb();
+        return { ok: false, error: res.error ?? 'Error al guardar la máquina en Supabase.' };
+      }
     }
     await refreshFromDb();
-    return newAsset;
+    return { ok: true, asset: newAsset };
   };
 
-  const deleteAsset = async (assetId: string) => {
+  const deleteAsset: GembaContextValue['deleteAsset'] = async (assetId) => {
+    if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
+      return {
+        ok: false,
+        error: 'Se requiere conexión a internet para eliminar máquinas.',
+      };
+    }
+
     const dedicatedTplId = `machine-tpl-${assetId}`;
+    const prevAsset = await offlineDb.assets.get(assetId);
+    const prevTpl = await offlineDb.templates.get(dedicatedTplId);
+
     await offlineDb.transaction('rw', [offlineDb.assets, offlineDb.templates], async () => {
       await offlineDb.assets.delete(assetId);
       await offlineDb.templates.delete(dedicatedTplId);
     });
     if (syncService.isEffectivelyOnline()) {
-      await Promise.all([
+      const [assetRes] = await Promise.all([
         supabaseService.deleteAssetRemote(assetId),
         supabaseService.deleteTemplateRemote(dedicatedTplId),
       ]);
+      if (!assetRes.ok) {
+        await offlineDb.transaction('rw', [offlineDb.assets, offlineDb.templates], async () => {
+          if (prevAsset) await offlineDb.assets.put(prevAsset);
+          if (prevTpl) await offlineDb.templates.put(prevTpl);
+        });
+        await refreshFromDb();
+        return { ok: false, error: assetRes.error ?? 'Error al eliminar máquina en Supabase.' };
+      }
     }
     await refreshFromDb();
+    return { ok: true };
   };
 
   /**
@@ -1102,6 +1254,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!asset) return null;
 
     const templateId = `machine-tpl-${asset.id}`;
+    const prevTpl = await offlineDb.templates.get(templateId);
     const machineTemplate: AuditTemplate = {
       id: templateId,
       name: checklistTitle?.trim() || `TPM / 5S — ${asset.name} (${asset.code})`,
@@ -1126,17 +1279,30 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
 
     if (syncService.isEffectivelyOnline()) {
-      await Promise.all([
+      const [tplRes, assetRes] = await Promise.all([
         supabaseService.syncTemplate(machineTemplate),
         supabaseService.syncAsset(updatedAsset),
       ]);
+      if (!tplRes.ok || !assetRes.ok) {
+        await offlineDb.transaction('rw', [offlineDb.templates, offlineDb.assets], async () => {
+          if (prevTpl) await offlineDb.templates.put(prevTpl);
+          else await offlineDb.templates.delete(templateId);
+          await offlineDb.assets.put(asset);
+        });
+        await refreshFromDb();
+        return null;
+      }
     }
 
     await refreshFromDb();
     return machineTemplate;
   };
 
-  const saveTemplate = async (template: AuditTemplate) => {
+  const saveTemplate: GembaContextValue['saveTemplate'] = async (template) => {
+    if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
+      return { ok: false, error: 'Se requiere conexión a internet para guardar plantillas.' };
+    }
+    const prevTpl = await offlineDb.templates.get(template.id);
     const normalized: AuditTemplate = {
       ...template,
       items: template.items.map((item, idx) => ({
@@ -1146,18 +1312,31 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
     await offlineDb.templates.put(normalized);
     if (syncService.isEffectivelyOnline()) {
-      await supabaseService.syncTemplate(normalized);
+      const res = await supabaseService.syncTemplate(normalized);
+      if (!res.ok) {
+        if (prevTpl) await offlineDb.templates.put(prevTpl);
+        else await offlineDb.templates.delete(normalized.id);
+        await refreshFromDb();
+        return { ok: false, error: res.error ?? 'Error al guardar plantilla en Supabase.' };
+      }
     }
     await refreshFromDb();
+    return { ok: true };
   };
 
-  const deleteTemplate = async (templateId: string) => {
+  const deleteTemplate: GembaContextValue['deleteTemplate'] = async (templateId) => {
+    if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
+      return { ok: false, error: 'Se requiere conexión a internet para eliminar plantillas.' };
+    }
+    const prevTpl = await offlineDb.templates.get(templateId);
     const affectedAssets: Asset[] = [];
+    const prevAssets: Asset[] = [];
     await offlineDb.transaction('rw', [offlineDb.templates, offlineDb.assets], async () => {
       await offlineDb.templates.delete(templateId);
       const allAssets = await offlineDb.assets.toArray();
       for (const a of allAssets) {
         if (a.defaultTemplateId === templateId) {
+          prevAssets.push(a);
           const updated = { ...a, defaultTemplateId: '' };
           await offlineDb.assets.put(updated);
           affectedAssets.push(updated);
@@ -1165,15 +1344,27 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     });
     if (syncService.isEffectivelyOnline()) {
-      await Promise.all([
+      const [delRes] = await Promise.all([
         supabaseService.deleteTemplateRemote(templateId),
         ...affectedAssets.map((a) => supabaseService.syncAsset(a)),
       ]);
+      if (!delRes.ok) {
+        await offlineDb.transaction('rw', [offlineDb.templates, offlineDb.assets], async () => {
+          if (prevTpl) await offlineDb.templates.put(prevTpl);
+          for (const a of prevAssets) await offlineDb.assets.put(a);
+        });
+        await refreshFromDb();
+        return { ok: false, error: delRes.error ?? 'Error al eliminar plantilla en Supabase.' };
+      }
     }
     await refreshFromDb();
+    return { ok: true };
   };
 
   const createEmployeeProfile: GembaContextValue['createEmployeeProfile'] = async (payload) => {
+    if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
+      return { ok: false, error: 'Se requiere conexión a internet para dar de alta personal.' };
+    }
     const cleanEmp = payload.employeeNumber.trim().replace(/^#/, '');
     const cleanPwd = payload.password.trim();
     if (!cleanEmp || !payload.name.trim()) {
@@ -1191,6 +1382,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return { ok: false, error: `Ya existe un empleado registrado con el número #${cleanEmp}.` };
     }
 
+    const offlineVerifier = await computeOfflineVerifier(cleanEmp, cleanPwd);
     const record: UserProfileRecord = {
       id: `usr-${cleanEmp}`,
       employeeNumber: cleanEmp,
@@ -1208,19 +1400,20 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       department: payload.department,
       area: payload.area?.trim() || undefined,
       plant: PLANT_OFFICIAL_NAME,
-      password: cleanPwd,
+      offlineVerifier,
+      ...(isSupabaseConfigured ? {} : { password: cleanPwd }),
       active: true,
     };
 
     await offlineDb.profiles.put(record);
     if (syncService.isEffectivelyOnline()) {
-      const syncRes = await supabaseService.upsertProfile(record);
+      const syncRes = await supabaseService.upsertProfile(record, user?.sessionToken, cleanPwd);
       if (!syncRes.ok) {
         await offlineDb.profiles.delete(cleanEmp);
         await refreshFromDb();
         return {
           ok: false,
-          error: `No se pudo guardar en Supabase: ${syncRes.error ?? 'Error de conexión'}`,
+          error: syncRes.error ?? 'Error de conexión al guardar en Supabase.',
         };
       }
     }
@@ -1229,6 +1422,9 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateEmployeeProfile: GembaContextValue['updateEmployeeProfile'] = async (payload) => {
+    if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
+      return { ok: false, error: 'Se requiere conexión a internet para editar personal.' };
+    }
     const existing = await offlineDb.profiles.get(payload.employeeNumber);
     if (!existing) {
       return { ok: false, error: `No se encontró el usuario #${payload.employeeNumber}.` };
@@ -1237,8 +1433,10 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return { ok: false, error: 'El nombre completo es obligatorio.' };
     }
 
+    const { password: _legacyPwd, ...safeExisting } = existing;
     const updated: UserProfileRecord = {
-      ...existing,
+      ...safeExisting,
+      ...(isSupabaseConfigured ? {} : { password: _legacyPwd }),
       name: payload.name.trim(),
       role: payload.role,
       shift: payload.shift,
@@ -1259,13 +1457,13 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     await offlineDb.profiles.put(updated);
     if (syncService.isEffectivelyOnline()) {
-      const syncRes = await supabaseService.upsertProfile(updated);
+      const syncRes = await supabaseService.upsertProfile(updated, user?.sessionToken);
       if (!syncRes.ok) {
         await offlineDb.profiles.put(existing);
         await refreshFromDb();
         return {
           ok: false,
-          error: `No se pudo actualizar en Supabase: ${syncRes.error ?? 'Error de conexión'}`,
+          error: syncRes.error ?? 'Error de conexión al actualizar en Supabase.',
         };
       }
     }
@@ -1277,6 +1475,9 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     employeeNumber,
     newPassword
   ) => {
+    if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
+      return { ok: false, error: 'Se requiere conexión a internet para restablecer contraseñas.' };
+    }
     const cleanPwd = newPassword.trim();
     if (!cleanPwd || cleanPwd.length < 4) {
       return { ok: false, error: 'La nueva contraseña debe tener al menos 4 caracteres.' };
@@ -1286,17 +1487,27 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return { ok: false, error: `No se encontró el empleado #${employeeNumber}.` };
     }
 
-    const updated: UserProfileRecord = { ...existing, password: cleanPwd };
+    const offlineVerifier = await computeOfflineVerifier(employeeNumber, cleanPwd);
+    const { password: _legacyPwd, ...safeExisting } = existing;
+    const updated: UserProfileRecord = {
+      ...safeExisting,
+      offlineVerifier,
+      ...(isSupabaseConfigured ? {} : { password: cleanPwd }),
+    };
     await offlineDb.profiles.put(updated);
 
     if (syncService.isEffectivelyOnline()) {
-      const syncRes = await supabaseService.resetProfilePassword(employeeNumber, cleanPwd);
+      const syncRes = await supabaseService.resetProfilePassword(
+        employeeNumber,
+        cleanPwd,
+        user?.sessionToken
+      );
       if (!syncRes.ok) {
         await offlineDb.profiles.put(existing);
         await refreshFromDb();
         return {
           ok: false,
-          error: `No se pudo restablecer en Supabase: ${syncRes.error ?? 'Error de conexión'}`,
+          error: syncRes.error ?? 'Error de conexión al restablecer en Supabase.',
         };
       }
     }
@@ -1305,12 +1516,24 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return { ok: true };
   };
 
-  const deleteEmployeeProfile = async (employeeNumber: string) => {
+  const deleteEmployeeProfile: GembaContextValue['deleteEmployeeProfile'] = async (
+    employeeNumber
+  ) => {
+    if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
+      return { ok: false, error: 'Se requiere conexión a internet para eliminar usuarios.' };
+    }
+    const existing = await offlineDb.profiles.get(employeeNumber);
     await offlineDb.profiles.delete(employeeNumber);
     if (syncService.isEffectivelyOnline()) {
-      await supabaseService.deleteProfileRemote(employeeNumber);
+      const res = await supabaseService.deleteProfileRemote(employeeNumber, user?.sessionToken);
+      if (!res.ok) {
+        if (existing) await offlineDb.profiles.put(existing);
+        await refreshFromDb();
+        return { ok: false, error: res.error ?? 'No se pudo eliminar el usuario en Supabase.' };
+      }
     }
     await refreshFromDb();
+    return { ok: true };
   };
 
   const resetDemoData = async () => {
@@ -1321,73 +1544,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     await syncService.emitStatus();
   };
 
-  const weeklyData = useMemo<WeeklyCompliancePoint[]>(() => {
-    if (assets.length === 0 && auditRuns.length === 0) return [];
-
-    // Group real audit runs from the last 7 days by day label when timestamps exist
-    const now = new Date();
-    const days: { key: string; label: string }[] = [];
-    for (let offset = 6; offset >= 0; offset -= 1) {
-      const d = new Date(now);
-      d.setDate(now.getDate() - offset);
-      const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
-      const label =
-        offset === 0
-          ? 'Hoy'
-          : d.toLocaleDateString('es-MX', { weekday: 'short', day: 'numeric' });
-      days.push({ key, label });
-    }
-
-    const runsByDayArea = new Map<string, number[]>();
-    auditRuns.forEach((run) => {
-      const iso = run.createdAtIso ?? run.answers?.[0]?.answeredAt;
-      let dayKey = days[days.length - 1].key;
-      if (iso) {
-        const parsed = new Date(iso);
-        if (!Number.isNaN(parsed.getTime())) {
-          dayKey = `${parsed.getFullYear()}-${parsed.getMonth()}-${parsed.getDate()}`;
-        }
-      }
-      const mapKey = `${dayKey}|${run.area}`;
-      const list = runsByDayArea.get(mapKey) ?? [];
-      list.push(run.score);
-      runsByDayArea.set(mapKey, list);
-    });
-
-    const avgOrZero = (dayKey: string, area: PlantArea) => {
-      const scores = runsByDayArea.get(`${dayKey}|${area}`);
-      if (!scores || scores.length === 0) return 0;
-      return Math.round(scores.reduce((acc, s) => acc + s, 0) / scores.length);
-    };
-
-    const pointsWithData = days
-      .map(({ key, label }) => ({
-        day: label,
-        'GROB 350': avgOrZero(key, 'GROB 350'),
-        'Nakamura-Tome': avgOrZero(key, 'Nakamura-Tome'),
-      }))
-      .filter((p) => p['GROB 350'] > 0 || p['Nakamura-Tome'] > 0);
-
-    if (pointsWithData.length > 0) return pointsWithData;
-
-    const computeAreaAvg = (area: Asset['area']) => {
-      const areaAssets = assets.filter((a) => a.area === area && a.lastAuditAt !== 'Sin recorrido');
-      if (areaAssets.length === 0) return 0;
-      return Math.round(
-        areaAssets.reduce((acc, item) => acc + item.lastCompliance, 0) / areaAssets.length
-      );
-    };
-
-    const todayPoint: WeeklyCompliancePoint = {
-      day: 'Hoy',
-      'GROB 350': computeAreaAvg('GROB 350'),
-      'Nakamura-Tome': computeAreaAvg('Nakamura-Tome'),
-    };
-
-    return todayPoint['GROB 350'] > 0 || todayPoint['Nakamura-Tome'] > 0
-      ? [todayPoint]
-      : [];
-  }, [assets, auditRuns]);
+  const weeklyData = useMemo<WeeklyCompliancePoint[]>(() => [], []);
 
   return (
     <GembaContext.Provider
@@ -1402,6 +1559,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         plantIncidents,
         weeklyData,
         isOnline,
+        isBrowserOnline: browserOnline,
         simulatedOffline,
         pendingSyncCount: syncSnapshot.totalPendingCount,
         pendingAuditsCount: syncSnapshot.pendingAuditsCount,

@@ -1,12 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { MessageSquarePlus, Plus, X } from 'lucide-react';
+import { MessageSquarePlus, Moon, Plus, Sun, X } from 'lucide-react';
 import { useGemba } from '../context/GembaContext';
-import type { SupervisionDepartmentFilter } from '../types/database';
+import type { ShiftName, SupervisionDepartmentFilter } from '../types/database';
 import {
   getCurrentShiftBounds,
   getRunTimestampMs,
   getShiftHoursLabel,
   isRunInCurrentShift,
+  runBelongsToPreviousShift,
 } from '../utils/shiftHandoverCheck';
 
 type CellState = 'ok' | 'fail' | 'pending';
@@ -77,14 +78,34 @@ export const HourlyComplianceBoard: React.FC<HourlyComplianceBoardProps> = ({
   const [activeNoteAssetId, setActiveNoteAssetId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
 
-  const isDayNow = new Date().getHours() >= 7 && new Date().getHours() < 19;
-  const shiftHourNumbers = useMemo(() => (isDayNow ? DAY_HOURS : NIGHT_HOURS), [isDayNow]);
+  const [nowMinuteTick, setNowMinuteTick] = useState(() => Math.floor(Date.now() / 60000));
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMinuteTick(Math.floor(Date.now() / 60000)), 60000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const currentNow = useMemo(() => new Date(nowMinuteTick * 60000), [nowMinuteTick]);
+  const liveShift: ShiftName = getCurrentShiftBounds(currentNow).shift;
+  const [selectedShift, setSelectedShift] = useState<ShiftName>(liveShift);
+  const prevLiveShiftRef = React.useRef<ShiftName>(liveShift);
+  useEffect(() => {
+    if (prevLiveShiftRef.current !== liveShift) {
+      prevLiveShiftRef.current = liveShift;
+      setSelectedShift(liveShift);
+    }
+  }, [liveShift]);
+
+  const shiftHourNumbers = useMemo(
+    () => (selectedShift === 'Turno Día' ? DAY_HOURS : NIGHT_HOURS),
+    [selectedShift]
+  );
   const SHIFT_HOURS = useMemo(
     () => shiftHourNumbers.map((h) => `${String(h).padStart(2, '0')}:00`),
     [shiftHourNumbers]
   );
 
   useEffect(() => {
+    setNoteDraft('');
     if (!activeNoteAssetId) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setActiveNoteAssetId(null);
@@ -94,20 +115,37 @@ export const HourlyComplianceBoard: React.FC<HourlyComplianceBoardProps> = ({
   }, [activeNoteAssetId]);
 
   const boardRows = useMemo(() => {
-    const now = new Date();
-    const { start: shiftStart, end: shiftEnd } = getCurrentShiftBounds(now);
-    const currentShiftRuns = auditRuns.filter((r) => isRunInCurrentShift(r, now));
+    const now = currentNow;
+    const { start: liveShiftStart, end: liveShiftEnd } = getCurrentShiftBounds(now);
+    const viewingLiveShift = selectedShift === liveShift;
 
-    return assets.slice(0, 8).map((asset) => {
-      const assetShiftRuns = currentShiftRuns.filter((r) => r.assetId === asset.id);
+    // For non-live shift view, inspect the previous 12h shift window (+ late-exit grace)
+    const shiftStart = viewingLiveShift
+      ? liveShiftStart
+      : new Date(liveShiftStart.getTime() - 12 * 60 * 60 * 1000);
+    const shiftEnd = viewingLiveShift ? liveShiftEnd : liveShiftStart;
+
+    const targetShiftRuns = auditRuns.filter((r) => {
+      if (viewingLiveShift) return isRunInCurrentShift(r, now);
+      return runBelongsToPreviousShift(r, selectedShift, now);
+    });
+
+    return assets.map((asset) => {
+      const assetShiftRuns = targetShiftRuns.filter((r) => r.assetId === asset.id);
       const assetOpenFindings = findings.filter(
         (f) => f.assetId === asset.id && f.status !== 'Resuelto'
       );
 
-      const cells: CellState[] = shiftHourNumbers.map((slotHour) => {
+      const cells: CellState[] = shiftHourNumbers.map((slotHour, slotIdx) => {
         const runsInSlot = assetShiftRuns.filter((r) => {
           const runHour = extractRunHour(r.completedAt, getRunTimestampMs(r));
-          return runHour === slotHour;
+          if (runHour === slotHour) return true;
+          // Attribute late-exit grace runs (first 2h after shift end) to the final slot of the shift
+          if (!viewingLiveShift && slotIdx === shiftHourNumbers.length - 1 && runHour !== null) {
+            const graceHours = selectedShift === 'Turno Noche' ? [7, 8] : [19, 20];
+            if (graceHours.includes(runHour)) return true;
+          }
+          return false;
         });
 
         if (runsInSlot.length > 0) {
@@ -115,7 +153,7 @@ export const HourlyComplianceBoard: React.FC<HourlyComplianceBoardProps> = ({
           return hadFailures ? 'fail' : 'ok';
         }
 
-        // If an open finding was created in this hour slot during the current shift, mark fail
+        // If an open finding was created in this hour slot during the inspected shift, mark fail
         const findingInSlot = assetOpenFindings.some((f) => {
           const ts = f.createdAtIso ? Date.parse(f.createdAtIso) : NaN;
           if (!Number.isNaN(ts) && ts >= shiftStart.getTime() && ts < shiftEnd.getTime()) {
@@ -130,7 +168,7 @@ export const HourlyComplianceBoard: React.FC<HourlyComplianceBoardProps> = ({
 
       return { asset, cells };
     });
-  }, [assets, auditRuns, findings, shiftHourNumbers]);
+  }, [assets, auditRuns, findings, shiftHourNumbers, selectedShift, liveShift, currentNow]);
 
   const hourlyTotals = useMemo(() => {
     return SHIFT_HOURS.map((_, hIdx) => {
@@ -168,42 +206,76 @@ export const HourlyComplianceBoard: React.FC<HourlyComplianceBoardProps> = ({
   };
 
   return (
-    <section className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
-      {/* Top Accent Strip */}
-      <div className="h-1.5 bg-[#2E75B6]" />
-
-      <div className="p-4 sm:p-5 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+    <section className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-5 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div>
-            <h3 className="text-base sm:text-lg font-extrabold text-[#0E2A47] dark:text-white">
+            <h3 className="text-[15px] sm:text-base font-bold text-slate-900 dark:text-white tracking-tight">
               Tablero Visual de Cumplimiento — Hora por Hora
             </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Control Andon en vivo ({getShiftHoursLabel(isDayNow ? 'Turno Día' : 'Turno Noche')}) por estación CNC basado en recorridos reales
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              {selectedShift === liveShift ? 'Turno activo en planta' : 'Turno anterior'} ·{' '}
+              {getShiftHoursLabel(selectedShift)}
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 text-xs font-bold text-slate-600 dark:text-slate-300">
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-3.5 h-3.5 rounded bg-[#74B85B]" />
-              Cumplido
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-3.5 h-3.5 rounded bg-[#E05252]" />
-              Falla / Desviación
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-3.5 h-3.5 rounded bg-[#CBD5E1] dark:bg-slate-600" />
-              Pendiente
-            </span>
+          <div className="flex flex-wrap items-center gap-3">
+            {/* Shift Toggle (Turno Día | Turno Noche) */}
+            <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-0.5">
+              {(['Turno Día', 'Turno Noche'] as ShiftName[]).map((sh) => {
+                const isSelected = selectedShift === sh;
+                const isLive = sh === liveShift;
+                return (
+                  <button
+                    key={sh}
+                    type="button"
+                    onClick={() => setSelectedShift(sh)}
+                    className={`h-8 px-2.5 rounded-md text-xs font-semibold inline-flex items-center gap-1.5 transition-all cursor-pointer ${
+                      isSelected
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {sh === 'Turno Día' ? (
+                      <Sun className="w-3.5 h-3.5 text-amber-500" />
+                    ) : (
+                      <Moon className="w-3.5 h-3.5 text-sky-500" />
+                    )}
+                    <span>{sh}</span>
+                    {isLive && (
+                      <span
+                        title="Turno actual en planta"
+                        className="w-1.5 h-1.5 rounded-full bg-[#84B819]"
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 text-xs font-medium text-slate-600 dark:text-slate-300">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-xs bg-emerald-500" />
+                Cumplido
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-xs bg-rose-500" />
+                Desviación
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-xs bg-slate-200 dark:bg-slate-700" />
+                Pendiente
+              </span>
+            </div>
           </div>
         </div>
 
         {/* Compact Color-Block Matrix */}
         {boardRows.length === 0 ? (
-          <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 py-6 text-center">
-            Sin máquinas registradas todavía. El tablero hora por hora se llenará conforme agregues equipos en Admin.
-          </p>
+          <div className="rounded-lg bg-slate-50/80 dark:bg-slate-900/50 border border-dashed border-slate-200 dark:border-slate-800 py-8 px-4 text-center">
+            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+              Sin máquinas registradas todavía. El tablero hora por hora se llenará conforme agregues equipos en Admin.
+            </p>
+          </div>
         ) : (
         <div className="overflow-x-auto -mx-2 px-2">
           <table className="w-full min-w-[820px] border-separate border-spacing-1.5">
@@ -320,30 +392,29 @@ export const HourlyComplianceBoard: React.FC<HourlyComplianceBoardProps> = ({
           </table>
         </div>
         )}
-      </div>
 
       {/* Quick Note Modal */}
       {activeAsset && (
         <div
-          className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
           onClick={() => setActiveNoteAssetId(null)}
         >
           <div
-            className="max-w-md w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 overflow-hidden shadow-2xl"
+            className="max-w-md w-full rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800 overflow-hidden shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-4 bg-[#4F7CAC] text-white flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <MessageSquarePlus className="w-5 h-5" />
+            <div className="px-5 py-4 bg-[#091626] text-white flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <MessageSquarePlus className="w-4 h-4 text-[#92C020]" />
                 <div>
-                  <h4 className="text-sm font-extrabold">Notas Rápidas — {activeAsset.code}</h4>
-                  <p className="text-[11px] text-white/85">{activeAsset.name}</p>
+                  <h4 className="text-sm font-bold tracking-tight">Notas Rápidas — {activeAsset.code}</h4>
+                  <p className="text-xs text-slate-400">{activeAsset.name}</p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setActiveNoteAssetId(null)}
-                className="p-1.5 rounded-lg bg-white/15 hover:bg-white/25 cursor-pointer"
+                className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer transition-colors"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -356,11 +427,11 @@ export const HourlyComplianceBoard: React.FC<HourlyComplianceBoardProps> = ({
                   value={noteDraft}
                   onChange={(e) => setNoteDraft(e.target.value)}
                   placeholder="Escribe una nota de cambio de turno, ajuste o comentario de hora..."
-                  className="w-full rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-[#4F7CAC] px-3.5 py-2.5 text-sm text-[#0E2A47] dark:text-white outline-none resize-none"
+                  className="w-full rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] px-3.5 py-2.5 text-sm text-slate-900 dark:text-white outline-none resize-none"
                 />
                 <button
                   type="submit"
-                  className="w-full min-h-12 rounded-xl bg-[#4F7CAC] hover:bg-[#3f6792] text-white font-extrabold text-sm cursor-pointer"
+                  className="w-full h-10 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white font-semibold text-sm cursor-pointer transition-colors"
                 >
                   Guardar Nota en Bitácora
                 </button>
@@ -375,10 +446,12 @@ export const HourlyComplianceBoard: React.FC<HourlyComplianceBoardProps> = ({
                   (notesByAsset[activeAsset.id] ?? []).map((note, idx) => (
                     <div
                       key={idx}
-                      className="rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3 text-xs"
+                      className="rounded-lg bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 p-3 text-xs"
                     >
-                      <span className="font-mono font-extrabold text-[#4F7CAC]">{note.time} HRS</span>
-                      <p className="text-[#0E2A47] dark:text-slate-200 mt-1">{note.text}</p>
+                      <span className="font-mono font-semibold text-[#0E2A47] dark:text-sky-400">
+                        {note.time} HRS
+                      </span>
+                      <p className="text-slate-700 dark:text-slate-200 mt-1">{note.text}</p>
                     </div>
                   ))
                 )}

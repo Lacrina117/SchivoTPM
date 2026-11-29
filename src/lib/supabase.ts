@@ -114,6 +114,35 @@ export interface RemoteSyncResult {
   error?: string;
 }
 
+/**
+ * Computes a salted SHA-256 verifier for offline login fallback on shop-floor tablets
+ * when Wi-Fi is temporarily unavailable. Plaintext passwords are NEVER persisted locally.
+ */
+export async function computeOfflineVerifier(
+  employeeNumber: string,
+  password: string
+): Promise<string> {
+  const input = `schivo360:offline:v1:${employeeNumber.trim().replace(/^#/, '')}:${password.trim()}`;
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const encoded = new TextEncoder().encode(input);
+    const digest = await crypto.subtle.digest('SHA-256', encoded);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  // Fallback deterministic non-plaintext digest for non-secure LAN HTTP contexts
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return `fb:${(h2 >>> 0).toString(16).padStart(8, '0')}${(h1 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
 function mapProfileRow(row: Record<string, unknown>): UserProfileRecord {
   const role = ((row.role as UserRole) || 'maquinista') as UserRole;
   const shift: ShiftName = row.shift === 'Turno Noche' ? 'Turno Noche' : 'Turno Día';
@@ -136,7 +165,6 @@ function mapProfileRow(row: Record<string, unknown>): UserProfileRecord {
     department,
     area: normalizeOptionalArea(row.area),
     plant: PLANT_OFFICIAL_NAME,
-    password: String(row.password_hash ?? ''),
     active: row.active !== false,
   };
 }
@@ -189,6 +217,7 @@ export const supabaseService = {
         no_cumple_count: enrichedRun.noCumpleCount,
         na_count: enrichedRun.naCount,
         answers: enrichedRun.answers,
+        ...(enrichedRun.createdAtIso ? { created_at: enrichedRun.createdAtIso } : {}),
       });
 
       if (error) {
@@ -256,6 +285,7 @@ export const supabaseService = {
         assigned_to: enrichedTicket.assignedTo ?? null,
         created_at_label: enrichedTicket.createdAt,
         response_minutes: enrichedTicket.responseMinutes ?? null,
+        ...(enrichedTicket.createdAtIso ? { created_at: enrichedTicket.createdAtIso } : {}),
       });
 
       if (error) {
@@ -374,13 +404,22 @@ export const supabaseService = {
     }
   },
 
-  async deleteAssetRemote(assetId: string): Promise<void> {
-    if (!supabase) return;
+  async deleteAssetRemote(assetId: string): Promise<RemoteSyncResult> {
+    if (!supabase) return { mode: 'local-fallback', ok: true };
     try {
       const { error } = await supabase.from('assets').delete().eq('id', assetId);
-      if (error) console.warn('[Schivo 360 deleteAssetRemote]', error.message);
+      if (error) {
+        console.warn('[Schivo 360 deleteAssetRemote]', error.message);
+        return { mode: 'supabase', ok: false, error: error.message };
+      }
+      return { mode: 'supabase', ok: true };
     } catch (err) {
       console.warn('[Schivo 360 deleteAssetRemote]', err);
+      return {
+        mode: 'supabase',
+        ok: false,
+        error: err instanceof Error ? err.message : 'Error al eliminar máquina en Supabase',
+      };
     }
   },
 
@@ -407,13 +446,22 @@ export const supabaseService = {
     }
   },
 
-  async deleteTemplateRemote(templateId: string): Promise<void> {
-    if (!supabase) return;
+  async deleteTemplateRemote(templateId: string): Promise<RemoteSyncResult> {
+    if (!supabase) return { mode: 'local-fallback', ok: true };
     try {
       const { error } = await supabase.from('templates').delete().eq('id', templateId);
-      if (error) console.warn('[Schivo 360 deleteTemplateRemote]', error.message);
+      if (error) {
+        console.warn('[Schivo 360 deleteTemplateRemote]', error.message);
+        return { mode: 'supabase', ok: false, error: error.message };
+      }
+      return { mode: 'supabase', ok: true };
     } catch (err) {
       console.warn('[Schivo 360 deleteTemplateRemote]', err);
+      return {
+        mode: 'supabase',
+        ok: false,
+        error: err instanceof Error ? err.message : 'Error al eliminar plantilla en Supabase',
+      };
     }
   },
 
@@ -432,10 +480,13 @@ export const supabaseService = {
     }
   },
 
-  async clearAllAuditRunsRemote(): Promise<RemoteSyncResult> {
+  async clearAllAuditRunsRemote(department?: Department): Promise<RemoteSyncResult> {
     if (!supabase) return { mode: 'local-fallback', ok: true };
     try {
-      const { error } = await supabase.from('audit_runs').delete().neq('id', '');
+      const query = department
+        ? supabase.from('audit_runs').delete().eq('department', department)
+        : supabase.from('audit_runs').delete().neq('id', '');
+      const { error } = await query;
       if (error) return { mode: 'supabase', ok: false, error: error.message };
       return { mode: 'supabase', ok: true };
     } catch (err) {
@@ -447,24 +498,39 @@ export const supabaseService = {
     }
   },
 
-  async upsertProfile(profile: UserProfileRecord): Promise<RemoteSyncResult> {
+  async logoutSession(sessionToken?: string): Promise<void> {
+    if (!supabase || !sessionToken) return;
+    try {
+      await supabase.rpc('logout_employee_session', { p_session_token: sessionToken });
+    } catch {
+      // Best-effort revocation
+    }
+  },
+
+  async upsertProfile(
+    profile: UserProfileRecord,
+    sessionToken?: string,
+    rawPassword?: string
+  ): Promise<RemoteSyncResult> {
     if (!supabase) return { mode: 'local-fallback', ok: true };
     try {
-      const { error } = await supabase.from('profiles').upsert(
-        {
-          employee_number: profile.employeeNumber,
-          full_name: profile.name,
-          role: profile.role,
-          title: profile.title,
-          shift: profile.shift,
-          department: profile.department ?? 'Maquinado',
-          area: profile.area ?? null,
-          password_hash: profile.password,
-          active: profile.active !== false,
-        },
-        { onConflict: 'employee_number' }
-      );
+      const { data, error } = await supabase.rpc('upsert_employee_profile', {
+        p_employee_number: profile.employeeNumber,
+        p_full_name: profile.name,
+        p_role: profile.role,
+        p_title: profile.title,
+        p_shift: profile.shift,
+        p_department: profile.department ?? 'Maquinado',
+        p_area: profile.area ?? null,
+        p_password: rawPassword?.trim() || null,
+        p_active: profile.active !== false,
+        p_session_token: sessionToken ?? null,
+      });
       if (error) return { mode: 'supabase', ok: false, error: error.message };
+      const payload = data as { ok?: boolean; error?: string } | null;
+      if (payload && payload.ok === false) {
+        return { mode: 'supabase', ok: false, error: payload.error ?? 'Operación denegada.' };
+      }
       return { mode: 'supabase', ok: true };
     } catch (err) {
       return {
@@ -477,15 +543,21 @@ export const supabaseService = {
 
   async resetProfilePassword(
     employeeNumber: string,
-    newPassword: string
+    newPassword: string,
+    sessionToken?: string
   ): Promise<RemoteSyncResult> {
     if (!supabase) return { mode: 'local-fallback', ok: true };
     try {
-      const { error } = await supabase
-        .from('profiles')
-        .update({ password_hash: newPassword })
-        .eq('employee_number', employeeNumber);
+      const { data, error } = await supabase.rpc('reset_employee_password', {
+        p_employee_number: employeeNumber,
+        p_new_password: newPassword,
+        p_session_token: sessionToken ?? null,
+      });
       if (error) return { mode: 'supabase', ok: false, error: error.message };
+      const payload = data as { ok?: boolean; error?: string } | null;
+      if (payload && payload.ok === false) {
+        return { mode: 'supabase', ok: false, error: payload.error ?? 'Operación denegada.' };
+      }
       return { mode: 'supabase', ok: true };
     } catch (err) {
       return {
@@ -496,16 +568,32 @@ export const supabaseService = {
     }
   },
 
-  async deleteProfileRemote(employeeNumber: string): Promise<void> {
-    if (!supabase) return;
+  async deleteProfileRemote(
+    employeeNumber: string,
+    sessionToken?: string
+  ): Promise<RemoteSyncResult> {
+    if (!supabase) return { mode: 'local-fallback', ok: true };
     try {
-      const { error } = await supabase
-        .from('profiles')
-        .delete()
-        .eq('employee_number', employeeNumber);
-      if (error) console.warn('[Schivo 360 deleteProfileRemote]', error.message);
+      const { data, error } = await supabase.rpc('delete_employee_profile', {
+        p_employee_number: employeeNumber,
+        p_session_token: sessionToken ?? null,
+      });
+      if (error) {
+        console.warn('[Schivo 360 deleteProfileRemote]', error.message);
+        return { mode: 'supabase', ok: false, error: error.message };
+      }
+      const payload = data as { ok?: boolean; error?: string } | null;
+      if (payload && payload.ok === false) {
+        return { mode: 'supabase', ok: false, error: payload.error ?? 'Operación denegada.' };
+      }
+      return { mode: 'supabase', ok: true };
     } catch (err) {
       console.warn('[Schivo 360 deleteProfileRemote]', err);
+      return {
+        mode: 'supabase',
+        ok: false,
+        error: err instanceof Error ? err.message : 'Error al eliminar usuario en Supabase',
+      };
     }
   },
 
@@ -521,7 +609,7 @@ export const supabaseService = {
     if (!supabase) return { pulled: false };
     try {
       const [profRes, assetRes, tplRes, runRes, ticketRes, plantIncRes] = await Promise.all([
-        supabase.from('profiles').select('*').order('employee_number'),
+        supabase.rpc('list_profiles_public'),
         supabase.from('assets').select('*').order('code'),
         supabase.from('templates').select('*'),
         supabase.from('audit_runs').select('*').order('created_at', { ascending: false }).limit(1000),
@@ -534,8 +622,8 @@ export const supabaseService = {
       ]);
 
       const profiles =
-        !profRes.error && profRes.data
-          ? profRes.data.map((r) => mapProfileRow(r as Record<string, unknown>))
+        !profRes.error && Array.isArray(profRes.data)
+          ? (profRes.data as Record<string, unknown>[]).map((r) => mapProfileRow(r))
           : undefined;
 
       const assets: Asset[] | undefined =
@@ -679,9 +767,9 @@ export const supabaseService = {
   },
 
   /**
-   * Authenticates an employee against Supabase `profiles` first, falling back to local Dexie/Mock.
-   * Requires employeeNumber + password for ALL roles (operators, supervisors, admin, super_admin)
-   * and validates department match (except `super_admin`, who can enter any department freely).
+   * Authenticates an employee server-side via Supabase `authenticate_employee` RPC (pgcrypto bcrypt).
+   * Passwords NEVER travel back to the client or persist in plaintext in IndexedDB.
+   * When completely offline, falls back to a salted SHA-256 `offlineVerifier` cached on successful login.
    */
   async authenticateEmployee(params: {
     employeeNumber: string;
@@ -702,39 +790,58 @@ export const supabaseService = {
     await ensureDatabaseSeeded();
 
     let foundProfile: UserProfileRecord | null = null;
+    let sessionToken: string | undefined;
     let source: 'supabase' | 'local-fallback' = 'local-fallback';
     let remoteAuthoritativeLookup = false;
+    let serverPasswordVerified = false;
 
     if (supabase) {
       try {
-        const { data, error } = await supabase
-          .from('profiles')
-          .select('*')
-          .eq('employee_number', cleanEmp)
-          .maybeSingle();
+        const { data, error } = await supabase.rpc('authenticate_employee', {
+          p_employee_number: cleanEmp,
+          p_password: cleanPwd,
+        });
 
-        if (!error) {
+        if (!error && data && typeof data === 'object') {
           remoteAuthoritativeLookup = true;
           source = 'supabase';
-          if (data) {
-            foundProfile = mapProfileRow(data as Record<string, unknown>);
-            await offlineDb.profiles.put(foundProfile);
-          } else {
-            // Authoritatively absent in Supabase: remove any stale local copy so deleted users cannot log in
+          const res = data as {
+            ok?: boolean;
+            error_code?: string;
+            session_token?: string;
+            profile?: Record<string, unknown>;
+          };
+
+          if (res.ok && res.profile) {
+            foundProfile = mapProfileRow(res.profile);
+            sessionToken = typeof res.session_token === 'string' ? res.session_token : undefined;
+            serverPasswordVerified = true;
+            // Cache safe profile + salted SHA-256 verifier (NEVER plaintext password) for offline resilience
+            const offlineVerifier = await computeOfflineVerifier(cleanEmp, cleanPwd);
+            await offlineDb.profiles.put({ ...foundProfile, offlineVerifier });
+          } else if (res.error_code === 'invalid_password') {
+            return {
+              user: null,
+              error:
+                'Contraseña incorrecta. Verifica tus credenciales o solicita un restablecimiento a tu Líder.',
+              source,
+            };
+          } else if (res.error_code === 'not_found' || res.error_code === 'inactive') {
+            // Authoritatively absent/inactive in Supabase: remove any stale local copy
             await offlineDb.profiles.delete(cleanEmp);
           }
         }
       } catch (err) {
-        console.warn('[Schivo 360 Auth fallback]', err);
+        console.warn('[Schivo 360 Auth offline fallback]', err);
       }
     }
 
-    // Only fall back to local IndexedDB / bootstrap profiles when offline or Supabase is unavailable
+    // Offline fallback ONLY when Supabase is unavailable or not configured
     if (!foundProfile && !remoteAuthoritativeLookup) {
       const localFound = await offlineDb.profiles.get(cleanEmp);
       if (localFound) {
         foundProfile = localFound;
-      } else {
+      } else if (!supabase) {
         const localCount = await offlineDb.profiles.count();
         if (localCount === 0) {
           foundProfile =
@@ -758,13 +865,24 @@ export const supabaseService = {
     const isElevated =
       isSuperAdmin || foundProfile.role === 'supervisor' || foundProfile.role === 'admin';
 
-    // 1. Validate password for EVERY user (operators + leaders + super_admin)
-    if (!foundProfile.password || cleanPwd !== foundProfile.password) {
-      return {
-        user: null,
-        error: 'Contraseña incorrecta. Verifica tus credenciales o solicita un restablecimiento a tu Líder.',
-        source,
-      };
+    // 1. Validate password offline using salted SHA-256 verifier (or demo password only when Supabase is unconfigured)
+    if (!serverPasswordVerified) {
+      const candidateVerifier = await computeOfflineVerifier(cleanEmp, cleanPwd);
+      const matchesVerifier = Boolean(
+        foundProfile.offlineVerifier && foundProfile.offlineVerifier === candidateVerifier
+      );
+      const matchesLocalDev = Boolean(
+        !supabase && foundProfile.password && cleanPwd === foundProfile.password
+      );
+      if (!matchesVerifier && !matchesLocalDev) {
+        return {
+          user: null,
+          error: !foundProfile.offlineVerifier && supabase
+            ? 'Sin conexión a internet. Inicia sesión al menos una vez con conexión para habilitar acceso offline en este dispositivo.'
+            : 'Contraseña incorrecta. Verifica tus credenciales o solicita un restablecimiento a tu Líder.',
+          source,
+        };
+      }
     }
 
     // 2. Validate role tab
@@ -796,12 +914,13 @@ export const supabaseService = {
       };
     }
 
-    const { password: _pwd, active: _act, ...safeUser } = foundProfile;
+    const { password: _pwd, offlineVerifier: _ver, active: _act, ...safeUser } = foundProfile;
     return {
       user: {
         ...safeUser,
         department: userDept,
         activeDepartment: isSuperAdmin ? params.department : userDept,
+        ...(sessionToken ? { sessionToken } : {}),
       },
       source,
     };

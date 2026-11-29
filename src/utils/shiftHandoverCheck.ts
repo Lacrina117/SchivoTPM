@@ -344,42 +344,45 @@ export function isRunWithinDays(run: AuditRun, days: number, now: Date = new Dat
   return true;
 }
 
-function runBelongsToPreviousShift(run: AuditRun, prevShift: ShiftName, now: Date = new Date()): boolean {
+export function runBelongsToPreviousShift(
+  run: AuditRun,
+  prevShift: ShiftName,
+  now: Date = new Date()
+): boolean {
   const shiftLower = (run.shift ?? '').toLowerCase();
   const completedLower = (run.completedAt ?? '').toLowerCase();
   const ts = getRunTimestampMs(run);
 
   if (ts !== null) {
-    // Previous shift window is roughly within the last 24 hours and before current shift start
-    const ageHours = (now.getTime() - ts) / (1000 * 60 * 60);
-    if (ageHours < 0 || ageHours > 26) {
-      return false;
-    }
-    const runDate = new Date(ts);
-    const runHour = runDate.getHours();
-    if (prevShift === 'Turno Noche') {
-      // Previous night shift: 19:00 yesterday through 06:59 today (+ up to 2h late exit grace for Turno Noche)
-      const isYesterdayNight =
-        runDate.getDate() !== now.getDate() && runHour >= 19;
-      const isEarlyMorningToday =
-        runDate.getDate() === now.getDate() && runHour < 7;
-      const isLateNightHandover =
-        runDate.getDate() === now.getDate() && runHour >= 7 && runHour < 9 && shiftLower.includes('noche');
-      if (isYesterdayNight || isEarlyMorningToday || isLateNightHandover) return true;
-      return shiftLower.includes('noche');
-    } else {
-      // Previous day shift: 07:00 - 18:59 (+ up to 2h late exit grace 19:00-20:59 if run.shift is Turno Día)
-      const dayTarget = new Date(now);
-      if (now.getHours() < 7) {
-        dayTarget.setDate(dayTarget.getDate() - 1);
+    const currentBounds = getCurrentShiftBounds(now);
+    const prevEndMs = currentBounds.start.getTime();
+    const prevStartMs = prevEndMs - 12 * 60 * 60 * 1000;
+    const GRACE_MS = 2 * 60 * 60 * 1000;
+
+    const isPrevShiftLabel =
+      prevShift === 'Turno Noche'
+        ? shiftLower.includes('noche')
+        : shiftLower.includes('día') || shiftLower.includes('dia');
+    const isOtherShiftLabel =
+      prevShift === 'Turno Noche'
+        ? shiftLower.includes('día') || shiftLower.includes('dia')
+        : shiftLower.includes('noche');
+
+    // Inside core previous shift [prevStartMs, prevEndMs)
+    if (ts >= prevStartMs && ts < prevEndMs) {
+      // Exclude late-exit grace runs belonging to the shift immediately BEFORE prevShift
+      if (ts < prevStartMs + GRACE_MS && isOtherShiftLabel) {
+        return false;
       }
-      const sameTargetDay =
-        runDate.getFullYear() === dayTarget.getFullYear() &&
-        runDate.getMonth() === dayTarget.getMonth() &&
-        runDate.getDate() === dayTarget.getDate();
-      if (sameTargetDay && runHour >= 7 && runHour < 19) return true;
-      return sameTargetDay && (shiftLower.includes('día') || shiftLower.includes('dia'));
+      return true;
     }
+
+    // Inside 2-hour late-exit grace window [prevEndMs, prevEndMs + 2h): ONLY if tagged with prevShift
+    if (ts >= prevEndMs && ts < prevEndMs + GRACE_MS) {
+      return isPrevShiftLabel;
+    }
+
+    return false;
   }
 
   if (shiftLower.includes('anterior')) return true;
@@ -399,7 +402,8 @@ function runBelongsToPreviousShift(run: AuditRun, prevShift: ShiftName, now: Dat
 export function evaluatePreviousShiftHandover(
   assets: Asset[],
   auditRuns: AuditRun[],
-  now: Date = new Date()
+  now: Date = new Date(),
+  templates?: { id: string; category: string; applicableAreas: string[]; name: string }[]
 ): ShiftHandoverReport {
   const windowInfo = getShiftWindowInfo(now);
   const omissions: HandoverOmission[] = [];
@@ -413,14 +417,38 @@ export function evaluatePreviousShiftHandover(
     const has5s = assetRuns.some(
       (r) => r.category === '5S' || r.templateName.toUpperCase().includes('5S')
     );
-
-    // Note: If a machine completed a combined TPM/5S run today during a previous shift, count both
     const completedBothInSingleTpm5s = assetRuns.some(
       (r) => r.category === 'TPM' && r.templateName.toUpperCase().includes('5S')
     );
 
-    const missingTpm = !hasTpm;
-    const missing5s = !(has5s || completedBothInSingleTpm5s);
+    // Determine whether this machine actually expects separate TPM / 5S templates
+    let expectsTpm = true;
+    let expects5s = true;
+    if (templates && templates.length > 0) {
+      const defaultTpl = templates.find((t) => t.id === asset.defaultTemplateId);
+      const areaTemplates = templates.filter(
+        (t) =>
+          t.id === asset.defaultTemplateId ||
+          (Array.isArray(t.applicableAreas) && t.applicableAreas.includes(asset.area))
+      );
+      const hasAnyTpmTpl = areaTemplates.some((t) => t.category === 'TPM');
+      const hasAny5sTpl = areaTemplates.some(
+        (t) => t.category === '5S' || t.name.toUpperCase().includes('5S')
+      );
+      if (defaultTpl) {
+        expectsTpm = defaultTpl.category === 'TPM' || hasAnyTpmTpl;
+        expects5s =
+          defaultTpl.category === '5S' ||
+          defaultTpl.name.toUpperCase().includes('5S') ||
+          hasAny5sTpl;
+      } else if (areaTemplates.length > 0) {
+        expectsTpm = hasAnyTpmTpl;
+        expects5s = hasAny5sTpl;
+      }
+    }
+
+    const missingTpm = expectsTpm && !hasTpm;
+    const missing5s = expects5s && !(has5s || completedBothInSingleTpm5s);
 
     if (missingTpm || missing5s) {
       const latestAnyRun = assetRuns[0] ?? auditRuns.find((r) => r.assetId === asset.id);
@@ -467,6 +495,22 @@ function buildAckKey(
   return `${windowInfo.dateKey}|${windowInfo.currentShift}|${supervisorEmp}|${buildScopeSuffix(scope)}`;
 }
 
+function loadAckMap(): Record<string, StoredHandoverAck> {
+  try {
+    const raw = localStorage.getItem(HANDOVER_ACK_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as StoredHandoverAck | Record<string, StoredHandoverAck>;
+    // Backward compatibility with legacy single-object format
+    if (parsed && typeof parsed === 'object' && 'key' in parsed && typeof parsed.key === 'string') {
+      const legacy = parsed as StoredHandoverAck;
+      return { [legacy.key]: legacy };
+    }
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, StoredHandoverAck>) : {};
+  } catch {
+    return {};
+  }
+}
+
 export function shouldShowHandoverAlert(
   report: ShiftHandoverReport,
   supervisorEmp: string,
@@ -475,23 +519,18 @@ export function shouldShowHandoverAlert(
   if (report.totalAssetsEvaluated === 0) return false;
 
   const expectedKey = buildAckKey(report.windowInfo, supervisorEmp, scope);
-  try {
-    const raw = localStorage.getItem(HANDOVER_ACK_STORAGE_KEY);
-    if (!raw) return true;
-    const stored = JSON.parse(raw) as StoredHandoverAck;
+  const ackMap = loadAckMap();
+  const stored = ackMap[expectedKey];
 
-    // Different shift, different day, different area/department, or different user -> show!
-    if (stored.key !== expectedKey) return true;
+  // Different shift, different day, different area/department, or different user -> show!
+  if (!stored) return true;
 
-    // Same shift & scope already reviewed: only re-show if new omissions appeared
-    if (report.omissions.length > 0 && stored.signature !== report.signature) {
-      return true;
-    }
-
-    return false;
-  } catch {
+  // Same shift & scope already reviewed: only re-show if new omissions appeared
+  if (report.omissions.length > 0 && stored.signature !== report.signature) {
     return true;
   }
+
+  return false;
 }
 
 export function acknowledgeShiftHandover(
@@ -499,13 +538,23 @@ export function acknowledgeShiftHandover(
   supervisorEmp: string,
   scope?: HandoverScope
 ): void {
-  const payload: StoredHandoverAck = {
-    key: buildAckKey(report.windowInfo, supervisorEmp, scope),
+  const key = buildAckKey(report.windowInfo, supervisorEmp, scope);
+  const ackMap = loadAckMap();
+  // Prune stale days so localStorage stays tiny on shared shop-floor tablets
+  const pruned: Record<string, StoredHandoverAck> = {};
+  const todayPrefix = `${report.windowInfo.dateKey}|`;
+  for (const [k, val] of Object.entries(ackMap)) {
+    if (k.startsWith(todayPrefix)) {
+      pruned[k] = val;
+    }
+  }
+  pruned[key] = {
+    key,
     signature: report.signature,
     acknowledgedAt: new Date().toISOString(),
   };
   try {
-    localStorage.setItem(HANDOVER_ACK_STORAGE_KEY, JSON.stringify(payload));
+    localStorage.setItem(HANDOVER_ACK_STORAGE_KEY, JSON.stringify(pruned));
   } catch {
     // Ignore storage quota errors
   }

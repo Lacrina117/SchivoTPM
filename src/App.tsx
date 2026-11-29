@@ -39,6 +39,14 @@ const PlantIncidentReporterGuard: React.FC<{ children: React.ReactNode }> = ({ c
   return <>{children}</>;
 };
 
+const ScanGuard: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { isSuperAdmin } = useAuth();
+  if (isSuperAdmin) {
+    return <Navigate to="/" replace />;
+  }
+  return <>{children}</>;
+};
+
 export const App: React.FC = () => {
   const [showSplash, setShowSplash] = useState(true);
   const handleSplashFinish = useCallback(() => setShowSplash(false), []);
@@ -54,7 +62,14 @@ export const App: React.FC = () => {
                 <Route path="/login" element={<Login />} />
                 <Route element={<ProtectedLayout />}>
                   <Route path="/" element={<Dashboard />} />
-                  <Route path="/scan" element={<Scan />} />
+                  <Route
+                    path="/scan"
+                    element={
+                      <ScanGuard>
+                        <Scan />
+                      </ScanGuard>
+                    }
+                  />
                   <Route path="/audit/:assetId" element={<AuditExecution />} />
                   <Route path="/audit/:assetId/:templateId" element={<AuditExecution />} />
                   <Route path="/tickets" element={<Tickets />} />

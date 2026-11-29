@@ -20,9 +20,7 @@ import { useGemba } from '../context/GembaContext';
 import { useAuth } from '../context/AuthContext';
 import { offlineDb } from '../lib/offlineDb';
 import { StationQuickGrid } from '../components/StationQuickGrid';
-import type { Asset, PlantArea } from '../types';
-
-const AREAS: ('Todas' | PlantArea)[] = ['Todas', 'GROB 350', 'Nakamura-Tome'];
+import { PLANT_AREAS, type Asset, type PlantArea } from '../types';
 
 const READER_ELEMENT_ID = 'gembaflow-qr-reader';
 
@@ -35,8 +33,23 @@ function normalizeScannedCode(rawText: string): string {
 
 export const Scan: React.FC = () => {
   const navigate = useNavigate();
-  const { user, isSupervisor } = useAuth();
-  const { assets, templates } = useGemba();
+  const { user, isSupervisor, isSuperAdmin } = useAuth();
+  const { assets: allAssets, templates } = useGemba();
+
+  const assets = useMemo(
+    () =>
+      isSuperAdmin
+        ? allAssets
+        : allAssets.filter(
+            (a) => (a.department ?? 'Maquinado') === (user?.department ?? 'Maquinado')
+          ),
+    [allAssets, isSuperAdmin, user?.department]
+  );
+
+  const availableAreas = useMemo<('Todas' | PlantArea)[]>(
+    () => ['Todas', ...Array.from(new Set<PlantArea>([...PLANT_AREAS, ...assets.map((a) => a.area)]))],
+    [assets]
+  );
 
   const [selectedArea, setSelectedArea] = useState<'Todas' | PlantArea>('Todas');
   const [searchQuery, setSearchQuery] = useState('');
@@ -49,11 +62,15 @@ export const Scan: React.FC = () => {
   } | null>(null);
 
   const scannerRef = useRef<Html5Qrcode | null>(null);
+  const scanSessionRef = useRef(0);
+  const isStartingRef = useRef(false);
   const lastDecodedRef = useRef<{ code: string; at: number }>({ code: '', at: 0 });
   const isMountedRef = useRef(true);
   const assetsRef = useRef(assets);
   const templatesRef = useRef(templates);
   const isSupervisorRef = useRef(isSupervisor);
+  const isSuperAdminRef = useRef(isSuperAdmin);
+  const userDeptRef = useRef(user?.department ?? 'Maquinado');
 
   useEffect(() => {
     assetsRef.current = assets;
@@ -65,7 +82,9 @@ export const Scan: React.FC = () => {
 
   useEffect(() => {
     isSupervisorRef.current = isSupervisor;
-  }, [isSupervisor]);
+    isSuperAdminRef.current = isSuperAdmin;
+    userDeptRef.current = user?.department ?? 'Maquinado';
+  }, [isSupervisor, isSuperAdmin, user?.department]);
 
   useEffect(() => {
     if (!selectedAsset && assets.length > 0) {
@@ -81,7 +100,9 @@ export const Scan: React.FC = () => {
   }, [assets, selectedAsset]);
 
   const stopCamera = useCallback(async () => {
+    scanSessionRef.current += 1;
     const instance = scannerRef.current;
+    scannerRef.current = null;
     if (!instance) {
       if (isMountedRef.current) setCameraActive(false);
       return;
@@ -94,7 +115,6 @@ export const Scan: React.FC = () => {
     } catch {
       // Ignore cleanup errors
     } finally {
-      scannerRef.current = null;
       if (isMountedRef.current) {
         setCameraActive(false);
       }
@@ -111,7 +131,10 @@ export const Scan: React.FC = () => {
       lastDecodedRef.current = { code, at: now };
 
       const dbAssets = await offlineDb.assets.toArray();
-      const sourceList = dbAssets.length > 0 ? dbAssets : assetsRef.current;
+      const rawSource = dbAssets.length > 0 ? dbAssets : assetsRef.current;
+      const sourceList = isSuperAdminRef.current
+        ? rawSource
+        : rawSource.filter((a) => (a.department ?? 'Maquinado') === userDeptRef.current);
 
       // Exact match first so e.g. GROB-10 never accidentally matches GROB-1
       const exactMatch = sourceList.find(
@@ -149,7 +172,7 @@ export const Scan: React.FC = () => {
       } else {
         setScanBanner({
           type: 'error',
-          text: `Código "${code}" no registrado. Selecciona tu máquina manualmente debajo o avisa a tu Supervisor.`,
+          text: `Código "${code}" no registrado en tu departamento. Selecciona tu máquina manualmente debajo o avisa a tu Supervisor.`,
         });
       }
     },
@@ -157,6 +180,7 @@ export const Scan: React.FC = () => {
   );
 
   const startRearCamera = useCallback(async () => {
+    if (isStartingRef.current) return;
     setCameraError(null);
     setScanBanner(null);
 
@@ -167,11 +191,17 @@ export const Scan: React.FC = () => {
       return;
     }
 
+    isStartingRef.current = true;
     await stopCamera();
-    if (!isMountedRef.current) return;
+    const mySessionId = ++scanSessionRef.current;
+    if (!isMountedRef.current) {
+      isStartingRef.current = false;
+      return;
+    }
 
+    let qrScanner: Html5Qrcode | null = null;
     try {
-      const qrScanner = new Html5Qrcode(READER_ELEMENT_ID, { verbose: false });
+      qrScanner = new Html5Qrcode(READER_ELEMENT_ID, { verbose: false });
       scannerRef.current = qrScanner;
 
       await qrScanner.start(
@@ -189,25 +219,36 @@ export const Scan: React.FC = () => {
         }
       );
 
-      if (!isMountedRef.current) {
+      // Guard against StrictMode double-mount or unmount while start() was pending
+      if (!isMountedRef.current || mySessionId !== scanSessionRef.current) {
         try {
           if (qrScanner.isScanning) await qrScanner.stop();
           qrScanner.clear();
         } catch {
           // Ignore unmount race cleanup
         }
+        if (scannerRef.current === qrScanner) {
+          scannerRef.current = null;
+        }
         return;
       }
       setCameraActive(true);
     } catch (err) {
+      if (scannerRef.current === qrScanner) {
+        scannerRef.current = null;
+      }
       const message =
         err instanceof Error ? err.message : 'No se pudo acceder a la cámara trasera.';
-      if (isMountedRef.current) {
+      if (isMountedRef.current && mySessionId === scanSessionRef.current) {
         setCameraActive(false);
         setCameraError(
-          `No se pudo abrir la cámara trasera (${message}). Selecciona tu máquina manualmente debajo.`
+          message === 'No se pudo acceder a la cámara trasera.'
+            ? 'No se pudo acceder a la cámara trasera. Selecciona tu máquina manualmente.'
+            : `No se pudo abrir la cámara trasera (${message}). Selecciona tu máquina manualmente.`
         );
       }
+    } finally {
+      isStartingRef.current = false;
     }
   }, [lookupAssetByCode, stopCamera]);
 
@@ -246,10 +287,10 @@ export const Scan: React.FC = () => {
 
   const statusBadge = (status: Asset['status']) =>
     status === 'Operativa'
-      ? 'bg-[#74B85B]/15 border-[#74B85B]/40 text-[#2b6318] dark:text-[#74B85B]'
+      ? 'bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
       : status === 'Advertencia'
-        ? 'bg-[#F59E0B]/15 border-[#F59E0B]/40 text-[#92400e] dark:text-amber-300'
-        : 'bg-[#E05252]/15 border-[#E05252]/40 text-[#b52b2b] dark:text-red-300';
+        ? 'bg-amber-50 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/25 text-amber-800 dark:text-amber-300'
+        : 'bg-rose-50 dark:bg-rose-500/10 border-rose-200 dark:border-rose-500/25 text-rose-700 dark:text-rose-300';
 
   const handleLaunchMachineTpm = (asset: Asset) => {
     const tplId =
@@ -262,136 +303,145 @@ export const Scan: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      {/* Steel-Blue Corporate Sub-Header */}
-      <section className="-mx-3.5 sm:-mx-6 -mt-4 sm:-mt-6 px-4 sm:px-6 py-4 bg-[#C2D6E2] dark:bg-slate-800 border-b border-slate-300/80 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+      {/* Editorial Page Header */}
+      <section className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pb-5 border-b border-slate-200/80 dark:border-slate-800/80">
         <div>
-          <h1 className="text-xl sm:text-2xl font-black text-[#0E2A47] dark:text-white tracking-tight">
+          <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-[-0.025em]">
             {isSupervisor
-              ? 'Escáner QR & Estación iGo&Tell'
-              : `Hola, ${user?.name.split(' ')[0] ?? 'Maquinista'} — Escanea tu Máquina`}
+              ? 'Escáner QR & Estaciones'
+              : `Hola, ${user?.name.split(' ')[0] ?? 'Maquinista'} — Escanea tu máquina`}
           </h1>
-          <p className="text-xs sm:text-sm font-bold text-[#0E2A47]/80 dark:text-slate-300">
+          <p className="text-xs sm:text-[13px] text-slate-500 dark:text-slate-400 mt-1">
             {isSupervisor
               ? 'Escanea el código QR de cualquier equipo para iniciar TPM o reporte Andon.'
-              : 'Escanea el código QR de la máquina o selecciónala manualmente abajo para abrir los pasos de tu TPM.'}
+              : 'Apunta al código QR de la máquina o selecciónala manualmente para abrir tu TPM.'}
           </p>
         </div>
         {user && (
-          <span className="px-3 py-1.5 rounded-xl bg-white/90 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-extrabold text-[#0E2A47] dark:text-slate-200 self-start sm:self-auto">
-            #{user.employeeNumber} · {user.shift}
+          <span className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800 text-xs font-medium text-slate-600 dark:text-slate-300 self-start sm:self-auto">
+            <span className="font-mono font-semibold text-slate-900 dark:text-white">
+              #{user.employeeNumber}
+            </span>
+            <span className="text-slate-300 dark:text-slate-700">·</span>
+            <span>{user.shift}</span>
           </span>
         )}
       </section>
 
-      {/* Top Row: Rear Camera QR Scanner + Direct TPM Launcher / iGo&Tell Mosaic (2-col on Tablet+) */}
-      <section className="grid grid-cols-1 md:grid-cols-12 gap-5">
+      {/* Balanced 2-Column Workspace: Left Camera Scanner | Right Machine Preview or Manual Selector */}
+      <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left: Live html5-qrcode Rear Camera */}
-        <div className="md:col-span-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden flex flex-col justify-between">
-          <div className="h-1.5 bg-[#92C020]" />
-          <div className="p-4 sm:p-5 flex-1 flex flex-col justify-between gap-4">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-extrabold uppercase tracking-wider text-[#2E75B6] dark:text-cyan-400 flex items-center gap-1.5">
-                <Camera className="w-4 h-4" />
-                Paso 1 · Escanear QR de Máquina
-              </span>
+        <div className="lg:col-span-5 rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-4 sm:p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+              <Camera className="w-4 h-4 text-slate-400" />
+              Escanear QR de máquina
+            </span>
+            <span
+              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-medium border ${
+                cameraActive
+                  ? 'bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-slate-50 dark:bg-slate-800/80 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+              }`}
+            >
               <span
-                className={`px-2.5 py-0.5 rounded-full text-[11px] font-extrabold border ${
-                  cameraActive
-                    ? 'bg-[#74B85B]/15 border-[#74B85B]/40 text-[#2b6318] dark:text-[#74B85B]'
-                    : 'bg-[#ECEFF1] dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                className={`w-1.5 h-1.5 rounded-full ${
+                  cameraActive ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
                 }`}
-              >
-                {cameraActive ? 'Cámara activa' : 'En espera'}
-              </span>
-            </div>
+              />
+              {cameraActive ? 'Cámara activa' : 'En espera'}
+            </span>
+          </div>
 
-            <div className="relative rounded-xl bg-slate-950 border border-slate-300 dark:border-slate-800 min-h-60 overflow-hidden flex items-center justify-center">
-              <div id={READER_ELEMENT_ID} className="w-full h-full min-h-60" />
+          <div className="relative rounded-lg bg-[#091626] border border-slate-200/90 dark:border-slate-800 min-h-64 overflow-hidden flex items-center justify-center">
+            <div id={READER_ELEMENT_ID} className="w-full h-full min-h-64" />
 
-              {/* Focus Box Overlay */}
-              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                <div className="relative w-48 h-48">
-                  <div className="absolute top-0 left-0 w-7 h-7 border-t-4 border-l-4 border-[#92C020] rounded-tl-lg" />
-                  <div className="absolute top-0 right-0 w-7 h-7 border-t-4 border-r-4 border-[#92C020] rounded-tr-lg" />
-                  <div className="absolute bottom-0 left-0 w-7 h-7 border-b-4 border-l-4 border-[#92C020] rounded-bl-lg" />
-                  <div className="absolute bottom-0 right-0 w-7 h-7 border-b-4 border-r-4 border-[#92C020] rounded-br-lg" />
-                  {cameraActive && (
-                    <div className="absolute inset-x-2 top-2 bottom-2 overflow-hidden">
-                      <div className="h-0.5 w-full bg-[#92C020] shadow-[0_0_12px_#92C020] animate-scanline" />
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {!cameraActive && (
-                <div className="absolute inset-0 bg-[#0E2A47]/92 flex flex-col items-center justify-center p-5 text-center">
-                  <QrCode className="w-12 h-12 text-[#C2D6E2] mb-3" />
-                  <p className="text-sm font-extrabold text-white">
-                    Apunta al código QR físico de tu máquina
-                  </p>
-                  <p className="text-xs text-[#C2D6E2] mt-1 max-w-xs">
-                    {cameraError ?? 'Al detectar el QR se abrirán automáticamente los pasos del TPM.'}
-                  </p>
-                </div>
-              )}
-            </div>
-
-            {scanBanner && (
-              <div
-                className={`rounded-xl border px-3.5 py-2.5 text-xs sm:text-sm font-bold flex items-center gap-2 ${
-                  scanBanner.type === 'success'
-                    ? 'bg-[#74B85B]/15 border-[#74B85B]/50 text-[#2b6318] dark:text-[#98db7f]'
-                    : 'bg-[#E05252]/15 border-[#E05252]/50 text-[#b52b2b] dark:text-red-300'
-                }`}
-              >
-                {scanBanner.type === 'success' ? (
-                  <Sparkles className="w-4 h-4 shrink-0" />
-                ) : (
-                  <AlertCircle className="w-4 h-4 shrink-0" />
+            {/* Precision Reticle Overlay */}
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+              <div className="relative w-44 h-44">
+                <div className="absolute top-0 left-0 w-6 h-6 border-t-2 border-l-2 border-[#92C020] rounded-tl-md" />
+                <div className="absolute top-0 right-0 w-6 h-6 border-t-2 border-r-2 border-[#92C020] rounded-tr-md" />
+                <div className="absolute bottom-0 left-0 w-6 h-6 border-b-2 border-l-2 border-[#92C020] rounded-bl-md" />
+                <div className="absolute bottom-0 right-0 w-6 h-6 border-b-2 border-r-2 border-[#92C020] rounded-br-md" />
+                {cameraActive && (
+                  <div className="absolute inset-x-2 top-2 bottom-2 overflow-hidden">
+                    <div className="h-0.5 w-full bg-[#92C020] shadow-[0_0_10px_#92C020] animate-scanline" />
+                  </div>
                 )}
-                <span>{scanBanner.text}</span>
+              </div>
+            </div>
+
+            {!cameraActive && (
+              <div className="absolute inset-0 bg-[#091626]/94 bg-precision-grid flex flex-col items-center justify-center p-6 text-center">
+                <QrCode className="w-10 h-10 text-slate-300 mb-3 stroke-[1.75]" />
+                <p className="text-sm font-semibold text-white">
+                  Apunta al código QR físico de tu máquina
+                </p>
+                <p className="text-xs text-slate-400 mt-1.5 max-w-xs leading-relaxed">
+                  {cameraError ?? 'Al detectar el QR se abrirán automáticamente los pasos del TPM.'}
+                </p>
               </div>
             )}
+          </div>
 
-            <div>
-              {cameraActive ? (
-                <button
-                  type="button"
-                  onClick={() => void stopCamera()}
-                  className="w-full min-h-12 px-4 rounded-xl bg-[#E05252] hover:bg-[#c84343] text-white font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <CameraOff className="w-4 h-4" />
-                  <span>Pausar Cámara</span>
-                </button>
+          {scanBanner && (
+            <div
+              className={`rounded-lg border px-3.5 py-2.5 text-xs font-medium flex items-center gap-2 ${
+                scanBanner.type === 'success'
+                  ? 'bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/25 text-emerald-800 dark:text-emerald-300'
+                  : 'bg-rose-50 dark:bg-rose-500/10 border-rose-200 dark:border-rose-500/25 text-rose-700 dark:text-rose-300'
+              }`}
+            >
+              {scanBanner.type === 'success' ? (
+                <Sparkles className="w-4 h-4 shrink-0" />
               ) : (
-                <button
-                  type="button"
-                  onClick={() => void startRearCamera()}
-                  className="w-full min-h-12 px-4 rounded-xl bg-[#2E75B6] hover:bg-[#235d94] text-white font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <Camera className="w-4 h-4" />
-                  <span>Activar Cámara Trasera</span>
-                </button>
+                <AlertCircle className="w-4 h-4 shrink-0" />
               )}
+              <span>{scanBanner.text}</span>
             </div>
+          )}
+
+          <div>
+            {cameraActive ? (
+              <button
+                type="button"
+                onClick={() => void stopCamera()}
+                className="w-full h-10 px-4 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              >
+                <CameraOff className="w-4 h-4" />
+                <span>Pausar Cámara</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void startRearCamera()}
+                className="w-full h-10 px-4 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              >
+                <Camera className="w-4 h-4" />
+                <span>Activar Cámara Trasera</span>
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Right: Direct Machine TPM Preview & Giant Launch Button + 2x3 Mosaic */}
-        <div className="md:col-span-7 space-y-5">
+        {/* Right: Selected Machine Detail + Manual Selector (never leaves blank space) */}
+        <div className="lg:col-span-7 space-y-5">
           {selectedAsset && (
-            <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
-              <div className="px-4 sm:px-5 py-3.5 bg-[#C2D6E2] dark:bg-slate-800 flex flex-wrap items-center justify-between gap-2">
+            <div className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
+              <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#0E2A47]/75 dark:text-slate-400">
-                    Paso 2 · Máquina Seleccionada
+                  <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    Máquina seleccionada
                   </p>
-                  <h2 className="text-lg sm:text-xl font-black text-[#0E2A47] dark:text-white leading-tight">
-                    {selectedAsset.code} — {selectedAsset.name}
+                  <h2 className="text-lg font-bold text-slate-900 dark:text-white tracking-tight mt-0.5">
+                    <span className="font-mono text-[#0E2A47] dark:text-sky-400 mr-2">
+                      {selectedAsset.code}
+                    </span>
+                    {selectedAsset.name}
                   </h2>
                 </div>
                 <span
-                  className={`px-3 py-1 rounded-lg border text-xs font-extrabold bg-white/85 dark:bg-slate-900 ${statusBadge(
+                  className={`px-2.5 py-1 rounded-md border text-xs font-semibold ${statusBadge(
                     selectedAsset.status
                   )}`}
                 >
@@ -399,16 +449,15 @@ export const Scan: React.FC = () => {
                 </span>
               </div>
 
-              <div className="p-4 sm:p-5 space-y-4">
-                {/* Preview of exact TPM steps configured by Leader for this machine */}
+              <div className="p-5 space-y-4">
                 {selectedMachineTemplate && (
-                  <div className="rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4 space-y-2.5">
+                  <div className="rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 p-4 space-y-2.5">
                     <div className="flex items-center justify-between gap-2 flex-wrap">
-                      <span className="text-xs font-extrabold uppercase tracking-wider text-[#2E75B6] dark:text-cyan-400 flex items-center gap-1.5">
-                        <ClipboardCheck className="w-4 h-4" />
+                      <span className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
+                        <ClipboardCheck className="w-4 h-4 text-[#0E2A47] dark:text-sky-400" />
                         {selectedMachineTemplate.name}
                       </span>
-                      <span className="text-xs font-bold text-slate-500 dark:text-slate-400 inline-flex items-center gap-1">
+                      <span className="text-xs text-slate-500 dark:text-slate-400 inline-flex items-center gap-1">
                         <Clock className="w-3.5 h-3.5" />
                         {selectedMachineTemplate.items.length} pasos a revisar
                       </span>
@@ -418,13 +467,14 @@ export const Scan: React.FC = () => {
                       {selectedMachineTemplate.items.slice(0, 6).map((pt) => (
                         <span
                           key={pt.id}
-                          className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-bold text-[#0E2A47] dark:text-slate-200"
+                          className="px-2.5 py-1 rounded-md bg-white dark:bg-[#0F1928] border border-slate-200/80 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-300"
                         >
-                          {pt.order}. {pt.title}
+                          <span className="font-mono text-slate-400 mr-1">{pt.order}.</span>
+                          {pt.title}
                         </span>
                       ))}
                       {selectedMachineTemplate.items.length > 6 && (
-                        <span className="px-2.5 py-1 rounded-lg bg-[#C2D6E2]/70 dark:bg-slate-800 text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+                        <span className="px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 text-xs font-medium text-slate-600 dark:text-slate-300">
                           +{selectedMachineTemplate.items.length - 6} pasos más
                         </span>
                       )}
@@ -435,140 +485,151 @@ export const Scan: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => handleLaunchMachineTpm(selectedAsset)}
-                  className="w-full min-h-16 px-6 rounded-xl bg-[#92C020] hover:brightness-95 active:scale-[0.99] text-[#0E2A47] font-black text-base sm:text-lg shadow-sm flex items-center justify-center gap-2.5 transition-all cursor-pointer"
+                  className="w-full h-12 px-5 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white font-semibold text-sm sm:text-[15px] flex items-center justify-center gap-2 transition-colors cursor-pointer"
                 >
-                  <Play className="w-6 h-6 fill-current" />
+                  <Play className="w-4 h-4 fill-current text-[#92C020] dark:text-white" />
                   <span>Iniciar TPM de {selectedAsset.name}</span>
-                  <ArrowRight className="w-5 h-5" />
+                  <ArrowRight className="w-4 h-4" />
                 </button>
               </div>
             </div>
           )}
 
-          {selectedAsset && <StationQuickGrid asset={selectedAsset} />}
-        </div>
-      </section>
+          {selectedAsset && <StationQuickGrid key={selectedAsset.id} asset={selectedAsset} />}
 
-      {/* Manual Asset Selector (Always visible for machinists & supervisors) */}
-      <section className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm p-4 sm:p-5 space-y-4">
-        <div>
-          <h2 className="text-base sm:text-lg font-extrabold text-[#0E2A47] dark:text-white">
-            Seleccionar Máquina Manualmente
-          </h2>
-          <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-            Si el código QR está manchado o prefieres elegir manualmente, toca tu máquina para abrir su TPM.
-          </p>
-        </div>
+          {/* Manual Asset Selector sits right here when no asset is selected, or cleanly below */}
+          <section className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-4 sm:p-5 space-y-4">
+            <div>
+              <h2 className="text-[15px] font-bold text-slate-900 dark:text-white tracking-tight">
+                Seleccionar Máquina Manualmente
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Si el código QR está dañado o prefieres elegir manualmente, selecciona tu equipo.
+              </p>
+            </div>
 
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="relative flex-1 max-w-md">
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Buscar máquina (ej. GROB 1, MACH-CNC-01)..."
-              className="w-full min-h-12 pl-4 pr-11 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-800 focus:border-[#2E75B6] text-sm text-[#0E2A47] dark:text-white placeholder:text-slate-500 outline-none"
-            />
-            <Search className="w-5 h-5 text-[#2E75B6] dark:text-slate-500 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-          </div>
-
-          <div className="flex items-center gap-2 overflow-x-auto pb-1 sm:pb-0">
-            {AREAS.map((area) => (
-              <button
-                key={area}
-                type="button"
-                onClick={() => setSelectedArea(area)}
-                className={`min-h-12 px-4 rounded-xl text-xs sm:text-sm font-extrabold whitespace-nowrap transition-colors border cursor-pointer ${
-                  selectedArea === area
-                    ? 'bg-[#2E75B6] border-[#2E75B6] text-white'
-                    : 'bg-[#ECEFF1] dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-[#0E2A47] dark:text-slate-400 hover:bg-[#C2D6E2]'
-                }`}
-              >
-                {area}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {filteredAssets.length === 0 ? (
-          <div className="rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-8 text-center space-y-2">
-            <Cpu className="w-10 h-10 text-[#2E75B6] mx-auto" />
-            <p className="text-sm font-extrabold text-[#0E2A47] dark:text-white">
-              {assets.length === 0
-                ? 'Aún no hay máquinas registradas en planta'
-                : 'Ninguna máquina coincide con tu búsqueda'}
-            </p>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              {assets.length === 0
-                ? isSupervisor
-                  ? 'Ve a Admin → Máquinas & TPM para dar de alta tus máquinas (ej. GROB 1) y definir sus puntos a revisar.'
-                  : 'Solicita a tu Supervisor / Líder que agregue las máquinas en Admin.'
-                : 'Prueba limpiando el buscador o seleccionando "Todas" las áreas.'}
-            </p>
-          </div>
-        ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-          {filteredAssets.map((asset) => {
-            const isSelected = asset.id === selectedAsset?.id;
-            const machineTpl = templates.find((t) => t.id === asset.defaultTemplateId);
-            return (
-              <div
-                key={asset.id}
-                onClick={() => {
-                  setSelectedAsset(asset);
-                  setScanBanner(null);
-                  window.scrollTo({ top: 0, behavior: 'smooth' });
-                }}
-                className={`p-4 rounded-xl border-2 text-left transition-all cursor-pointer flex flex-col justify-between gap-3 ${
-                  isSelected
-                    ? 'bg-[#C2D6E2]/45 border-[#2E75B6] dark:bg-[#2E75B6]/20 dark:border-[#2E75B6]'
-                    : 'bg-[#ECEFF1]/60 border-slate-200 hover:border-[#4F7CAC] dark:bg-slate-950 dark:border-slate-800 dark:hover:border-slate-700'
-                }`}
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <span className="font-mono text-xs font-extrabold text-[#2E75B6] dark:text-cyan-400">
-                      {asset.code}
-                    </span>
-                    <h3 className="text-base font-extrabold text-[#0E2A47] dark:text-white mt-0.5">
-                      {asset.name}
-                    </h3>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1 mt-0.5">
-                      <MapPin className="w-3 h-3" />
-                      {asset.area}
-                    </p>
-                  </div>
-                  <span
-                    className={`px-2 py-0.5 rounded-md border text-[11px] font-extrabold shrink-0 ${statusBadge(
-                      asset.status
-                    )}`}
-                  >
-                    {asset.status}
-                  </span>
-                </div>
-
-                <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
-                  <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 flex items-center gap-1">
-                    <Cpu className="w-3.5 h-3.5" />
-                    {machineTpl ? `${machineTpl.items.length} pasos TPM` : `Último: ${asset.lastAuditAt}`}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleLaunchMachineTpm(asset);
-                    }}
-                    className="min-h-10 px-3.5 rounded-lg bg-[#2E75B6] hover:bg-[#235d94] text-white text-xs font-extrabold flex items-center gap-1 cursor-pointer"
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>Hacer TPM</span>
-                  </button>
-                </div>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Buscar máquina o código..."
+                  className="w-full h-9 pl-9 pr-3 rounded-lg bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] text-xs sm:text-[13px] text-slate-900 dark:text-white placeholder:text-slate-400 outline-none transition-colors"
+                />
               </div>
-            );
-          })}
+
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 sm:pb-0">
+                {availableAreas.map((area) => (
+                  <button
+                    key={area}
+                    type="button"
+                    onClick={() => setSelectedArea(area)}
+                    className={`h-9 px-3 rounded-lg text-xs font-medium whitespace-nowrap transition-colors border cursor-pointer ${
+                      selectedArea === area
+                        ? 'bg-[#0E2A47] border-[#0E2A47] text-white dark:bg-[#2E75B6] dark:border-[#2E75B6] font-semibold'
+                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {area}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {filteredAssets.length === 0 ? (
+              <div className="rounded-lg bg-slate-50/80 dark:bg-slate-900/50 border border-dashed border-slate-200 dark:border-slate-800 p-8 text-center space-y-2">
+                <Cpu className="w-8 h-8 text-slate-400 mx-auto stroke-[1.75]" />
+                <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                  {assets.length === 0
+                    ? 'Aún no hay máquinas registradas en planta'
+                    : 'Ninguna máquina coincide con tu búsqueda'}
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto leading-relaxed">
+                  {assets.length === 0
+                    ? isSupervisor
+                      ? 'Ve a Admin → Máquinas & TPM para dar de alta tus máquinas (ej. GROB 1) y definir sus puntos a revisar.'
+                      : 'Solicita a tu Supervisor / Líder que agregue las máquinas en Admin.'
+                    : 'Prueba limpiando el buscador o seleccionando "Todas" las áreas.'}
+                </p>
+                {assets.length === 0 && isSupervisor && (
+                  <div className="pt-2">
+                    <button
+                      type="button"
+                      onClick={() => navigate('/admin')}
+                      className="h-9 px-4 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white text-xs font-semibold cursor-pointer transition-colors"
+                    >
+                      Ir a Administración
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {filteredAssets.map((asset) => {
+                  const isSelected = asset.id === selectedAsset?.id;
+                  const machineTpl = templates.find((t) => t.id === asset.defaultTemplateId);
+                  return (
+                    <div
+                      key={asset.id}
+                      onClick={() => {
+                        setSelectedAsset(asset);
+                        setScanBanner(null);
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                      className={`p-3.5 rounded-lg border text-left transition-colors cursor-pointer flex flex-col justify-between gap-3 ${
+                        isSelected
+                          ? 'bg-slate-50 border-[#0E2A47] dark:bg-slate-800/80 dark:border-[#2E75B6] ring-1 ring-[#0E2A47]/15'
+                          : 'bg-white border-slate-200/90 hover:border-slate-300 dark:bg-slate-900/50 dark:border-slate-800 dark:hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <span className="font-mono text-[11px] font-semibold text-[#0E2A47] dark:text-sky-400">
+                            {asset.code}
+                          </span>
+                          <h3 className="text-sm font-bold text-slate-900 dark:text-white mt-0.5 truncate">
+                            {asset.name}
+                          </h3>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1 mt-0.5">
+                            <MapPin className="w-3 h-3" />
+                            {asset.area}
+                          </p>
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 rounded-md border text-[11px] font-medium shrink-0 ${statusBadge(
+                            asset.status
+                          )}`}
+                        >
+                          {asset.status}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-slate-100 dark:border-slate-800">
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                          <Cpu className="w-3.5 h-3.5" />
+                          {machineTpl ? `${machineTpl.items.length} pasos TPM` : asset.lastAuditAt}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleLaunchMachineTpm(asset);
+                          }}
+                          className="h-8 px-3 rounded-md bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>Hacer TPM</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
         </div>
-        )}
       </section>
     </div>
   );

@@ -64,14 +64,30 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
   const [voiceMessage, setVoiceMessage] = useState<string | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const baseValueRef = useRef(value);
+  const onChangeRef = useRef(onChange);
 
   useEffect(() => {
     baseValueRef.current = value;
   }, [value]);
 
   useEffect(() => {
+    onChangeRef.current = onChange;
+  }, [onChange]);
+
+  useEffect(() => {
     return () => {
-      recognitionRef.current?.abort();
+      const rec = recognitionRef.current;
+      if (rec) {
+        rec.onresult = null;
+        rec.onerror = null;
+        rec.onend = null;
+        try {
+          rec.abort();
+        } catch {
+          // Ignore abort errors on unmount
+        }
+        recognitionRef.current = null;
+      }
     };
   }, []);
 
@@ -103,8 +119,6 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
       recognition.continuous = true;
       recognition.interimResults = true;
 
-      let committedText = baseValueRef.current.trim();
-
       recognition.onresult = (event: SpeechRecognitionEventLike) => {
         let finalChunk = '';
         let interimChunk = '';
@@ -120,10 +134,12 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
         }
 
         if (finalChunk.trim()) {
-          committedText = committedText
-            ? `${committedText} ${finalChunk.trim()}`
+          const currentBase = baseValueRef.current.trim();
+          const nextText = currentBase
+            ? `${currentBase} ${finalChunk.trim()}`
             : finalChunk.trim();
-          onChange(committedText);
+          baseValueRef.current = nextText;
+          onChangeRef.current(nextText);
         }
         setInterimText(interimChunk);
       };
@@ -155,32 +171,32 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
   return (
     <div className="space-y-2.5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-        <label className="text-sm font-extrabold text-[#0E2A47] dark:text-slate-200">
+        <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
           {label}{' '}
           {required ? (
-            <span className="text-[#E05252]">*</span>
+            <span className="text-rose-600 dark:text-rose-400">*</span>
           ) : (
-            <span className="text-slate-500 dark:text-slate-400 font-bold">(Opcional)</span>
+            <span className="text-slate-400 font-normal">(Opcional)</span>
           )}
         </label>
 
         <button
           type="button"
           onClick={toggleVoiceDictation}
-          className={`min-h-12 px-4 rounded-xl font-extrabold text-sm flex items-center justify-center gap-2 transition-all cursor-pointer border ${
+          className={`h-9 px-3.5 rounded-lg font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer border ${
             isListening
-              ? 'bg-[#E05252] text-white border-[#E05252] shadow-lg animate-pulse'
-              : 'bg-[#2E75B6] hover:bg-[#235d94] text-white border-[#2E75B6]'
+              ? 'bg-rose-600 text-white border-rose-600 animate-pulse'
+              : 'bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border-slate-200/90 dark:border-slate-700'
           }`}
         >
           {isListening ? (
             <>
-              <MicOff className="w-5 h-5" />
-              <span>Detener Dictado (es-MX)</span>
+              <MicOff className="w-4 h-4" />
+              <span>Detener Dictado</span>
             </>
           ) : (
             <>
-              <Mic className="w-5 h-5" />
+              <Mic className="w-4 h-4 text-[#0E2A47] dark:text-sky-400" />
               <span>Dictado por Voz (es-MX)</span>
             </>
           )}
@@ -188,11 +204,11 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
       </div>
 
       {isListening && (
-        <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#E05252]/10 border border-[#E05252]/35 text-xs sm:text-sm text-[#b52b2b] dark:text-red-200">
-          <Volume2 className="w-4 h-4 text-[#E05252] shrink-0 animate-bounce" />
+        <div className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 text-xs text-rose-700 dark:text-rose-200">
+          <Volume2 className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 animate-bounce" />
           <span>
             Escuchando en español (México)...{' '}
-            {interimText && <em className="font-bold">"{interimText}"</em>}
+            {interimText && <em className="font-semibold">"{interimText}"</em>}
           </span>
         </div>
       )}
@@ -202,11 +218,11 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
-        className="w-full rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-[#2E75B6] focus:ring-2 focus:ring-[#2E75B6]/20 px-4 py-3 text-sm sm:text-base text-[#0E2A47] dark:text-white placeholder:text-slate-500 outline-none resize-none"
+        className="w-full rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] focus:ring-3 focus:ring-[#0E2A47]/10 dark:focus:ring-[#2E75B6]/20 px-3.5 py-2.5 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 outline-none resize-none transition-all"
       />
 
       {voiceMessage && (
-        <p className="text-xs font-bold text-[#92400e] dark:text-amber-300 bg-[#F59E0B]/15 border border-[#F59E0B]/40 rounded-lg px-3 py-2">
+        <p className="text-xs font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 rounded-lg px-3 py-2">
           {voiceMessage}
         </p>
       )}

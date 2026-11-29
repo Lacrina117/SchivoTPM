@@ -20,6 +20,7 @@ import {
   KeyRound,
   Lock,
   RefreshCw,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Siren,
@@ -122,6 +123,7 @@ export const Supervision: React.FC = () => {
   const {
     profiles,
     assets,
+    templates,
     auditRuns,
     findings,
     plantIncidents,
@@ -192,6 +194,8 @@ export const Supervision: React.FC = () => {
   const [showEmpPassword, setShowEmpPassword] = useState(false);
   const [empError, setEmpError] = useState<string | null>(null);
   const [isSavingEmp, setIsSavingEmp] = useState(false);
+  const [personnelSearch, setPersonnelSearch] = useState('');
+  const [personnelShiftFilter, setPersonnelShiftFilter] = useState<'Todos' | ShiftName>('Todos');
 
   // --- RESET PASSWORD MODAL STATE ---
   const [resetTarget, setResetTarget] = useState<UserProfileRecord | null>(null);
@@ -279,6 +283,20 @@ export const Supervision: React.FC = () => {
     return profiles.filter((p) => (p.department ?? 'Maquinado') === selectedDepartment);
   }, [profiles, selectedDepartment]);
 
+  const filteredDeptProfiles = useMemo(() => {
+    const q = personnelSearch.trim().toLowerCase();
+    return deptProfiles.filter((emp) => {
+      const okShift = personnelShiftFilter === 'Todos' || emp.shift === personnelShiftFilter;
+      const okQuery =
+        !q ||
+        emp.name.toLowerCase().includes(q) ||
+        emp.employeeNumber.toLowerCase().includes(q) ||
+        (emp.area ?? '').toLowerCase().includes(q) ||
+        (emp.department ?? '').toLowerCase().includes(q);
+      return okShift && okQuery;
+    });
+  }, [deptProfiles, personnelSearch, personnelShiftFilter]);
+
   const scopedPlantIncidents = useMemo(() => {
     if (!canViewPlantIncidents) return [];
     if (isSuperAdmin && selectedDepartment !== 'Toda la Planta') {
@@ -312,9 +330,12 @@ export const Supervision: React.FC = () => {
   );
 
   const handoverReport = useMemo(
-    () => evaluatePreviousShiftHandover(handoverAssets, handoverRuns),
-    [handoverAssets, handoverRuns]
+    () => evaluatePreviousShiftHandover(handoverAssets, handoverRuns, new Date(), templates),
+    [handoverAssets, handoverRuns, templates]
   );
+
+  const followUpKeyFor = (assetId: string) =>
+    `${handoverReport.windowInfo.dateKey}|${handoverReport.windowInfo.previousShift}|${assetId}`;
 
   // Alerts only activate once someone from the incoming/next shift in the SAME area has entered the app
   const nextShiftActive = useMemo(
@@ -394,11 +415,16 @@ export const Supervision: React.FC = () => {
       const baseCompliance = hasCompletedCurrentShift
         ? latestRunCurrentShift?.score ?? asset.lastCompliance
         : 0;
+      const matchesShift = (r: { shift?: string }) => {
+        if (shiftFilter === 'Todos') return true;
+        const isNight = (r.shift ?? '').toLowerCase().includes('noche');
+        return shiftFilter === 'Turno Noche' ? isNight : !isNight;
+      };
       const runsWeekly = deptAuditRuns.filter(
-        (r) => r.assetId === asset.id && isRunWithinDays(r, 7)
+        (r) => r.assetId === asset.id && isRunWithinDays(r, 7) && matchesShift(r)
       );
       const runsMonthly = deptAuditRuns.filter(
-        (r) => r.assetId === asset.id && isRunWithinDays(r, 30)
+        (r) => r.assetId === asset.id && isRunWithinDays(r, 30) && matchesShift(r)
       );
       let compliancePercent = baseCompliance;
       let periodDetail = hasCompletedCurrentShift
@@ -480,12 +506,13 @@ export const Supervision: React.FC = () => {
   const filteredRows = useMemo(() => {
     return masterRows.filter((row) => {
       const okArea = areaFilter === 'Todas' || row.area === areaFilter;
-      const okShift = shiftFilter === 'Todos' || row.shift === shiftFilter;
+      // In Semanal / Mensual views, runs are already filtered by shiftFilter inside masterRows
+      const okShift = period !== 'Hoy' || shiftFilter === 'Todos' || row.shift === shiftFilter;
       const okAsset = assetFilter === 'Todas' || row.asset.id === assetFilter;
       const okMissed = !onlyMissedFilter || row.tpmState === 'NO REALIZADO';
       return okArea && okShift && okAsset && okMissed;
     });
-  }, [masterRows, areaFilter, shiftFilter, assetFilter, onlyMissedFilter]);
+  }, [masterRows, areaFilter, shiftFilter, assetFilter, onlyMissedFilter, period]);
 
   const completedCount = filteredRows.filter((r) => r.tpmState === 'Completado').length;
   const findingsCount = filteredRows.filter((r) => r.tpmState === 'Con Hallazgos').length;
@@ -556,7 +583,8 @@ export const Supervision: React.FC = () => {
         recordedAt: stamp,
       };
 
-      const next = { ...followUps, [activeAlertAsset.asset.id]: entry };
+      const followKey = followUpKeyFor(activeAlertAsset.asset.id);
+      const next = { ...followUps, [followKey]: entry };
       setFollowUps(next);
       try {
         localStorage.setItem(FOLLOWUP_STORAGE_KEY, JSON.stringify(next));
@@ -704,43 +732,43 @@ export const Supervision: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      {/* Steel-Blue Corporate Sub-Header */}
-      <section className="-mx-3.5 sm:-mx-6 -mt-4 sm:-mt-6 px-4 sm:px-6 py-4 bg-[#C2D6E2] dark:bg-slate-800 border-b border-slate-300/80 dark:border-slate-700 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div>
-          <div className="flex flex-wrap items-center gap-2 mb-1.5">
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#0E2A47] text-[#92C020] text-[11px] font-black uppercase tracking-wider">
-              {isSuperAdmin ? <Crown className="w-3.5 h-3.5" /> : <ShieldCheck className="w-3.5 h-3.5" />}
-              {isSuperAdmin
-                ? 'Admin Principal · Supervisión Multidepartamental'
-                : `Supervisión de Área · ${lockedDept}`}
+      {/* Editorial Page Header */}
+      <section className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pb-5 border-b border-slate-200/80 dark:border-slate-800/80">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
+            <span className="inline-flex items-center gap-1.5 text-[#0E2A47] dark:text-sky-400 font-semibold">
+              {isSuperAdmin ? <Crown className="w-3.5 h-3.5 text-[#84B819]" /> : <ShieldCheck className="w-3.5 h-3.5" />}
+              {isSuperAdmin ? 'Admin Principal' : `Líder · ${lockedDept}`}
             </span>
             {!isSuperAdmin && (
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white/80 dark:bg-slate-900 text-[#0E2A47] dark:text-slate-200 text-[11px] font-extrabold border border-slate-300 dark:border-slate-700">
-                <Lock className="w-3 h-3 text-[#2E75B6]" />
+              <span className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400">
+                <Lock className="w-3 h-3" />
                 {lockedDept}
               </span>
             )}
+            <span className="text-slate-300 dark:text-slate-700">·</span>
+            <span>
+              {user?.name}{' '}
+              <span className="font-mono">(#{user?.employeeNumber})</span>
+            </span>
           </div>
-          <h1 className="text-xl sm:text-2xl font-black text-[#0E2A47] dark:text-white tracking-tight">
+          <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-[-0.025em]">
             {selectedDepartment === 'Toda la Planta'
               ? 'Supervisión Global de Planta'
               : `Supervisión — ${selectedDepartment}`}
           </h1>
-          <p className="text-xs sm:text-sm font-bold text-[#0E2A47]/80 dark:text-slate-300">
-            Schivo Manufacturing Mexico SA de CV · {user?.name} (#{user?.employeeNumber})
-          </p>
         </div>
 
-        {/* Export Supervision Reports (PDF / Excel CSV) + Live Cloud Refresh */}
+        {/* Clean Unified Toolbar Actions */}
         <div className="flex flex-wrap items-center gap-2">
           {canReportPlantIncidents && (
             <button
               type="button"
               onClick={() => navigate('/incidencias-planta')}
-              className="min-h-11 px-4 rounded-xl bg-[#E05252] hover:bg-[#c83e3e] text-white font-black text-xs sm:text-sm flex items-center gap-2 shadow-sm cursor-pointer transition-colors"
+              className="h-9 px-3.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
             >
-              <Siren className="w-4 h-4" />
-              <span>Reportar Problema de Planta</span>
+              <Siren className="w-3.5 h-3.5" />
+              <span>Reportar Problema</span>
             </button>
           )}
 
@@ -758,9 +786,9 @@ export const Supervision: React.FC = () => {
                 setIsRefreshing(false);
               }
             }}
-            className="min-h-11 px-4 rounded-xl bg-[#92C020] hover:brightness-95 text-[#0E2A47] font-black text-xs sm:text-sm flex items-center gap-2 cursor-pointer transition-all"
+            className="h-9 px-3.5 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] disabled:opacity-50 text-white font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
           >
-            <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
             <span>Actualizar En Vivo</span>
           </button>
 
@@ -775,9 +803,9 @@ export const Supervision: React.FC = () => {
                 user ? `${user.name} (#${user.employeeNumber})` : 'Supervisor'
               )
             }
-            className="min-h-11 px-4 rounded-xl bg-[#0E2A47] hover:bg-[#173d66] dark:bg-[#2E75B6] dark:hover:bg-[#235d94] disabled:opacity-50 disabled:cursor-not-allowed text-white font-extrabold text-xs sm:text-sm flex items-center gap-2 cursor-pointer transition-colors"
+            className="h-9 px-3.5 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800/80 dark:hover:bg-slate-800 disabled:opacity-40 disabled:pointer-events-none border border-slate-200/90 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
           >
-            <FileDown className="w-4 h-4" />
+            <FileDown className="w-3.5 h-3.5" />
             <span>PDF ({period})</span>
           </button>
 
@@ -785,75 +813,56 @@ export const Supervision: React.FC = () => {
             type="button"
             disabled={filteredRows.length === 0}
             onClick={() => exportSupervisionReportToCsv(filteredRows, periodLabel)}
-            className="min-h-11 px-4 rounded-xl bg-white hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 dark:border-slate-700 text-[#0E2A47] dark:text-emerald-300 font-extrabold text-xs sm:text-sm flex items-center gap-2 cursor-pointer transition-colors"
+            className="h-9 px-3.5 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800/80 dark:hover:bg-slate-800 disabled:opacity-40 disabled:pointer-events-none border border-slate-200/90 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
           >
-            <FileSpreadsheet className="w-4 h-4 text-[#74B85B]" />
+            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
             <span>Excel (CSV)</span>
           </button>
         </div>
       </section>
 
-      {/* SUPER_ADMIN EXCLUSIVE DEPARTMENT SELECTOR */}
+      {/* SUPER_ADMIN COMPACT INLINE DEPARTMENT SWITCHER */}
       {isSuperAdmin && (
-        <section className="rounded-xl bg-white dark:bg-slate-900 border-2 border-[#0E2A47]/20 dark:border-[#2E75B6]/40 shadow-sm p-3.5 sm:p-4 space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-black uppercase tracking-wider text-[#0E2A47] dark:text-cyan-400 flex items-center gap-1.5">
-              <Building2 className="w-4 h-4 text-[#2E75B6]" />
-              Selector de Departamento (Acceso Universal Admin Principal)
-            </span>
-            <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
-              Vista activa: <strong className="text-[#0E2A47] dark:text-white">{selectedDepartment}</strong>
-            </span>
-          </div>
-
-          <div className="flex flex-wrap gap-2">
-            {(['Toda la Planta', ...DEPARTMENTS] as SupervisionDepartmentFilter[]).map((dept) => {
-              const isSelected = selectedDepartment === dept;
-              const isConfig = dept !== 'Toda la Planta' && !isOperationalDepartment(dept);
-              const count =
-                dept === 'Toda la Planta'
-                  ? profiles.length
-                  : profiles.filter((p) => (p.department ?? 'Maquinado') === dept).length;
-              return (
-                <button
-                  key={dept}
-                  type="button"
-                  onClick={() => handleSelectDepartment(dept)}
-                  className={`min-h-11 px-3.5 rounded-xl border-2 text-xs sm:text-sm font-extrabold inline-flex items-center gap-2 transition-all cursor-pointer ${
-                    isSelected
-                      ? 'bg-[#0E2A47] border-[#0E2A47] text-white shadow-sm dark:bg-[#2E75B6] dark:border-[#2E75B6]'
-                      : 'bg-[#ECEFF1] border-slate-200 text-[#0E2A47] hover:bg-[#C2D6E2]/70 dark:bg-slate-950 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-800'
+        <section className="flex flex-wrap items-center gap-1.5">
+          <span className="text-xs font-medium text-slate-500 dark:text-slate-400 inline-flex items-center gap-1.5 mr-1 shrink-0">
+            <Building2 className="w-3.5 h-3.5" />
+            Departamento:
+          </span>
+          {(['Toda la Planta', ...DEPARTMENTS] as SupervisionDepartmentFilter[]).map((dept) => {
+            const isSelected = selectedDepartment === dept;
+            const isConfig = dept !== 'Toda la Planta' && !isOperationalDepartment(dept);
+            const count =
+              dept === 'Toda la Planta'
+                ? profiles.length
+                : profiles.filter((p) => (p.department ?? 'Maquinado') === dept).length;
+            return (
+              <button
+                key={dept}
+                type="button"
+                onClick={() => handleSelectDepartment(dept)}
+                className={`h-8 px-3 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
+                  isSelected
+                    ? 'bg-[#0E2A47] border-[#0E2A47] text-white dark:bg-[#2E75B6] dark:border-[#2E75B6] font-semibold'
+                    : isConfig
+                      ? 'bg-transparent border-slate-200/80 dark:border-slate-800 text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 hover:bg-white dark:hover:bg-slate-900'
+                      : 'bg-white dark:bg-[#0F1928] border-slate-200/90 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
+                }`}
+              >
+                <span>{dept}</span>
+                <span
+                  className={`font-mono text-[11px] ${
+                    isSelected ? 'text-white/75' : 'text-slate-400 dark:text-slate-500'
                   }`}
                 >
-                  <span>{dept}</span>
-                  <span
-                    className={`px-1.5 py-0.5 rounded-md text-[10px] font-black ${
-                      isSelected
-                        ? 'bg-white/20 text-white'
-                        : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    {count}
-                  </span>
-                  {isConfig && (
-                    <span
-                      className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${
-                        isSelected
-                          ? 'bg-[#F59E0B] text-[#0E2A47]'
-                          : 'bg-[#F59E0B]/20 text-[#92400e] dark:text-amber-300'
-                      }`}
-                    >
-                      En config.
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
+                  {count}
+                </span>
+              </button>
+            );
+          })}
         </section>
       )}
 
-      {/* ACTIVE CRITICAL PLANT INCIDENTS ALERT BANNER (Leaders of Maquinado/Calidad & super_admin) */}
+      {/* ACTIVE CRITICAL PLANT INCIDENTS ALERT BANNER */}
       {canViewPlantIncidents && (
         <PlantIncidentAlertBanner
           incidents={scopedPlantIncidents}
@@ -862,73 +871,84 @@ export const Supervision: React.FC = () => {
       )}
 
       {toastMsg && (
-        <div className="rounded-xl bg-[#74B85B]/15 border border-[#74B85B] px-4 py-3 text-sm font-bold text-[#2b6318] dark:text-[#98db7f] flex items-center justify-between gap-2">
+        <div className="rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/30 px-4 py-3 text-xs sm:text-sm font-medium text-emerald-800 dark:text-emerald-300 flex items-center justify-between gap-2">
           <span className="flex items-center gap-2">
-            <CheckCircle2 className="w-5 h-5 text-[#74B85B] shrink-0" />
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
             {toastMsg}
           </span>
-          <button type="button" onClick={() => setToastMsg(null)} className="cursor-pointer">
+          <button
+            type="button"
+            onClick={() => setToastMsg(null)}
+            className="p-1 rounded hover:bg-emerald-100 dark:hover:bg-emerald-500/20 cursor-pointer"
+          >
             <X className="w-4 h-4" />
           </button>
         </div>
       )}
 
-      {/* SUPERVISION SECTION TABS */}
-      <div
-        className={`grid gap-2 ${
-          canViewPlantIncidents ? 'grid-cols-2 lg:grid-cols-4 max-w-4xl' : 'grid-cols-3 max-w-2xl'
-        }`}
-      >
+      {/* CLEAN HORIZONTAL UNDERLINE TABS */}
+      <div className="border-b border-slate-200 dark:border-slate-800 flex items-center gap-1 overflow-x-auto">
         <button
           type="button"
           onClick={() => setActiveTab('cumplimiento')}
-          className={`min-h-12 px-3 rounded-xl font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 border cursor-pointer transition-colors ${
+          className={`relative h-11 px-4 text-xs sm:text-[13.5px] font-semibold inline-flex items-center gap-2 whitespace-nowrap cursor-pointer transition-colors ${
             activeTab === 'cumplimiento'
-              ? 'bg-[#2E75B6] border-[#2E75B6] text-white shadow-sm'
-              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-[#0E2A47] dark:text-slate-300 hover:bg-[#C2D6E2]/60'
+              ? 'text-[#0E2A47] dark:text-white'
+              : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
           }`}
         >
           <ClipboardCheck className="w-4 h-4 shrink-0" />
-          <span className="truncate">TPM / 5S ({deptAssets.length})</span>
+          <span>TPM / 5S</span>
+          <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
+            {deptAssets.length}
+          </span>
+          {activeTab === 'cumplimiento' && (
+            <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[#0E2A47] dark:bg-[#92C020] rounded-full" />
+          )}
         </button>
 
         <button
           type="button"
           onClick={() => setActiveTab('tickets')}
-          className={`min-h-12 px-3 rounded-xl font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 border cursor-pointer transition-colors ${
+          className={`relative h-11 px-4 text-xs sm:text-[13.5px] font-semibold inline-flex items-center gap-2 whitespace-nowrap cursor-pointer transition-colors ${
             activeTab === 'tickets'
-              ? 'bg-[#2E75B6] border-[#2E75B6] text-white shadow-sm'
-              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-[#0E2A47] dark:text-slate-300 hover:bg-[#C2D6E2]/60'
+              ? 'text-[#0E2A47] dark:text-white'
+              : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
           }`}
         >
           <BarChart3 className="w-4 h-4 shrink-0" />
-          <span className="truncate">Tickets &amp; Pareto ({deptFindings.length})</span>
+          <span>Tickets &amp; Pareto</span>
+          <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
+            {deptFindings.length}
+          </span>
+          {activeTab === 'tickets' && (
+            <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[#0E2A47] dark:bg-[#92C020] rounded-full" />
+          )}
         </button>
 
         {canViewPlantIncidents && (
           <button
             type="button"
             onClick={() => setActiveTab('incidencias')}
-            className={`min-h-12 px-3 rounded-xl font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 border cursor-pointer transition-colors ${
+            className={`relative h-11 px-4 text-xs sm:text-[13.5px] font-semibold inline-flex items-center gap-2 whitespace-nowrap cursor-pointer transition-colors ${
               activeTab === 'incidencias'
-                ? 'bg-[#E05252] border-[#E05252] text-white shadow-sm'
-                : activePlantIncidentsCount > 0
-                  ? 'bg-[#E05252]/10 dark:bg-[#E05252]/15 border-[#E05252]/50 text-[#b91c1c] dark:text-red-300 hover:bg-[#E05252]/20'
-                  : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-[#0E2A47] dark:text-slate-300 hover:bg-[#C2D6E2]/60'
+                ? 'text-[#0E2A47] dark:text-white'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
             }`}
           >
-            <ShieldAlert className="w-4 h-4 shrink-0" />
-            <span className="truncate">Incidencias de Planta</span>
+            <ShieldAlert
+              className={`w-4 h-4 shrink-0 ${
+                activePlantIncidentsCount > 0 ? 'text-rose-500' : ''
+              }`}
+            />
+            <span>Incidencias de Planta</span>
             {activePlantIncidentsCount > 0 && (
-              <span
-                className={`px-1.5 py-0.5 rounded-full text-[10px] font-black ${
-                  activeTab === 'incidencias'
-                    ? 'bg-white text-[#E05252]'
-                    : 'bg-[#E05252] text-white'
-                }`}
-              >
+              <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300 font-bold">
                 {activePlantIncidentsCount}
               </span>
+            )}
+            {activeTab === 'incidencias' && (
+              <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[#0E2A47] dark:bg-[#92C020] rounded-full" />
             )}
           </button>
         )}
@@ -936,14 +956,20 @@ export const Supervision: React.FC = () => {
         <button
           type="button"
           onClick={() => setActiveTab('personal')}
-          className={`min-h-12 px-3 rounded-xl font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 border cursor-pointer transition-colors ${
+          className={`relative h-11 px-4 text-xs sm:text-[13.5px] font-semibold inline-flex items-center gap-2 whitespace-nowrap cursor-pointer transition-colors ${
             activeTab === 'personal'
-              ? 'bg-[#2E75B6] border-[#2E75B6] text-white shadow-sm'
-              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-[#0E2A47] dark:text-slate-300 hover:bg-[#C2D6E2]/60'
+              ? 'text-[#0E2A47] dark:text-white'
+              : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
           }`}
         >
           <Users className="w-4 h-4 shrink-0" />
-          <span className="truncate">Personal del Área ({deptProfiles.length})</span>
+          <span>Personal del Área</span>
+          <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
+            {deptProfiles.length}
+          </span>
+          {activeTab === 'personal' && (
+            <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[#0E2A47] dark:bg-[#92C020] rounded-full" />
+          )}
         </button>
       </div>
 
@@ -1002,37 +1028,80 @@ export const Supervision: React.FC = () => {
             </section>
           ) : (
             <>
-              {/* 1. CRITICAL SHIFT-HANDOFF ALERTS CENTER */}
-              <section className="rounded-xl bg-white dark:bg-slate-900 border-2 border-[#E05252]/65 shadow-sm overflow-hidden">
-                <div className="px-4 sm:px-5 py-3.5 bg-[#E05252] text-white flex flex-wrap items-center justify-between gap-2">
+              {/* 1. SMART SHIFT-HANDOFF ALERTS CENTER (Calm when 0 omissions, critical ONLY when omissions exist) */}
+              <section
+                className={`rounded-xl bg-white dark:bg-[#0F1928] border shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden ${
+                  nextShiftActive && missedTpmAlerts.length > 0
+                    ? 'border-rose-300 dark:border-rose-500/40'
+                    : 'border-slate-200/90 dark:border-slate-800/90'
+                }`}
+              >
+                <div
+                  className={`px-5 py-3.5 border-b flex flex-wrap items-center justify-between gap-2 ${
+                    nextShiftActive && missedTpmAlerts.length > 0
+                      ? 'bg-rose-600 text-white border-rose-600'
+                      : 'bg-slate-50/70 dark:bg-slate-900/60 border-slate-200/80 dark:border-slate-800/80'
+                  }`}
+                >
                   <div className="flex items-center gap-2.5">
-                    <BellRing className="w-5 h-5 animate-pulse shrink-0" />
+                    {nextShiftActive && missedTpmAlerts.length > 0 ? (
+                      <BellRing className="w-4 h-4 animate-pulse shrink-0" />
+                    ) : (
+                      <Clock className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
+                    )}
                     <div>
-                      <h2 className="text-sm sm:text-base font-black uppercase tracking-wide">
-                        Alertas de Entrega de Turno ({selectedDepartment}
-                        {!isSuperAdmin && handoverScope.area ? ` · ${handoverScope.area}` : ''})
+                      <h2
+                        className={`text-sm font-bold tracking-tight ${
+                          nextShiftActive && missedTpmAlerts.length > 0
+                            ? 'text-white'
+                            : 'text-slate-900 dark:text-white'
+                        }`}
+                      >
+                        Entrega de Turno — {selectedDepartment}
+                        {!isSuperAdmin && handoverScope.area ? ` · ${handoverScope.area}` : ''}
                       </h2>
-                      <p className="text-[11px] sm:text-xs text-white/90 font-medium">
+                      <p
+                        className={`text-xs ${
+                          nextShiftActive && missedTpmAlerts.length > 0
+                            ? 'text-white/90'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
                         {!isSuperAdmin && handoverScope.area
-                          ? `Solo máquinas del área ${handoverScope.area} sin registro de TPM completado en el turno anterior`
-                          : 'Máquinas activas sin registro de TPM completado en el turno/día actual'}
+                          ? `Control de entregas TPM del área ${handoverScope.area}`
+                          : 'Control de máquinas activas al cierre y cambio de turno'}
                       </p>
                     </div>
                   </div>
-                  <span className="px-3 py-1 rounded-full bg-white text-[#E05252] text-xs font-black">
-                    {missedTpmAlerts.length} Omisión(es) Crítica(s)
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold border ${
+                      nextShiftActive && missedTpmAlerts.length > 0
+                        ? 'bg-white text-rose-700 border-white'
+                        : 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-200/80 dark:border-emerald-500/25'
+                    }`}
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        nextShiftActive && missedTpmAlerts.length > 0
+                          ? 'bg-rose-600'
+                          : 'bg-emerald-500'
+                      }`}
+                    />
+                    {missedTpmAlerts.length} omisión(es)
                   </span>
                 </div>
 
                 <div className="p-4 sm:p-5">
                   {!nextShiftActive ? (
-                    <div className="rounded-xl bg-[#C2D6E2]/35 dark:bg-slate-800/70 border border-[#2E75B6]/35 p-4 flex items-center gap-3">
-                      <Clock className="w-6 h-6 text-[#2E75B6] dark:text-cyan-400 shrink-0" />
+                    <div className="flex items-start gap-3">
+                      <div className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center shrink-0 mt-0.5">
+                        <Clock className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                      </div>
                       <div>
-                        <p className="text-sm font-extrabold text-[#0E2A47] dark:text-white">
+                        <p className="text-sm font-semibold text-slate-900 dark:text-white">
                           En espera de ingreso de {handoverReport.windowInfo.currentShift}
                         </p>
-                        <p className="text-xs text-slate-600 dark:text-slate-400">
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
                           Las alertas de omisión del {handoverReport.windowInfo.previousShift} se
                           activarán automáticamente cuando ingrese cualquier usuario del siguiente
                           turno (permite entregas tardías al cierre).
@@ -1040,13 +1109,15 @@ export const Supervision: React.FC = () => {
                       </div>
                     </div>
                   ) : missedTpmAlerts.length === 0 ? (
-                    <div className="rounded-xl bg-[#74B85B]/12 border border-[#74B85B]/40 p-4 flex items-center gap-3">
-                      <CheckCircle2 className="w-6 h-6 text-[#74B85B] shrink-0" />
+                    <div className="flex items-start gap-3">
+                      <div className="w-8 h-8 rounded-lg bg-emerald-50 dark:bg-emerald-500/10 flex items-center justify-center shrink-0 mt-0.5">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                      </div>
                       <div>
-                        <p className="text-sm font-extrabold text-[#2b6318] dark:text-[#98db7f]">
-                          ¡100% de entregas de turno cubiertas!
+                        <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                          Entregas de turno cubiertas al 100%
                         </p>
-                        <p className="text-xs text-slate-600 dark:text-slate-400">
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                           Todas las máquinas activas en {selectedDepartment} cuentan con su registro TPM del turno actual.
                         </p>
                       </div>
@@ -1054,56 +1125,55 @@ export const Supervision: React.FC = () => {
                   ) : (
                     <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
                       {missedTpmAlerts.map((alert) => {
-                        const loggedFollowUp = followUps[alert.asset.id];
+                        const loggedFollowUp = followUps[followUpKeyFor(alert.asset.id)];
                         return (
                           <div
                             key={alert.asset.id}
-                            className="rounded-xl bg-[#E05252]/8 dark:bg-[#E05252]/12 border border-[#E05252]/40 p-4 flex flex-col justify-between gap-3"
+                            className="rounded-lg bg-rose-50/50 dark:bg-rose-950/20 border border-rose-200 dark:border-rose-500/30 p-4 flex flex-col justify-between gap-3"
                           >
                             <div className="space-y-2">
                               <div className="flex items-start justify-between gap-2">
                                 <div>
                                   <div className="flex items-center gap-2 flex-wrap">
-                                    <span className="font-mono text-xs font-black text-[#b52b2b] dark:text-red-300">
+                                    <span className="font-mono text-xs font-semibold text-rose-700 dark:text-rose-300">
                                       {alert.assetCode}
                                     </span>
-                                    <span className="px-2 py-0.5 rounded bg-[#F59E0B] text-[#0E2A47] text-[10px] font-black uppercase">
-                                      {alert.shift} Omitido
+                                    <span className="px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300 text-[10px] font-semibold">
+                                      {alert.shift} omitido
                                     </span>
                                   </div>
-                                  <h3 className="text-base font-black text-[#0E2A47] dark:text-white mt-0.5">
+                                  <h3 className="text-sm font-bold text-slate-900 dark:text-white mt-0.5">
                                     {alert.assetName}
                                   </h3>
-                                  <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                                  <p className="text-xs text-slate-500 dark:text-slate-400">
                                     Área: {alert.area}
                                   </p>
                                 </div>
 
-                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#E05252] text-white text-[11px] font-extrabold shrink-0">
-                                  <Clock className="w-3.5 h-3.5" />
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-600 text-white text-[11px] font-semibold shrink-0">
                                   Sin TPM
                                 </span>
                               </div>
 
-                              <div className="rounded-lg bg-white/80 dark:bg-slate-950/70 border border-[#E05252]/25 px-3 py-2 text-xs space-y-1">
-                                <p className="text-[#0E2A47] dark:text-slate-200 font-bold flex items-center gap-1.5">
-                                  <UserCheck className="w-3.5 h-3.5 text-[#2E75B6]" />
-                                  Último operador asignado:{' '}
-                                  <span>
+                              <div className="rounded-md bg-white dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 px-3 py-2 text-xs space-y-1">
+                                <p className="text-slate-700 dark:text-slate-200 font-medium flex items-center gap-1.5">
+                                  <UserCheck className="w-3.5 h-3.5 text-slate-400" />
+                                  Último operador:{' '}
+                                  <strong className="font-semibold">
                                     {alert.responsibleName}
                                     {alert.employeeNumber && alert.employeeNumber !== '—'
                                       ? ` (#${alert.employeeNumber})`
                                       : ''}
-                                  </span>
+                                  </strong>
                                 </p>
-                                <p className="text-[#b52b2b] dark:text-red-300 font-extrabold flex items-center gap-1.5">
+                                <p className="text-rose-700 dark:text-rose-300 font-medium flex items-center gap-1.5">
                                   <AlertTriangle className="w-3.5 h-3.5" />
                                   {alert.overdueLabel}
                                 </p>
                               </div>
 
                               {loggedFollowUp && (
-                                <div className="rounded-lg bg-[#74B85B]/15 border border-[#74B85B]/40 px-3 py-2 text-xs text-[#2b6318] dark:text-[#98db7f]">
+                                <div className="rounded-md bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/25 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-300">
                                   <strong>Seguimiento ({loggedFollowUp.recordedAt}):</strong>{' '}
                                   {loggedFollowUp.action}
                                 </div>
@@ -1122,11 +1192,12 @@ export const Supervision: React.FC = () => {
                                     overdueLabel: alert.overdueLabel ?? 'Vencido',
                                   });
                                   setFollowUpNote(loggedFollowUp?.action ?? '');
+                                  setCreateEscalationTicket(true);
                                 }}
-                                className="min-h-12 flex-1 px-4 rounded-xl bg-[#0E2A47] hover:bg-[#173d66] dark:bg-[#E05252] dark:hover:bg-[#c43d3d] text-white font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                                className="h-9 flex-1 px-3.5 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-rose-600 dark:hover:bg-rose-700 text-white font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                               >
-                                <ClipboardCheck className="w-4 h-4" />
-                                <span>Registrar Seguimiento / Acción</span>
+                                <ClipboardCheck className="w-3.5 h-3.5" />
+                                <span>Registrar Seguimiento</span>
                               </button>
 
                               <button
@@ -1138,9 +1209,9 @@ export const Supervision: React.FC = () => {
                                       : `/audit/${alert.asset.id}`
                                   )
                                 }
-                                className="min-h-12 px-3.5 rounded-xl bg-[#B0CAD8] hover:bg-[#9AB9CA] text-[#0E2A47] dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-white font-extrabold text-xs flex items-center gap-1.5 cursor-pointer"
+                                className="h-9 px-3 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
                               >
-                                <Wrench className="w-4 h-4" />
+                                <Wrench className="w-3.5 h-3.5" />
                                 <span>Ejecutar TPM</span>
                               </button>
                             </div>
@@ -1153,12 +1224,12 @@ export const Supervision: React.FC = () => {
               </section>
 
               {/* 2. TOTAL VIEW FILTERS (Hoy | Semanal | Mensual + Area, Machine, Shift) */}
-              <section className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm p-4 sm:p-5 space-y-4">
-                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-                  <div className="inline-flex rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-1">
+              <section className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-4 sm:p-5 space-y-4">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                  <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-1 self-start">
                     {(
                       [
-                        { value: 'Hoy', label: 'Hoy (Por Turno)' },
+                        { value: 'Hoy', label: 'Hoy (Turno)' },
                         { value: 'Semanal', label: 'Semanal' },
                         { value: 'Mensual', label: 'Mensual' },
                       ] as const
@@ -1167,10 +1238,10 @@ export const Supervision: React.FC = () => {
                         key={opt.value}
                         type="button"
                         onClick={() => setPeriod(opt.value)}
-                        className={`min-h-11 px-4 rounded-lg text-xs sm:text-sm font-extrabold transition-colors cursor-pointer ${
+                        className={`h-8 px-3 rounded-md text-xs font-semibold whitespace-nowrap transition-all cursor-pointer ${
                           period === opt.value
-                            ? 'bg-[#2E75B6] text-white shadow-xs'
-                            : 'text-[#0E2A47] dark:text-slate-400 hover:bg-white/70 dark:hover:bg-slate-800'
+                            ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                            : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                         }`}
                       >
                         {opt.label}
@@ -1178,50 +1249,60 @@ export const Supervision: React.FC = () => {
                     ))}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 text-xs font-extrabold">
+                  <div className="flex flex-wrap items-center gap-3 text-xs font-medium text-slate-600 dark:text-slate-400">
                     <button
                       type="button"
                       onClick={() => {
                         const next = !onlyMissedFilter;
                         setOnlyMissedFilter(next);
                         if (!next && searchParams.has('onlyMissed')) {
-                          searchParams.delete('onlyMissed');
-                          setSearchParams(searchParams, { replace: true });
+                          const nextParams = new URLSearchParams(searchParams);
+                          nextParams.delete('onlyMissed');
+                          setSearchParams(nextParams, { replace: true });
                         }
                       }}
-                      className={`min-h-10 px-3 rounded-lg border transition-colors cursor-pointer ${
+                      className={`h-8 px-3 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
                         onlyMissedFilter
-                          ? 'bg-[#E05252] border-[#E05252] text-white'
-                          : 'bg-[#ECEFF1] dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-[#0E2A47] dark:text-slate-300'
+                          ? 'bg-rose-600 border-rose-600 text-white'
+                          : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
                       }`}
                     >
-                      {onlyMissedFilter ? '✓ Solo Incumplimientos' : 'Filtrar Incumplimientos'}
+                      {onlyMissedFilter ? '✓ Solo incumplimientos' : 'Filtrar incumplimientos'}
                     </button>
-                    <span className="px-3 py-1.5 rounded-lg bg-[#2E75B6]/15 text-[#2E75B6] dark:text-cyan-300 border border-[#2E75B6]/30">
-                      Promedio: {overallRate}%
+
+                    <span className="h-4 w-px bg-slate-200 dark:bg-slate-800 hidden sm:inline-block" />
+
+                    <span>
+                      Promedio:{' '}
+                      <strong className="font-mono font-semibold text-slate-900 dark:text-white">
+                        {overallRate}%
+                      </strong>
                     </span>
-                    <span className="px-3 py-1.5 rounded-lg bg-[#74B85B]/15 text-[#2b6318] dark:text-[#74B85B] border border-[#74B85B]/35">
-                      {completedCount} Completados
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                      <strong className="font-mono text-slate-900 dark:text-white">{completedCount}</strong> OK
                     </span>
-                    <span className="px-3 py-1.5 rounded-lg bg-[#F59E0B]/15 text-[#92400e] dark:text-amber-300 border border-[#F59E0B]/35">
-                      {findingsCount} Con Hallazgos
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                      <strong className="font-mono text-slate-900 dark:text-white">{findingsCount}</strong> Hallazgos
                     </span>
-                    <span className="px-3 py-1.5 rounded-lg bg-[#E05252]/15 text-[#b52b2b] dark:text-red-300 border border-[#E05252]/35">
-                      {missedCount} NO REALIZADOS
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
+                      <strong className="font-mono text-slate-900 dark:text-white">{missedCount}</strong> Omitidos
                     </span>
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-slate-200 dark:border-slate-800">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3.5 border-t border-slate-100 dark:border-slate-800/80">
                   <div className="space-y-1">
-                    <label className="text-xs font-extrabold text-slate-500 dark:text-slate-400 flex items-center gap-1">
-                      <Filter className="w-3.5 h-3.5 text-[#2E75B6]" />
+                    <label className="text-xs font-medium text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                      <Filter className="w-3 h-3" />
                       Área de Planta
                     </label>
                     <select
                       value={areaFilter}
                       onChange={(e) => setAreaFilter(e.target.value as 'Todas' | PlantArea)}
-                      className="w-full min-h-12 px-3.5 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm font-bold text-[#0E2A47] dark:text-white outline-none focus:border-[#2E75B6]"
+                      className="w-full h-10 px-3 rounded-lg bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 text-xs sm:text-sm font-medium text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6]"
                     >
                       {AREAS.map((area) => (
                         <option key={area} value={area}>
@@ -1232,13 +1313,13 @@ export const Supervision: React.FC = () => {
                   </div>
 
                   <div className="space-y-1">
-                    <label className="text-xs font-extrabold text-slate-500 dark:text-slate-400 block">
+                    <label className="text-xs font-medium text-slate-500 dark:text-slate-400 block">
                       Máquina Específica
                     </label>
                     <select
                       value={assetFilter}
                       onChange={(e) => setAssetFilter(e.target.value)}
-                      className="w-full min-h-12 px-3.5 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm font-bold text-[#0E2A47] dark:text-white outline-none focus:border-[#2E75B6]"
+                      className="w-full h-10 px-3 rounded-lg bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 text-xs sm:text-sm font-medium text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6]"
                     >
                       <option value="Todas">Todas las máquinas ({deptAssets.length})</option>
                       {deptAssets.map((a) => (
@@ -1250,13 +1331,13 @@ export const Supervision: React.FC = () => {
                   </div>
 
                   <div className="space-y-1">
-                    <label className="text-xs font-extrabold text-slate-500 dark:text-slate-400 block">
+                    <label className="text-xs font-medium text-slate-500 dark:text-slate-400 block">
                       Turno (Día / Noche)
                     </label>
                     <select
                       value={shiftFilter}
                       onChange={(e) => setShiftFilter(e.target.value as 'Todos' | ShiftName)}
-                      className="w-full min-h-12 px-3.5 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm font-bold text-[#0E2A47] dark:text-white outline-none focus:border-[#2E75B6]"
+                      className="w-full h-10 px-3 rounded-lg bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 text-xs sm:text-sm font-medium text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6]"
                     >
                       {SHIFTS.map((sh) => (
                         <option key={sh} value={sh}>
@@ -1273,32 +1354,31 @@ export const Supervision: React.FC = () => {
               </section>
 
               {/* 3. MASTER COMPLIANCE & ACCOUNTABILITY TABLE */}
-              <section className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
-                <div className="h-1.5 bg-[#0E2A47] dark:bg-[#2E75B6]" />
-                <div className="p-4 sm:p-5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <section className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
+                <div className="p-4 sm:p-5 border-b border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h2 className="text-base sm:text-lg font-extrabold text-[#0E2A47] dark:text-white">
-                      Tabla Maestra de Cumplimiento y Responsables — {periodLabel}
+                    <h2 className="text-[15px] font-bold text-slate-900 dark:text-white tracking-tight">
+                      Tabla Maestra de Cumplimiento — {periodLabel}
                     </h2>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                       Las filas resaltadas en rojo indican omisión de TPM en la entrega de turno
                     </p>
                   </div>
-                  <span className="text-xs font-extrabold text-[#2E75B6] dark:text-cyan-400">
-                    Mostrando {filteredRows.length} de {masterRows.length} equipos
+                  <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                    {filteredRows.length} / {masterRows.length} equipos
                   </span>
                 </div>
 
                 <div className="overflow-x-auto">
-                  <table className="w-full min-w-[780px] text-left border-collapse">
+                  <table className="w-full min-w-[680px] text-left border-collapse">
                     <thead>
-                      <tr className="bg-[#C2D6E2]/55 dark:bg-slate-800 text-[#0E2A47] dark:text-slate-200 text-xs font-black uppercase tracking-wider border-b border-slate-200 dark:border-slate-700">
-                        <th className="py-3.5 px-4">Máquina y Área</th>
-                        <th className="py-3.5 px-4">Turno</th>
-                        <th className="py-3.5 px-4">Estado del TPM</th>
-                        <th className="py-3.5 px-4">Responsable / Quién Realizó</th>
-                        <th className="py-3.5 px-4">Hora de Entrega / Detalle</th>
-                        <th className="py-3.5 px-4 text-right">Acción</th>
+                      <tr className="bg-slate-50/80 dark:bg-slate-900/70 text-slate-500 dark:text-slate-400 text-[11px] font-semibold uppercase tracking-wider border-b border-slate-200/80 dark:border-slate-800 whitespace-nowrap">
+                        <th className="py-3 px-3.5">Máquina y Área</th>
+                        <th className="py-3 px-3.5">Turno</th>
+                        <th className="py-3 px-3.5">Estado del TPM</th>
+                        <th className="py-3 px-3.5">Responsable</th>
+                        <th className="py-3 px-3.5">Entrega / Detalle</th>
+                        <th className="py-3 px-3.5 text-right">Acción</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
@@ -1499,22 +1579,20 @@ export const Supervision: React.FC = () => {
           </div>
 
           {/* Pareto de Fallas Chart */}
-          <section className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
-            <div className="h-1.5 bg-[#92C020]" />
-            <div className="p-4 sm:p-5 space-y-4">
+          <section className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-base sm:text-lg font-extrabold text-[#0E2A47] dark:text-white">
+                  <h2 className="text-[15px] sm:text-base font-bold text-slate-900 dark:text-white tracking-tight">
                     Pareto de Fallas y Hallazgos — {selectedDepartment}
                   </h2>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                     Frecuencia de incidencias por concepto y porcentaje acumulado (80/20)
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => navigate('/tickets')}
-                  className="min-h-10 px-3.5 rounded-xl bg-[#2E75B6] hover:bg-[#235d94] text-white text-xs font-extrabold cursor-pointer"
+                  className="h-9 px-3.5 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white text-xs font-semibold cursor-pointer transition-colors"
                 >
                   Ir a Tarjetas Rojas →
                 </button>
@@ -1593,13 +1671,12 @@ export const Supervision: React.FC = () => {
                   </ResponsiveContainer>
                 </div>
               )}
-            </div>
           </section>
 
           {/* Filtered Tickets List */}
-          <section className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
-            <div className="px-4 sm:px-5 py-3.5 bg-[#C2D6E2]/55 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between">
-              <h3 className="text-sm sm:text-base font-extrabold text-[#0E2A47] dark:text-white">
+          <section className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
+            <div className="px-5 py-3.5 bg-slate-50/80 dark:bg-slate-900/60 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
                 Tickets y Hallazgos Recientes ({deptFindings.length})
               </h3>
             </div>
@@ -1666,23 +1743,21 @@ export const Supervision: React.FC = () => {
           {/* Left: Create Employee Form */}
           <form
             onSubmit={handleCreateEmployee}
-            className="lg:col-span-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden h-fit"
+            className="lg:col-span-5 rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-5 space-y-4 h-fit"
           >
-            <div className="h-1.5 bg-[#92C020]" />
-            <div className="p-5 space-y-4">
-              <div className="flex items-center gap-2.5">
-                <div className="w-10 h-10 rounded-xl bg-[#C2D6E2] dark:bg-slate-800 text-[#0E2A47] dark:text-cyan-400 flex items-center justify-center shrink-0">
-                  <UserPlus className="w-5 h-5" />
-                </div>
-                <div>
-                  <h2 className="text-base sm:text-lg font-extrabold text-[#0E2A47] dark:text-white">
-                    Alta de Personal
-                  </h2>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Contraseña obligatoria para todo operador y líder
-                  </p>
-                </div>
+            <div className="flex items-center gap-3 pb-3 border-b border-slate-100 dark:border-slate-800/80">
+              <div className="w-9 h-9 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0">
+                <UserPlus className="w-4 h-4" />
               </div>
+              <div>
+                <h2 className="text-[15px] font-bold text-slate-900 dark:text-white tracking-tight">
+                  Alta de Personal
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Contraseña obligatoria para todo operador y líder
+                </p>
+              </div>
+            </div>
 
               {/* Department Lock vs Super Admin Selector */}
               {isSuperAdmin ? (
@@ -1859,22 +1934,19 @@ export const Supervision: React.FC = () => {
               <button
                 type="submit"
                 disabled={isSavingEmp}
-                className="w-full min-h-13 rounded-xl bg-[#74B85B] hover:bg-[#62a14c] disabled:opacity-60 text-white font-black text-sm sm:text-base flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                className="w-full h-11 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] disabled:opacity-50 text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors"
               >
-                <UserPlus className="w-5 h-5" />
+                <UserPlus className="w-4 h-4" />
                 <span>
                   {isSavingEmp
                     ? 'Guardando...'
                     : `Registrar en ${isSuperAdmin ? empDepartment : lockedDept}`}
                 </span>
               </button>
-            </div>
           </form>
 
           {/* Right: Personnel Directory for the Selected Department */}
-          <div className="lg:col-span-7 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
-            <div className="h-1.5 bg-[#2E75B6]" />
-            <div className="p-5 space-y-4">
+          <div className="lg:col-span-7 rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-base sm:text-lg font-extrabold text-[#0E2A47] dark:text-white">
@@ -1887,9 +1959,9 @@ export const Supervision: React.FC = () => {
               </div>
 
               {deptProfiles.length === 0 ? (
-                <div className="rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-8 text-center space-y-1.5">
-                  <Users className="w-8 h-8 text-[#2E75B6] mx-auto" />
-                  <p className="text-sm font-extrabold text-[#0E2A47] dark:text-white">
+                <div className="rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-dashed border-slate-200 dark:border-slate-800 p-8 text-center space-y-1.5">
+                  <Users className="w-7 h-7 text-slate-400 mx-auto" />
+                  <p className="text-sm font-semibold text-slate-900 dark:text-white">
                     Sin personal dado de alta en {selectedDepartment}
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -1897,48 +1969,84 @@ export const Supervision: React.FC = () => {
                   </p>
                 </div>
               ) : (
-                <div className="space-y-2.5 max-h-[560px] overflow-y-auto pr-1">
-                  {deptProfiles.map((emp) => {
+                <>
+                  {/* Fast Search & Shift Filter */}
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <div className="relative flex-1">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={personnelSearch}
+                        onChange={(e) => setPersonnelSearch(e.target.value)}
+                        placeholder="Buscar por nombre, # empleado o área..."
+                        className="w-full h-9 pl-9 pr-3 rounded-lg bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] text-xs sm:text-[13px] text-slate-900 dark:text-white placeholder:text-slate-400 outline-none transition-colors"
+                      />
+                    </div>
+                    <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-0.5 self-start sm:self-auto">
+                      {(['Todos', 'Turno Día', 'Turno Noche'] as const).map((sh) => (
+                        <button
+                          key={sh}
+                          type="button"
+                          onClick={() => setPersonnelShiftFilter(sh)}
+                          className={`h-8 px-2.5 rounded-md text-xs font-semibold whitespace-nowrap transition-all cursor-pointer ${
+                            personnelShiftFilter === sh
+                              ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                              : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          {sh === 'Todos' ? 'Todos' : sh === 'Turno Día' ? 'Día' : 'Noche'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {filteredDeptProfiles.length === 0 ? (
+                    <p className="text-xs sm:text-sm text-slate-500 py-8 text-center">
+                      Ningún usuario coincide con el filtro actual.
+                    </p>
+                  ) : (
+                <div className="divide-y divide-slate-100 dark:divide-slate-800/80 max-h-[520px] overflow-y-auto -mx-5 px-5">
+                  {filteredDeptProfiles.map((emp) => {
                     const isSelf = emp.employeeNumber === user?.employeeNumber;
                     const manageable = canManageProfile(emp);
                     return (
                       <div
                         key={emp.employeeNumber}
-                        className="rounded-xl bg-[#ECEFF1]/70 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                        className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                       >
                         <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="font-mono text-xs font-black text-[#2E75B6] dark:text-cyan-400">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-mono text-xs font-semibold text-slate-500 dark:text-slate-400">
                               #{emp.employeeNumber}
                             </span>
+                            <span className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                              {emp.name}
+                            </span>
+                            {isSelf && (
+                              <span className="text-[11px] font-medium text-slate-400">(Tú)</span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 flex-wrap mt-1">
                             <span
-                              className={`px-2 py-0.5 rounded text-[10px] font-black uppercase ${
+                              className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium border ${
                                 emp.role === 'super_admin'
-                                  ? 'bg-[#F59E0B] text-[#0E2A47]'
+                                  ? 'bg-amber-50 dark:bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-200/80 dark:border-amber-500/25'
                                   : emp.role === 'maquinista'
-                                    ? 'bg-[#92C020] text-[#0E2A47]'
-                                    : 'bg-[#0E2A47] text-white dark:bg-[#2E75B6]'
+                                    ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-200/80 dark:border-emerald-500/25'
+                                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200/80 dark:border-slate-700'
                               }`}
                             >
                               {getRoleBadgeLabel(emp.role)}
                             </span>
-                            <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px] font-extrabold text-[#0E2A47] dark:text-slate-300">
+                            <span className="text-xs text-slate-500 dark:text-slate-400">
                               {emp.department ?? 'Maquinado'}
-                            </span>
-                            <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                              {emp.shift}
+                              {emp.area ? ` · ${emp.area}` : ''} · {emp.shift}
                             </span>
                           </div>
-                          <p className="text-sm font-extrabold text-[#0E2A47] dark:text-white mt-0.5 truncate">
-                            {emp.name} {isSelf && '(Sesión actual)'}
-                          </p>
-                          {emp.area && (
-                            <p className="text-xs text-slate-500 dark:text-slate-400">{emp.area}</p>
-                          )}
                         </div>
 
                         {manageable && (
-                          <div className="flex items-center gap-1.5 shrink-0">
+                          <div className="flex items-center gap-1 shrink-0">
                             <button
                               type="button"
                               onClick={() => {
@@ -1948,10 +2056,10 @@ export const Supervision: React.FC = () => {
                                 setResetPwdError(null);
                               }}
                               title="Restablecer Contraseña"
-                              className="min-h-10 px-2.5 rounded-xl bg-[#2E75B6]/12 hover:bg-[#2E75B6] text-[#2E75B6] hover:text-white border border-[#2E75B6]/30 text-xs font-extrabold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                              className="h-8 px-2.5 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
                             >
                               <KeyRound className="w-3.5 h-3.5" />
-                              <span>Restablecer Contraseña</span>
+                              <span>Clave</span>
                             </button>
 
                             {isSuperAdmin && (
@@ -1959,7 +2067,7 @@ export const Supervision: React.FC = () => {
                                 type="button"
                                 onClick={() => handleOpenEditProfile(emp)}
                                 title="Editar usuario"
-                                className="w-10 h-10 rounded-xl bg-white dark:bg-slate-800 hover:bg-[#C2D6E2] dark:hover:bg-slate-700 text-[#0E2A47] dark:text-slate-200 border border-slate-300 dark:border-slate-700 flex items-center justify-center transition-colors cursor-pointer"
+                                className="w-8 h-8 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white flex items-center justify-center transition-colors cursor-pointer"
                               >
                                 <Edit3 className="w-4 h-4" />
                               </button>
@@ -1967,18 +2075,24 @@ export const Supervision: React.FC = () => {
 
                             <button
                               type="button"
-                              onClick={() => {
+                              onClick={async () => {
                                 if (
                                   window.confirm(
                                     `¿Eliminar al usuario #${emp.employeeNumber} (${emp.name})?`
                                   )
                                 ) {
-                                  void deleteEmployeeProfile(emp.employeeNumber);
-                                  setToastMsg(`Usuario #${emp.employeeNumber} eliminado.`);
+                                  const res = await deleteEmployeeProfile(emp.employeeNumber);
+                                  if (!res.ok) {
+                                    setToastMsg(
+                                      res.error ?? `No se pudo eliminar a #${emp.employeeNumber}.`
+                                    );
+                                  } else {
+                                    setToastMsg(`Usuario #${emp.employeeNumber} eliminado.`);
+                                  }
                                 }
                               }}
                               title="Eliminar usuario"
-                              className="w-10 h-10 rounded-xl bg-[#E05252]/12 hover:bg-[#E05252] text-[#E05252] hover:text-white border border-[#E05252]/30 flex items-center justify-center transition-colors cursor-pointer"
+                              className="w-8 h-8 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-500/15 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 flex items-center justify-center transition-colors cursor-pointer"
                             >
                               <Trash2 className="w-4 h-4" />
                             </button>
@@ -1988,8 +2102,9 @@ export const Supervision: React.FC = () => {
                     );
                   })}
                 </div>
+                  )}
+                </>
               )}
-            </div>
           </div>
         </div>
       )}
@@ -2003,43 +2118,43 @@ export const Supervision: React.FC = () => {
           onClick={() => setActiveAlertAsset(null)}
         >
           <div
-            className="max-w-lg w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 overflow-hidden shadow-2xl"
+            className="max-w-lg w-full rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800 overflow-hidden shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-4 bg-[#0E2A47] dark:bg-[#091A2C] text-white flex items-center justify-between gap-2">
+            <div className="px-5 py-4 bg-[#091626] text-white flex items-center justify-between gap-2">
               <div>
-                <p className="text-[11px] font-black uppercase tracking-wider text-[#F59E0B]">
+                <p className="font-mono text-[11px] uppercase tracking-wider text-amber-400">
                   Acción de Supervisión · {activeAlertAsset.asset.code}
                 </p>
-                <h3 className="text-base font-extrabold">
+                <h3 className="text-base font-bold tracking-tight mt-0.5">
                   Seguimiento TPM Omitido — {activeAlertAsset.asset.name}
                 </h3>
               </div>
               <button
                 type="button"
                 onClick={() => setActiveAlertAsset(null)}
-                className="w-10 h-10 rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+                className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer transition-colors"
               >
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4" />
               </button>
             </div>
 
             <form onSubmit={handleSaveFollowUp} className="p-5 space-y-4">
-              <div className="rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3.5 text-xs space-y-1">
-                <p className="font-bold text-[#0E2A47] dark:text-white">
-                  Turno omitido: <span className="text-[#E05252]">{activeAlertAsset.shift}</span>
+              <div className="rounded-lg bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 p-3.5 text-xs space-y-1">
+                <p className="font-semibold text-slate-900 dark:text-white">
+                  Turno omitido: <span className="text-rose-600 dark:text-rose-400">{activeAlertAsset.shift}</span>
                 </p>
                 <p className="text-slate-600 dark:text-slate-400">
                   Responsable asignado: <strong>{activeAlertAsset.responsibleName}</strong> (#
                   {activeAlertAsset.employeeNumber})
                 </p>
-                <p className="text-[#b52b2b] dark:text-red-300 font-bold">
+                <p className="text-rose-700 dark:text-rose-300 font-medium">
                   {activeAlertAsset.overdueLabel}
                 </p>
               </div>
 
               <div className="space-y-1.5">
-                <label className="text-xs sm:text-sm font-extrabold text-[#0E2A47] dark:text-slate-200 block">
+                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">
                   Nota de Seguimiento / Acción Inmediata *
                 </label>
                 <textarea
@@ -2048,16 +2163,16 @@ export const Supervision: React.FC = () => {
                   value={followUpNote}
                   onChange={(e) => setFollowUpNote(e.target.value)}
                   placeholder="Ej. Se notificó al líder de turno entrante para ejecutar TPM inmediato antes de liberar producción..."
-                  className="w-full rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-[#2E75B6] px-4 py-3 text-sm text-[#0E2A47] dark:text-white outline-none resize-none"
+                  className="w-full rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] px-3.5 py-2.5 text-sm text-slate-900 dark:text-white outline-none resize-none"
                 />
               </div>
 
-              <label className="flex items-center gap-2.5 text-xs font-bold text-[#0E2A47] dark:text-slate-300 cursor-pointer">
+              <label className="flex items-center gap-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={createEscalationTicket}
                   onChange={(e) => setCreateEscalationTicket(e.target.checked)}
-                  className="w-4 h-4 accent-[#2E75B6]"
+                  className="w-4 h-4 accent-[#0E2A47] dark:accent-[#2E75B6]"
                 />
                 Generar también Ticket de Hallazgo en Tarjetas Rojas para trazabilidad
               </label>
@@ -2065,7 +2180,7 @@ export const Supervision: React.FC = () => {
               <button
                 type="submit"
                 disabled={isSavingFollowUp}
-                className="w-full min-h-14 rounded-xl bg-[#2E75B6] hover:bg-[#235d94] disabled:opacity-60 text-white font-black text-sm sm:text-base cursor-pointer transition-colors"
+                className="w-full h-11 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] disabled:opacity-50 text-white font-semibold text-sm cursor-pointer transition-colors"
               >
                 {isSavingFollowUp
                   ? 'Guardando Seguimiento...'
@@ -2085,38 +2200,38 @@ export const Supervision: React.FC = () => {
           onClick={() => setResetTarget(null)}
         >
           <div
-            className="max-w-md w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 overflow-hidden shadow-2xl"
+            className="max-w-md w-full rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800 overflow-hidden shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-4 bg-[#0E2A47] dark:bg-[#091A2C] text-white flex items-center justify-between gap-2">
+            <div className="px-5 py-4 bg-[#091626] text-white flex items-center justify-between gap-2">
               <div>
-                <p className="text-[11px] font-black uppercase tracking-wider text-[#92C020]">
+                <p className="font-mono text-[11px] text-[#92C020]">
                   Seguridad de Acceso · #{resetTarget.employeeNumber}
                 </p>
-                <h3 className="text-base font-extrabold">Restablecer Contraseña</h3>
+                <h3 className="text-base font-bold tracking-tight mt-0.5">Restablecer Contraseña</h3>
               </div>
               <button
                 type="button"
                 onClick={() => setResetTarget(null)}
-                className="w-10 h-10 rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+                className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer transition-colors"
               >
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4" />
               </button>
             </div>
 
             <form onSubmit={handleResetPasswordSubmit} className="p-5 space-y-4">
-              <div className="rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3.5 text-xs space-y-0.5">
-                <p className="font-extrabold text-[#0E2A47] dark:text-white text-sm">
+              <div className="rounded-lg bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 p-3.5 text-xs space-y-0.5">
+                <p className="font-semibold text-slate-900 dark:text-white text-sm">
                   {resetTarget.name}
                 </p>
-                <p className="text-slate-600 dark:text-slate-400">
+                <p className="text-slate-500 dark:text-slate-400">
                   #{resetTarget.employeeNumber} · {getRoleBadgeLabel(resetTarget.role)} ·{' '}
                   {resetTarget.department ?? 'Maquinado'}
                 </p>
               </div>
 
               <div className="space-y-1.5">
-                <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-200 block">
+                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">
                   Nueva Contraseña *
                 </label>
                 <div className="relative">
@@ -2130,14 +2245,14 @@ export const Supervision: React.FC = () => {
                       setResetPwdError(null);
                       setResetPwdValue(e.target.value);
                     }}
-                    placeholder="Ingresa la nueva contraseña (mín. 4 caracteres)"
-                    className="w-full min-h-12 pl-4 pr-12 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border-2 border-slate-300 dark:border-slate-700 focus:border-[#2E75B6] text-sm font-bold text-[#0E2A47] dark:text-white outline-none"
+                    placeholder="Mín. 4 caracteres"
+                    className="w-full h-11 pl-3.5 pr-11 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] text-sm text-slate-900 dark:text-white outline-none"
                   />
                   <button
                     type="button"
                     onClick={() => setShowResetPwd((prev) => !prev)}
                     aria-label={showResetPwd ? 'Ocultar contraseña' : 'Mostrar contraseña'}
-                    className="absolute right-1.5 top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 flex items-center justify-center cursor-pointer"
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 flex items-center justify-center cursor-pointer"
                   >
                     {showResetPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
@@ -2145,7 +2260,7 @@ export const Supervision: React.FC = () => {
               </div>
 
               {resetPwdError && (
-                <p className="text-xs font-bold text-[#b52b2b] dark:text-red-300 bg-[#E05252]/15 border border-[#E05252]/40 rounded-lg px-3 py-2">
+                <p className="text-xs font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 rounded-lg px-3 py-2">
                   {resetPwdError}
                 </p>
               )}
@@ -2154,14 +2269,14 @@ export const Supervision: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setResetTarget(null)}
-                  className="min-h-12 px-4 rounded-xl bg-[#ECEFF1] dark:bg-slate-800 text-[#0E2A47] dark:text-slate-200 font-extrabold text-sm cursor-pointer"
+                  className="h-10 px-4 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-sm cursor-pointer transition-colors"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
                   disabled={isResettingPwd}
-                  className="flex-1 min-h-12 rounded-xl bg-[#2E75B6] hover:bg-[#235d94] disabled:opacity-60 text-white font-black text-sm flex items-center justify-center gap-2 cursor-pointer"
+                  className="flex-1 h-10 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] disabled:opacity-50 text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors"
                 >
                   <KeyRound className="w-4 h-4" />
                   <span>{isResettingPwd ? 'Guardando...' : 'Guardar Nueva Contraseña'}</span>
@@ -2181,28 +2296,28 @@ export const Supervision: React.FC = () => {
           onClick={() => setEditingProfile(null)}
         >
           <div
-            className="max-w-md w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 overflow-hidden shadow-2xl"
+            className="max-w-md w-full rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800 overflow-hidden shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-4 bg-[#0E2A47] dark:bg-[#091A2C] text-white flex items-center justify-between gap-2">
+            <div className="px-5 py-4 bg-[#091626] text-white flex items-center justify-between gap-2">
               <div>
-                <p className="text-[11px] font-black uppercase tracking-wider text-[#92C020]">
+                <p className="font-mono text-[11px] text-[#92C020]">
                   Admin Principal · #{editingProfile.employeeNumber}
                 </p>
-                <h3 className="text-base font-extrabold">Editar Perfil de Personal</h3>
+                <h3 className="text-base font-bold tracking-tight mt-0.5">Editar Perfil de Personal</h3>
               </div>
               <button
                 type="button"
                 onClick={() => setEditingProfile(null)}
-                className="w-10 h-10 rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+                className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer transition-colors"
               >
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4" />
               </button>
             </div>
 
             <form onSubmit={handleSaveEditProfile} className="p-5 space-y-3.5">
               <div className="space-y-1">
-                <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                   Nombre Completo *
                 </label>
                 <input
@@ -2210,13 +2325,13 @@ export const Supervision: React.FC = () => {
                   required
                   value={editName}
                   onChange={(e) => setEditName(e.target.value)}
-                  className="w-full min-h-12 px-3.5 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm font-bold text-[#0E2A47] dark:text-white outline-none focus:border-[#2E75B6]"
+                  className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6]"
                 />
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">
                 <div className="space-y-1">
-                  <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Departamento
                   </label>
                   <select
@@ -2228,7 +2343,7 @@ export const Supervision: React.FC = () => {
                         setEditArea('');
                       }
                     }}
-                    className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none"
+                    className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none"
                   >
                     {DEPARTMENTS.map((d) => (
                       <option key={d} value={d}>
@@ -2239,13 +2354,13 @@ export const Supervision: React.FC = () => {
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Rol
                   </label>
                   <select
                     value={editRole}
                     onChange={(e) => setEditRole(e.target.value as UserRole)}
-                    className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none"
+                    className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none"
                   >
                     <option value="maquinista">Operador / Maquinista</option>
                     <option value="supervisor">Supervisor / Líder</option>
@@ -2256,28 +2371,28 @@ export const Supervision: React.FC = () => {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div className="space-y-1">
-                  <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Turno
                   </label>
                   <select
                     value={editShift}
                     onChange={(e) => setEditShift(e.target.value as ShiftName)}
-                    className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none"
+                    className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none"
                   >
-                    <option value="Turno Día">Turno Día (7:00 AM - 7:00 PM)</option>
-                    <option value="Turno Noche">Turno Noche (7:00 PM - 7:00 AM)</option>
+                    <option value="Turno Día">Turno Día (7AM–7PM)</option>
+                    <option value="Turno Noche">Turno Noche (7PM–7AM)</option>
                   </select>
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                     {editDept === 'Maquinado' ? 'Área CNC (Alertas)' : 'Área / Celda (Alertas)'}
                   </label>
                   {editDept === 'Maquinado' ? (
                     <select
                       value={editArea}
                       onChange={(e) => setEditArea(e.target.value)}
-                      className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none"
+                      className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none"
                     >
                       <option value="">Todas las áreas</option>
                       {PLANT_AREAS.map((area) => (
@@ -2292,14 +2407,14 @@ export const Supervision: React.FC = () => {
                       value={editArea}
                       onChange={(e) => setEditArea(e.target.value)}
                       placeholder="Ej. CMM, Línea 1, Almacén..."
-                      className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none focus:border-[#2E75B6]"
+                      className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6]"
                     />
                   )}
                 </div>
               </div>
 
               {editError && (
-                <p className="text-xs font-bold text-[#b52b2b] dark:text-red-300 bg-[#E05252]/15 border border-[#E05252]/40 rounded-lg px-3 py-2">
+                <p className="text-xs font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 rounded-lg px-3 py-2">
                   {editError}
                 </p>
               )}
@@ -2308,14 +2423,14 @@ export const Supervision: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setEditingProfile(null)}
-                  className="min-h-12 px-4 rounded-xl bg-[#ECEFF1] dark:bg-slate-800 text-[#0E2A47] dark:text-slate-200 font-extrabold text-sm cursor-pointer"
+                  className="h-10 px-4 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-sm cursor-pointer transition-colors"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
                   disabled={isSavingEdit}
-                  className="flex-1 min-h-12 rounded-xl bg-[#2E75B6] hover:bg-[#235d94] disabled:opacity-60 text-white font-black text-sm cursor-pointer"
+                  className="flex-1 h-10 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] disabled:opacity-50 text-white font-semibold text-sm cursor-pointer transition-colors"
                 >
                   {isSavingEdit ? 'Guardando...' : 'Guardar Cambios'}
                 </button>

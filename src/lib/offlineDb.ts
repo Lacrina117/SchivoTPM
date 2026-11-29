@@ -90,6 +90,7 @@ export const offlineDb = new GembaOfflineDatabase();
 
 const CLEAN_SLATE_KEY = 'schivo_production_clean_slate_v3';
 const PROFILES_SEED_V2_KEY = 'schivo_profiles_multidept_seed_v1';
+const STRIP_PLAINTEXT_PWD_KEY = 'schivo_strip_plaintext_passwords_v1';
 let seedPromise: Promise<void> | null = null;
 
 export async function ensureDatabaseSeeded(): Promise<void> {
@@ -128,31 +129,45 @@ export async function ensureDatabaseSeeded(): Promise<void> {
         localStorage.setItem(CLEAN_SLATE_KEY, 'true');
       }
 
-      const profileCount = await offlineDb.profiles.count();
-      const seededMultiDept = localStorage.getItem(PROFILES_SEED_V2_KEY) === 'true';
-
-      if (profileCount === 0 || !seededMultiDept) {
-        const existingProfiles = await offlineDb.profiles.toArray();
-        const existingNumbers = new Set(existingProfiles.map((p) => p.employeeNumber));
-        const missingDefaults = INITIAL_USER_PROFILES.filter(
-          (p) => !existingNumbers.has(p.employeeNumber)
-        );
-        if (missingDefaults.length > 0) {
-          await offlineDb.profiles.bulkPut(missingDefaults);
-        }
-        // Normalize existing local profiles that lacked department or password
-        for (const prof of existingProfiles) {
-          if (!prof.department || !prof.password) {
-            await offlineDb.profiles.put({
-              ...prof,
-              department: prof.department ?? 'Maquinado',
-              password: prof.password || '1234',
-            });
+      // Security scrub: remove any legacy plaintext passwords cached in IndexedDB
+      const alreadyStripped = localStorage.getItem(STRIP_PLAINTEXT_PWD_KEY) === 'true';
+      if (!alreadyStripped) {
+        const cachedProfiles = await offlineDb.profiles.toArray();
+        for (const prof of cachedProfiles) {
+          if (prof.password) {
+            const { password: _removed, ...safeProf } = prof;
+            await offlineDb.profiles.put(safeProf);
           }
         }
-        localStorage.setItem(PROFILES_SEED_V2_KEY, 'true');
+        localStorage.setItem(STRIP_PLAINTEXT_PWD_KEY, 'true');
       }
-    })();
+
+      const supabaseConfigured = Boolean(
+        (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() &&
+          (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)?.trim()
+      );
+
+      // Only seed demo/local profiles when running purely offline without Supabase configured
+      if (!supabaseConfigured) {
+        const profileCount = await offlineDb.profiles.count();
+        const seededMultiDept = localStorage.getItem(PROFILES_SEED_V2_KEY) === 'true';
+
+        if (profileCount === 0 || !seededMultiDept) {
+          const existingProfiles = await offlineDb.profiles.toArray();
+          const existingNumbers = new Set(existingProfiles.map((p) => p.employeeNumber));
+          const missingDefaults = INITIAL_USER_PROFILES.filter(
+            (p) => !existingNumbers.has(p.employeeNumber)
+          );
+          if (missingDefaults.length > 0) {
+            await offlineDb.profiles.bulkPut(missingDefaults);
+          }
+          localStorage.setItem(PROFILES_SEED_V2_KEY, 'true');
+        }
+      }
+    })().catch((err) => {
+      seedPromise = null;
+      throw err;
+    });
   }
 
   return seedPromise;

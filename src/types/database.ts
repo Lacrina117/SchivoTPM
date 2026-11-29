@@ -51,10 +51,15 @@ export interface AuthUser {
   activeDepartment?: Department;
   area?: PlantArea;
   plant: string;
+  /** Server-issued session token used for privileged profile RPCs */
+  sessionToken?: string;
 }
 
 export interface UserProfileRecord extends AuthUser {
-  password: string;
+  /** Legacy / local-dev-only; never persisted in plaintext for Supabase-backed profiles */
+  password?: string;
+  /** Salted SHA-256 verifier used strictly for offline fallback on tablets without Wi-Fi */
+  offlineVerifier?: string;
   active?: boolean;
 }
 

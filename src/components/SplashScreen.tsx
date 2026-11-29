@@ -33,32 +33,31 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ onFinish }) => {
     <div
       role="status"
       aria-label="Iniciando Schivo 360"
-      className={`fixed inset-0 z-[9999] flex flex-col items-center justify-center bg-[#0E2A47] px-6 select-none transition-all duration-350 ease-out ${
-        exiting ? 'opacity-0 scale-[1.02] pointer-events-none' : 'opacity-100 scale-100'
+      className={`fixed inset-0 z-[9999] flex flex-col items-center justify-center bg-[#091626] bg-precision-grid px-6 select-none transition-opacity duration-300 ease-out ${
+        exiting ? 'opacity-0 pointer-events-none' : 'opacity-100'
       }`}
     >
       <div className="relative flex items-center justify-center">
-        {/* Subtle expanding radar pulse ring */}
         <span
           aria-hidden="true"
-          className="splash-ring-pulse absolute w-40 h-40 sm:w-48 sm:h-48 rounded-full border border-[#F59E0B]/35"
+          className="splash-ring-pulse absolute w-36 h-36 sm:w-44 sm:h-44 rounded-full border border-[#92C020]/30"
         />
         <img
           src="/icon-512.png"
           alt="Schivo 360"
-          width={208}
-          height={208}
-          className="splash-logo-in relative w-44 h-44 sm:w-52 sm:h-52 rounded-3xl object-contain"
+          width={168}
+          height={168}
+          className="splash-logo-in relative w-36 h-36 sm:w-44 sm:h-44 rounded-2xl object-contain shadow-2xl ring-1 ring-white/10"
         />
       </div>
 
-      <p className="splash-subtitle-in mt-3 text-xs sm:text-sm font-semibold tracking-wide text-[#C2D6E2]/90 text-center">
-        Schivo Manufacturing Mexico SA de CV
+      <p className="splash-subtitle-in mt-5 text-xs font-medium tracking-[0.14em] uppercase text-slate-300/85 text-center">
+        Schivo Manufacturing Mexico
       </p>
 
-      {/* Thin progress accent bar */}
-      <div className="mt-5 w-36 sm:w-44 h-1 rounded-full bg-white/10 overflow-hidden">
-        <div className="splash-bar-fill h-full rounded-full bg-gradient-to-r from-[#F59E0B] to-[#92C020]" />
+      {/* Hairline precision progress indicator */}
+      <div className="mt-4 w-36 sm:w-44 h-0.5 rounded-full bg-white/10 overflow-hidden">
+        <div className="splash-bar-fill h-full rounded-full bg-[#92C020]" />
       </div>
     </div>
   );

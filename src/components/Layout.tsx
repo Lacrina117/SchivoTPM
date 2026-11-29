@@ -6,7 +6,6 @@ import {
   Bell,
   ChevronLeft,
   CloudOff,
-  Filter,
   Home,
   LogOut,
   Moon,
@@ -23,6 +22,17 @@ import { useTheme } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
 import { ShiftHandoverModal } from './ShiftHandoverModal';
 
+function getPageTitle(pathname: string): { section: string; detail: string } {
+  if (pathname === '/') return { section: 'Panel Operativo', detail: 'Resumen de planta' };
+  if (pathname.startsWith('/scan')) return { section: 'Escáner & Estaciones', detail: 'Acceso rápido por QR' };
+  if (pathname.startsWith('/audit/')) return { section: 'Ejecución TPM / 5S', detail: 'Inspección en estación' };
+  if (pathname.startsWith('/tickets')) return { section: 'Hallazgos', detail: 'Tarjetas rojas y cierres' };
+  if (pathname.startsWith('/admin')) return { section: 'Administración', detail: 'Personal, equipos y plantillas' };
+  if (pathname.startsWith('/supervision')) return { section: 'Supervisión', detail: 'Control y reportes' };
+  if (pathname.startsWith('/incidencias-planta')) return { section: 'Incidencias de Planta', detail: 'Reporte de infraestructura' };
+  return { section: 'Schivo 360', detail: 'Operaciones' };
+}
+
 export const Layout: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
@@ -38,10 +48,13 @@ export const Layout: React.FC = () => {
   } = useAuth();
   const {
     isOnline,
+    isBrowserOnline,
+    simulatedOffline,
     pendingSyncCount,
     isSyncing,
     toggleSimulatedOffline,
     syncNow,
+    refreshFromCloud,
     findings,
     plantIncidents,
   } = useGemba();
@@ -71,6 +84,14 @@ export const Layout: React.FC = () => {
   }, [showNotifPopover]);
 
   const navItems = useMemo(() => {
+    if (isSuperAdmin) {
+      return [
+        { to: '/', label: 'Inicio', icon: Home, end: true },
+        { to: '/tickets', label: 'Hallazgos', icon: AlertTriangle, end: false },
+        { to: '/admin', label: 'Admin', icon: Settings, end: false },
+        { to: '/supervision', label: 'Supervisión', icon: BarChart3, end: false },
+      ];
+    }
     if (isSupervisor) {
       return [
         { to: '/', label: 'Inicio', icon: Home, end: true },
@@ -85,9 +106,15 @@ export const Layout: React.FC = () => {
       { to: '/', label: 'Inicio', icon: Home, end: true },
       { to: '/tickets', label: 'Hallazgos', icon: AlertTriangle, end: false },
     ];
-  }, [isSupervisor]);
+  }, [isSuperAdmin, isSupervisor]);
 
-  const openFindings = findings.filter((f) => f.status !== 'Resuelto');
+  const scopedFindings = useMemo(() => {
+    const targetDept = isSuperAdmin ? activeDepartment : user?.department;
+    if (!targetDept) return findings;
+    return findings.filter((f) => (f.department ?? 'Maquinado') === targetDept);
+  }, [findings, isSuperAdmin, activeDepartment, user?.department]);
+
+  const openFindings = scopedFindings.filter((f) => f.status !== 'Resuelto');
   const openFindingsCount = openFindings.length;
   const openPlantIncidents = useMemo(
     () => (canViewPlantIncidents ? plantIncidents.filter((i) => i.status !== 'Resuelto') : []),
@@ -97,14 +124,22 @@ export const Layout: React.FC = () => {
   const totalAlertCount = openFindingsCount + openPlantIncidentsCount;
   const isRootRoute = location.pathname === '/';
   const isAuditScreen = location.pathname.startsWith('/audit/');
+  const pageMeta = getPageTitle(location.pathname);
 
   const handleSyncButtonClick = () => {
-    if (!isOnline) {
+    // If simulated offline was manually enabled, re-enable online mode
+    if (simulatedOffline) {
       toggleSimulatedOffline();
-    } else if (pendingSyncCount > 0) {
+      return;
+    }
+    // Never flip simulatedOffline=true when genuinely offline (would block auto-sync on Wi-Fi recovery)
+    if (!isBrowserOnline) {
+      return;
+    }
+    if (pendingSyncCount > 0) {
       void syncNow();
     } else {
-      toggleSimulatedOffline();
+      void refreshFromCloud();
     }
   };
 
@@ -114,165 +149,184 @@ export const Layout: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-[#ECEFF1] text-[#0E2A47] dark:bg-slate-950 dark:text-slate-100 flex flex-col md:flex-row transition-colors duration-200">
-      {/* Tablet & Desktop Left Sidebar (768px+) */}
-      <aside className="hidden md:flex md:flex-col md:w-60 lg:w-68 md:fixed md:inset-y-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 z-30 shadow-sm">
-        <div className="px-4 lg:px-5 py-4 bg-[#0E2A47] dark:bg-[#091A2C] text-white border-b border-white/10 dark:border-slate-800 flex items-center gap-3 min-h-[72px]">
+    <div className="min-h-screen bg-[#F5F7FA] text-slate-900 dark:bg-[#080E1A] dark:text-slate-100 flex flex-col md:flex-row transition-colors duration-200">
+      {/* Architectural Precision Dark Sidebar (768px+) */}
+      <aside className="hidden md:flex md:flex-col md:w-60 lg:w-64 md:fixed md:inset-y-0 bg-[#091626] dark:bg-[#0B1220] text-slate-200 border-r border-white/[0.06] dark:border-slate-800/80 z-30">
+        {/* Brand Mark */}
+        <button
+          type="button"
+          onClick={() => navigate('/')}
+          className="px-4 h-[60px] border-b border-white/[0.07] flex items-center gap-3 text-left hover:bg-white/[0.03] transition-colors cursor-pointer shrink-0"
+        >
           <img
             src="/icon-192.png"
             alt="Schivo 360"
-            className="w-11 h-11 rounded-xl object-cover shrink-0 shadow-sm ring-1 ring-white/15"
+            className="w-8 h-8 rounded-lg object-cover shrink-0 ring-1 ring-white/15"
           />
           <div className="min-w-0">
-            <p className="text-xs font-extrabold tracking-tight leading-snug text-white">
-              Schivo Manufacturing Mexico SA de CV
+            <div className="flex items-center gap-1.5">
+              <span className="text-sm font-bold tracking-tight text-white">Schivo 360</span>
+              <span className="w-1.5 h-1.5 rounded-full bg-[#92C020] shrink-0" />
+            </div>
+            <p className="text-[11px] font-medium text-slate-400 truncate">
+              Manufacturing Mexico
             </p>
           </div>
-        </div>
+        </button>
 
-        <nav className="flex-1 p-3 space-y-2" aria-label="Navegación principal">
+        {/* Primary Navigation */}
+        <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto" aria-label="Navegación principal">
+          <p className="px-3 pb-2 text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-500">
+            Operación
+          </p>
           {navItems.map(({ to, label, icon: Icon, end }) => (
             <NavLink
               key={to}
               to={to}
               end={end}
               className={({ isActive }) =>
-                `flex items-center justify-between min-h-14 px-4 rounded-xl font-extrabold text-sm lg:text-base transition-all border ${
+                `group relative flex items-center justify-between h-11 px-3 rounded-lg text-[13.5px] font-medium transition-colors ${
                   isActive
-                    ? to === '/supervision'
-                      ? 'bg-[#0E2A47] text-white border-[#0E2A47] shadow-xs dark:bg-[#2E75B6] dark:border-[#2E75B6]'
-                      : 'bg-[#C2D6E2]/65 text-[#0E2A47] border-[#2E75B6]/40 shadow-xs dark:bg-[#2E75B6]/20 dark:text-white dark:border-[#2E75B6]/50'
-                    : 'text-slate-600 dark:text-slate-300 border-transparent hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-[#0E2A47] dark:hover:text-white'
+                    ? 'bg-white/[0.09] text-white font-semibold'
+                    : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100'
                 }`
               }
             >
-              <span className="flex items-center gap-3">
-                <Icon className="w-5 h-5 shrink-0" />
-                {label}
-              </span>
-              {to === '/tickets' && openFindingsCount > 0 && (
-                <span className="px-2.5 py-0.5 text-xs font-extrabold rounded-full bg-[#E05252] text-white">
-                  {openFindingsCount}
-                </span>
-              )}
-              {to === '/supervision' && (
-                <span className="flex items-center gap-1.5">
-                  {openPlantIncidentsCount > 0 && (
-                    <span className="px-2 py-0.5 text-[10px] font-black rounded-full bg-[#E05252] text-white">
+              {({ isActive }) => (
+                <>
+                  {isActive && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-[#92C020]"
+                    />
+                  )}
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon
+                      className={`w-[18px] h-[18px] shrink-0 transition-colors ${
+                        isActive ? 'text-[#92C020]' : 'text-slate-500 group-hover:text-slate-300'
+                      }`}
+                    />
+                    <span className="truncate">{label}</span>
+                  </span>
+                  {to === '/tickets' && openFindingsCount > 0 && (
+                    <span className="px-1.5 py-0.5 text-[11px] font-mono font-semibold rounded-md bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                      {openFindingsCount}
+                    </span>
+                  )}
+                  {to === '/supervision' && openPlantIncidentsCount > 0 && (
+                    <span className="px-1.5 py-0.5 text-[11px] font-mono font-semibold rounded-md bg-rose-500/20 text-rose-300 border border-rose-500/30">
                       {openPlantIncidentsCount}
                     </span>
                   )}
-                  <span className="px-2 py-0.5 text-[10px] font-black rounded-md bg-[#92C020] text-[#0E2A47]">
-                    {isSuperAdmin ? 'ADMIN' : 'LÍDER'}
-                  </span>
-                </span>
+                </>
               )}
             </NavLink>
           ))}
 
           {/* STRICT RBAC: Visible ONLY for role `supervisor` in `Maquinado` or `Calidad` */}
           {canReportPlantIncidents && (
-            <div className="pt-2 mt-2 border-t border-slate-200 dark:border-slate-800">
+            <div className="pt-4 mt-4 border-t border-white/[0.07]">
+              <p className="px-3 pb-2 text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-500">
+                Escalación
+              </p>
               <NavLink
                 to="/incidencias-planta"
                 className={({ isActive }) =>
-                  `flex items-center justify-between min-h-14 px-3.5 rounded-xl font-black text-xs lg:text-sm transition-all border-2 ${
+                  `flex items-center gap-2.5 min-h-11 px-3 py-2 rounded-lg text-[13px] font-semibold transition-colors border ${
                     isActive
-                      ? 'bg-[#E05252] text-white border-[#E05252] shadow-sm'
-                      : 'bg-[#E05252]/10 text-[#b91c1c] dark:text-red-300 border-[#E05252]/40 hover:bg-[#E05252] hover:text-white'
+                      ? 'bg-rose-600 text-white border-rose-500'
+                      : 'bg-rose-500/10 text-rose-300 border-rose-500/25 hover:bg-rose-600 hover:text-white hover:border-rose-500'
                   }`
                 }
               >
-                <span className="flex items-center gap-2.5 min-w-0">
-                  <Siren className="w-5 h-5 shrink-0" />
-                  <span className="leading-tight">Reportar Problema de Planta</span>
-                </span>
+                <Siren className="w-4 h-4 shrink-0" />
+                <span className="leading-snug">Reportar Problema de Planta</span>
               </NavLink>
             </div>
           )}
         </nav>
 
-        {/* Active Authenticated User Card */}
-        <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
-          <div className="rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3.5">
-            <div className="flex items-center justify-between mb-1">
-              <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                {isSuperAdmin
-                  ? 'Admin Principal'
-                  : isSupervisor
-                    ? 'Supervisor / Líder'
-                    : 'Operador'}
-              </span>
-              <span className="text-[11px] font-mono font-extrabold text-[#2E75B6] dark:text-cyan-400">
-                #{user?.employeeNumber}
-              </span>
+        {/* Compact Authenticated User Footer */}
+        <div className="p-3 border-t border-white/[0.07]">
+          <div className="rounded-lg bg-white/[0.04] border border-white/[0.06] p-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-[13px] font-semibold text-white truncate">
+                  {user?.name}
+                </p>
+                <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                  <span className="font-mono text-slate-300">#{user?.employeeNumber}</span>
+                  {' · '}
+                  {isSuperAdmin ? activeDepartment : user?.department ?? 'Maquinado'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleLogout}
+                title="Cerrar sesión"
+                aria-label="Cerrar sesión"
+                className="w-8 h-8 rounded-lg text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
             </div>
-            <p className="text-sm font-extrabold text-[#0E2A47] dark:text-white truncate">
-              {user?.name}
-            </p>
-            <p className="text-[11px] font-bold text-[#2E75B6] dark:text-cyan-400 mt-0.5 truncate">
-              {isSuperAdmin
-                ? `Acceso Total · ${activeDepartment}`
-                : `Depto: ${user?.department ?? 'Maquinado'}${user?.area ? ` · ${user.area}` : ''}`}
-            </p>
-            <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5 truncate">
+            <p className="text-[10.5px] text-slate-500 mt-1.5 pt-1.5 border-t border-white/[0.06] truncate">
               {user?.shiftHours}
             </p>
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="mt-3 w-full min-h-12 rounded-xl bg-white hover:bg-[#E05252] hover:text-white dark:bg-slate-900 dark:hover:bg-[#E05252] border border-slate-300 dark:border-slate-700 text-xs font-extrabold text-[#0E2A47] dark:text-slate-200 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-            >
-              <LogOut className="w-4 h-4" />
-              <span>Cerrar Sesión</span>
-            </button>
           </div>
         </div>
       </aside>
 
       {/* Main Content Shell */}
-      <div className="flex-1 min-w-0 w-full flex flex-col md:pl-60 lg:pl-68 min-h-screen overflow-x-clip">
-        {/* Fixed Corporate Navy Header */}
-        <header className="sticky top-0 z-30 bg-[#0E2A47] dark:bg-[#091A2C] text-white border-b border-[#0E2A47] dark:border-slate-800 shadow-md">
-          <div className="max-w-7xl mx-auto px-3 sm:px-6 min-h-[72px] py-2 flex items-center justify-between gap-2">
-            {/* Left: Back button + Brand */}
-            <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+      <div className="flex-1 min-w-0 w-full flex flex-col md:pl-60 lg:pl-64 min-h-screen overflow-x-clip">
+        {/* Slim Translucent Utility Header */}
+        <header className="sticky top-0 z-30 h-[60px] bg-white/90 dark:bg-[#0B1220]/90 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800/80">
+          <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-3">
+            {/* Left: Contextual Title (Desktop) / Compact Brand (Mobile) */}
+            <div className="flex items-center gap-2.5 min-w-0">
               {!isRootRoute && (
                 <button
                   type="button"
                   onClick={() => navigate(-1)}
                   aria-label="Regresar"
-                  className="w-10 h-10 sm:w-12 sm:h-12 rounded-xl bg-white/10 hover:bg-white/20 active:scale-95 text-white flex items-center justify-center shrink-0 transition-all cursor-pointer"
+                  className="w-9 h-9 rounded-lg border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
                 >
-                  <ChevronLeft className="w-5 h-5 sm:w-6 sm:h-6" />
+                  <ChevronLeft className="w-4 h-4" />
                 </button>
               )}
 
               <button
                 type="button"
                 onClick={() => navigate('/')}
-                className="flex items-center gap-2 text-left min-w-0 cursor-pointer"
+                className="md:hidden flex items-center gap-2 text-left min-w-0 cursor-pointer"
               >
                 <img
                   src="/icon-192.png"
                   alt="Schivo 360"
-                  className="md:hidden w-10 h-10 rounded-xl object-cover shrink-0 shadow-sm ring-1 ring-white/15"
+                  className="w-8 h-8 rounded-lg object-cover shrink-0 ring-1 ring-slate-200 dark:ring-slate-700"
                 />
                 <div className="min-w-0">
-                  <p className="text-[11px] sm:text-sm font-extrabold tracking-tight text-white leading-tight">
-                    <span className="sm:hidden block truncate">Schivo Manufacturing</span>
-                    <span className="sm:hidden block text-[10px] font-medium text-[#C2D6E2] truncate">
-                      Mexico SA de CV
-                    </span>
-                    <span className="hidden sm:inline truncate">
-                      Schivo Manufacturing Mexico SA de CV
-                    </span>
+                  <p className="text-sm font-bold tracking-tight text-slate-900 dark:text-white leading-none">
+                    Schivo 360
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                    {pageMeta.section}
                   </p>
                 </div>
               </button>
+
+              <div className="hidden md:flex items-center gap-2 text-sm min-w-0">
+                <span className="font-semibold text-slate-900 dark:text-white truncate">
+                  {pageMeta.section}
+                </span>
+                <span className="text-slate-300 dark:text-slate-700">/</span>
+                <span className="text-slate-500 dark:text-slate-400 truncate text-[13px]">
+                  {pageMeta.detail}
+                </span>
+              </div>
             </div>
 
-            {/* Right: Mobile Plant Incident Button (Leaders Maquinado/Calidad only), Theme Toggle, Sync, Filters, Notifications, Logout */}
+            {/* Right: Utility Controls */}
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               {canReportPlantIncidents && (
                 <button
@@ -280,106 +334,102 @@ export const Layout: React.FC = () => {
                   onClick={() => navigate('/incidencias-planta')}
                   title="Reportar Problema de Planta"
                   aria-label="Reportar Problema de Planta"
-                  className="md:hidden h-10 px-2.5 rounded-xl bg-[#E05252] hover:bg-[#c83e3e] text-white font-black text-xs flex items-center justify-center gap-1.5 shadow-sm transition-colors cursor-pointer"
+                  className="md:hidden h-9 px-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                 >
                   <Siren className="w-4 h-4 shrink-0" />
-                  <span className="hidden xs:inline sm:inline">Planta</span>
+                  <span className="hidden sm:inline">Planta</span>
                 </button>
               )}
 
-              <button
-                type="button"
-                onClick={toggleTheme}
-                title={isDark ? 'Cambiar a Modo Claro Corporativo' : 'Cambiar a Modo Oscuro Turno Nocturno'}
-                aria-label="Cambiar tema claro/oscuro"
-                className="w-10 h-10 sm:w-12 sm:h-12 rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors cursor-pointer"
-              >
-                {isDark ? (
-                  <Sun className="w-5 h-5 text-[#F59E0B]" />
-                ) : (
-                  <Moon className="w-5 h-5 text-[#C2D6E2]" />
-                )}
-              </button>
-
+              {/* Sync Status Pill */}
               <button
                 type="button"
                 onClick={handleSyncButtonClick}
                 title={
-                  !isOnline
-                    ? 'Modo Offline — Toca para reconectar y sincronizar'
-                    : pendingSyncCount > 0
-                      ? `${pendingSyncCount} registro(s) pendientes — Toca para sincronizar`
-                      : 'Sincronizado — Toca para simular modo Offline'
+                  simulatedOffline
+                    ? 'Modo Offline simulado — Toca para reconectar y sincronizar'
+                    : !isBrowserOnline
+                      ? 'Sin conexión a internet — Se sincronizará automáticamente al recuperar red'
+                      : pendingSyncCount > 0
+                        ? `${pendingSyncCount} registro(s) pendientes — Toca para sincronizar`
+                        : 'Sincronizado — Toca para actualizar datos desde la nube'
                 }
                 aria-label="Sincronización"
-                className="relative h-10 sm:h-12 px-2.5 sm:px-3 rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                className="h-9 px-2.5 sm:px-3 rounded-lg border border-slate-200/90 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 flex items-center justify-center gap-2 text-xs font-medium transition-colors cursor-pointer"
               >
-                {!isOnline ? (
-                  <CloudOff className="w-5 h-5 text-[#F59E0B]" />
-                ) : (
-                  <RefreshCw
-                    className={`w-5 h-5 ${
-                      isSyncing
-                        ? 'animate-spin text-[#C2D6E2]'
-                        : pendingSyncCount > 0
-                          ? 'text-[#F59E0B]'
-                          : 'text-[#92C020]'
-                    }`}
-                  />
-                )}
                 <span
-                  className={`w-2.5 h-2.5 rounded-full ring-2 ring-[#0E2A47] dark:ring-[#091A2C] ${
-                    !isOnline || pendingSyncCount > 0 ? 'bg-[#F59E0B]' : 'bg-[#74B85B]'
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    !isOnline || pendingSyncCount > 0
+                      ? 'bg-amber-500'
+                      : 'bg-[#84B819]'
                   }`}
                 />
-                {pendingSyncCount > 0 && (
-                  <span className="hidden sm:inline text-xs font-extrabold text-[#F59E0B]">
-                    {pendingSyncCount}
-                  </span>
+                {!isOnline ? (
+                  <>
+                    <CloudOff className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                    <span className="hidden sm:inline">Offline</span>
+                  </>
+                ) : (
+                  <>
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 text-slate-500 dark:text-slate-400 ${
+                        isSyncing ? 'animate-spin' : ''
+                      }`}
+                    />
+                    <span className="hidden sm:inline">
+                      {pendingSyncCount > 0 ? `${pendingSyncCount} pend.` : 'En línea'}
+                    </span>
+                  </>
                 )}
               </button>
 
+              {/* Theme Toggle */}
               <button
                 type="button"
-                onClick={() => navigate(isSupervisor ? '/supervision' : '/tickets')}
-                title={isSupervisor ? 'Panel de Supervisión' : 'Filtros de Hallazgos'}
-                aria-label="Filtros"
-                className="w-11 h-11 rounded-xl bg-white/10 hover:bg-white/20 text-white hidden sm:flex items-center justify-center transition-colors cursor-pointer"
+                onClick={toggleTheme}
+                title={isDark ? 'Cambiar a Modo Claro' : 'Cambiar a Modo Oscuro'}
+                aria-label="Cambiar tema claro/oscuro"
+                className="w-9 h-9 rounded-lg border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center transition-colors cursor-pointer"
               >
-                <Filter className="w-5 h-5" />
+                {isDark ? (
+                  <Sun className="w-4 h-4 text-amber-400" />
+                ) : (
+                  <Moon className="w-4 h-4 text-slate-600" />
+                )}
               </button>
 
+              {/* Notifications Popover */}
               <div className="relative" ref={notifContainerRef}>
                 <button
                   type="button"
                   onClick={() => setShowNotifPopover((prev) => !prev)}
                   title="Notificaciones de Piso"
                   aria-label="Notificaciones"
-                  className="relative w-11 h-11 rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors cursor-pointer"
+                  className="relative w-9 h-9 rounded-lg border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center transition-colors cursor-pointer"
                 >
-                  <Bell className="w-5 h-5" />
+                  <Bell className="w-4 h-4" />
                   {totalAlertCount > 0 && (
-                    <span className="absolute -top-0.5 -right-0.5 min-w-5 h-5 px-1 rounded-full bg-[#E05252] text-white text-[10px] font-black flex items-center justify-center ring-2 ring-[#0E2A47]">
+                    <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-mono font-bold flex items-center justify-center ring-2 ring-white dark:ring-[#0B1220]">
                       {totalAlertCount}
                     </span>
                   )}
                 </button>
 
                 {showNotifPopover && (
-                  <div className="absolute right-0 mt-2 w-80 max-w-[90vw] rounded-2xl bg-white dark:bg-slate-900 text-[#0E2A47] dark:text-slate-100 border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden z-50">
-                    <div className="px-4 py-3 bg-[#C2D6E2] dark:bg-slate-800 flex items-center justify-between">
-                      <span className="text-xs font-extrabold uppercase tracking-wider text-[#0E2A47] dark:text-white">
+                  <div className="absolute right-0 mt-2 w-80 max-w-[90vw] rounded-xl bg-white dark:bg-[#0F1928] text-slate-900 dark:text-slate-100 border border-slate-200/90 dark:border-slate-800 shadow-xl overflow-hidden z-50">
+                    <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+                      <span className="text-xs font-semibold text-slate-900 dark:text-white">
                         Alertas Activas ({totalAlertCount})
                       </span>
                       <button
                         type="button"
                         onClick={() => setShowNotifPopover(false)}
-                        className="p-1 rounded-lg hover:bg-black/10 cursor-pointer"
+                        className="p-1 rounded-md text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                       >
                         <X className="w-4 h-4" />
                       </button>
                     </div>
-                    <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-72 overflow-y-auto">
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800/80 max-h-72 overflow-y-auto">
                       {openPlantIncidents.slice(0, 3).map((inc) => (
                         <button
                           key={inc.id}
@@ -388,34 +438,36 @@ export const Layout: React.FC = () => {
                             setShowNotifPopover(false);
                             navigate('/supervision?tab=incidencias');
                           }}
-                          className="w-full p-3.5 text-left bg-[#E05252]/6 hover:bg-[#E05252]/12 transition-colors cursor-pointer"
+                          className="w-full p-3.5 text-left hover:bg-rose-50/70 dark:hover:bg-rose-950/30 transition-colors cursor-pointer"
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="inline-flex items-center gap-1 font-mono text-xs font-extrabold text-[#E05252]">
+                            <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold text-rose-600 dark:text-rose-400">
                               <ShieldAlert className="w-3.5 h-3.5" />
                               PLANTA · {inc.department}
                             </span>
                             <span
-                              className={`px-2 py-0.5 rounded text-[10px] font-extrabold ${
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
                                 inc.severity === 'Critica'
-                                  ? 'bg-[#E05252] text-white'
+                                  ? 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'
                                   : inc.severity === 'Alta'
-                                    ? 'bg-[#F59E0B] text-[#0E2A47]'
-                                    : 'bg-[#2E75B6] text-white'
+                                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
+                                    : 'bg-sky-100 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300'
                               }`}
                             >
-                              {inc.severity === 'Critica' ? 'CRÍTICA' : inc.severity.toUpperCase()}
+                              {inc.severity === 'Critica' ? 'Crítica' : inc.severity}
                             </span>
                           </div>
-                          <p className="text-xs font-black mt-1 line-clamp-1">{inc.title}</p>
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-1">
+                          <p className="text-xs font-semibold text-slate-900 dark:text-white mt-1 line-clamp-1">
+                            {inc.title}
+                          </p>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-1 mt-0.5">
                             {inc.operationalImpact}
                           </p>
                         </button>
                       ))}
 
                       {openFindings.length === 0 && openPlantIncidents.length === 0 ? (
-                        <p className="p-4 text-xs text-slate-500 text-center">
+                        <p className="p-6 text-xs text-slate-500 dark:text-slate-400 text-center">
                           Sin alertas abiertas en este turno.
                         </p>
                       ) : (
@@ -427,26 +479,28 @@ export const Layout: React.FC = () => {
                               setShowNotifPopover(false);
                               navigate('/tickets');
                             }}
-                            className="w-full p-3.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+                            className="w-full p-3.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
                           >
                             <div className="flex items-center justify-between gap-2">
-                              <span className="font-mono text-xs font-extrabold text-[#2E75B6] dark:text-cyan-400">
+                              <span className="font-mono text-[11px] font-semibold text-[#0E2A47] dark:text-sky-400">
                                 {item.assetCode}
                               </span>
                               <span
-                                className={`px-2 py-0.5 rounded text-[10px] font-extrabold text-white ${
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
                                   item.severity === 'Critica'
-                                    ? 'bg-[#E05252]'
+                                    ? 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'
                                     : item.severity === 'Media'
-                                      ? 'bg-[#F59E0B]'
-                                      : 'bg-[#4F7CAC]'
+                                      ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
+                                      : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
                                 }`}
                               >
-                                {item.severity === 'Critica' ? 'CRÍTICA' : item.severity}
+                                {item.severity === 'Critica' ? 'Crítica' : item.severity}
                               </span>
                             </div>
-                            <p className="text-xs font-bold mt-1 line-clamp-1">{item.itemTitle}</p>
-                            <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-1">
+                            <p className="text-xs font-semibold text-slate-900 dark:text-white mt-1 line-clamp-1">
+                              {item.itemTitle}
+                            </p>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-1 mt-0.5">
                               {item.description}
                             </p>
                           </button>
@@ -459,7 +513,7 @@ export const Layout: React.FC = () => {
                         setShowNotifPopover(false);
                         navigate(isSupervisor ? '/supervision' : '/tickets');
                       }}
-                      className="w-full min-h-11 bg-[#ECEFF1] dark:bg-slate-800/80 text-xs font-extrabold text-[#2E75B6] dark:text-cyan-400 hover:underline cursor-pointer"
+                      className="w-full h-10 bg-slate-50 dark:bg-slate-900/70 border-t border-slate-100 dark:border-slate-800 text-xs font-semibold text-[#0E2A47] dark:text-sky-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                     >
                       {isSupervisor
                         ? 'Ir al Panel de Supervisión →'
@@ -469,16 +523,15 @@ export const Layout: React.FC = () => {
                 )}
               </div>
 
-              {/* Logout Button -> Closes session and returns to /login */}
+              {/* Mobile-only Logout (Desktop uses clean sidebar footer) */}
               <button
                 type="button"
                 onClick={handleLogout}
                 title={`Cerrar sesión (#${user?.employeeNumber ?? ''})`}
                 aria-label="Salir"
-                className="h-11 px-2.5 sm:px-3 rounded-xl bg-white/10 hover:bg-[#E05252] text-white flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                className="md:hidden w-9 h-9 rounded-lg border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 dark:hover:text-rose-400 text-slate-600 dark:text-slate-300 flex items-center justify-center transition-colors cursor-pointer"
               >
-                <LogOut className="w-5 h-5" />
-                <span className="hidden md:inline text-xs font-extrabold">Salir</span>
+                <LogOut className="w-4 h-4" />
               </button>
             </div>
           </div>
@@ -486,22 +539,26 @@ export const Layout: React.FC = () => {
 
         {/* Main Content */}
         <main
-          className={`flex-1 min-w-0 max-w-7xl w-full mx-auto px-3.5 sm:px-6 py-4 sm:py-6 ${
-            isAuditScreen ? 'pb-28 md:pb-10' : 'pb-24 md:pb-10'
+          className={`flex-1 min-w-0 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-7 ${
+            isAuditScreen ? 'pb-28 md:pb-12' : 'pb-24 md:pb-12'
           }`}
         >
           <Outlet />
         </main>
       </div>
 
-      {/* Fixed Mobile Bottom Navigation (< 768px; Tablets 768px+ use spacious left sidebar) */}
+      {/* Fixed Mobile Bottom Navigation (< 768px) */}
       <nav
         aria-label="Navegación móvil inferior"
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/98 dark:bg-slate-900/98 backdrop-blur border-t border-slate-200 dark:border-slate-800 px-1.5 pb-[env(safe-area-inset-bottom)] shadow-[0_-4px_16px_rgba(14,42,71,0.08)]"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-[#0B1220]/95 backdrop-blur-md border-t border-slate-200/90 dark:border-slate-800 px-2 pb-[env(safe-area-inset-bottom)]"
       >
         <div
           className={`grid gap-1 py-1.5 max-w-lg mx-auto ${
-            isSupervisor ? 'grid-cols-5' : 'grid-cols-3'
+            navItems.length === 5
+              ? 'grid-cols-5'
+              : navItems.length === 4
+                ? 'grid-cols-4'
+                : 'grid-cols-3'
           }`}
         >
           {navItems.map(({ to, label, icon: Icon, end }) => (
@@ -510,17 +567,17 @@ export const Layout: React.FC = () => {
               to={to}
               end={end}
               className={({ isActive }) =>
-                `relative flex flex-col items-center justify-center min-h-14 rounded-xl text-[11px] font-extrabold transition-colors ${
+                `relative flex flex-col items-center justify-center min-h-13 rounded-lg text-[11px] font-medium transition-colors ${
                   isActive
-                    ? 'bg-[#C2D6E2]/70 text-[#0E2A47] dark:bg-[#2E75B6]/25 dark:text-white'
-                    : 'text-slate-500 dark:text-slate-400 hover:text-[#0E2A47] dark:hover:text-slate-200'
+                    ? 'text-[#0E2A47] dark:text-white font-semibold bg-slate-100/90 dark:bg-slate-800/80'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`
               }
             >
-              <Icon className="w-5 h-5 mb-1" />
+              <Icon className="w-5 h-5 mb-0.5" />
               <span className="truncate max-w-full px-0.5">{label}</span>
               {to === '/tickets' && openFindingsCount > 0 && (
-                <span className="absolute top-1.5 right-2 min-w-5 h-5 px-1 rounded-full bg-[#E05252] text-white text-[10px] font-black flex items-center justify-center">
+                <span className="absolute top-1 right-2 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-mono font-bold flex items-center justify-center">
                   {openFindingsCount}
                 </span>
               )}

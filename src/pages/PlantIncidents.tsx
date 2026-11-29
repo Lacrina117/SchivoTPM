@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertOctagon,
@@ -61,15 +61,21 @@ export const PlantIncidents: React.FC = () => {
     offline: boolean;
   } | null>(null);
 
-  const currentShiftInfo = useMemo(() => getCurrentShiftBounds(), []);
+  const [clockTick, setClockTick] = useState(() => Math.floor(Date.now() / 30000));
+  useEffect(() => {
+    const id = window.setInterval(() => setClockTick(Math.floor(Date.now() / 30000)), 30000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const currentShiftInfo = useMemo(() => getCurrentShiftBounds(new Date(clockTick * 30000)), [clockTick]);
   const currentDateLabel = useMemo(() => {
-    return new Date().toLocaleString('es-MX', {
+    return new Date(clockTick * 30000).toLocaleString('es-MX', {
       day: '2-digit',
       month: 'short',
       hour: '2-digit',
       minute: '2-digit',
     });
-  }, []);
+  }, [clockTick]);
 
   // Extra defense-in-depth inside the page component
   if (!canReportPlantIncidents || !user) {
@@ -126,7 +132,7 @@ export const PlantIncidents: React.FC = () => {
       setCreatedNotice({
         id: res.incident.id,
         title: res.incident.title,
-        offline: !isOnline,
+        offline: !res.incident.synced,
       });
       setSelectedType(null);
       setChemicalStatus('agotado');
@@ -139,29 +145,29 @@ export const PlantIncidents: React.FC = () => {
   };
 
   return (
-    <div className="space-y-5 sm:space-y-6">
-      {/* Corporate Steel-Blue Sub-Header */}
-      <section className="-mx-3.5 sm:-mx-6 -mt-4 sm:-mt-6 px-4 sm:px-6 py-4 bg-[#C2D6E2] dark:bg-slate-800 border-b border-slate-300/80 dark:border-slate-700 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div>
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#E05252] text-white text-[11px] font-black uppercase tracking-wider mb-1.5">
+    <div className="space-y-6">
+      {/* Editorial Page Header */}
+      <section className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pb-5 border-b border-slate-200/80 dark:border-slate-800/80">
+        <div className="space-y-1">
+          <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400">
             <ShieldAlert className="w-3.5 h-3.5" />
-            Incidencias Generales de Planta · Acceso Líder {user.department}
-          </span>
-          <h1 className="text-xl sm:text-2xl font-black text-[#0E2A47] dark:text-white tracking-tight">
+            <span>Incidencias de Planta · Líder {user.department}</span>
+          </div>
+          <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-[-0.025em]">
             Reportar Problema de Planta
           </h1>
-          <p className="text-xs sm:text-sm font-bold text-[#0E2A47]/80 dark:text-slate-300">
-            Schivo Manufacturing Mexico SA de CV · Registro inmediato de afectaciones a productividad
+          <p className="text-xs sm:text-[13px] text-slate-500 dark:text-slate-400">
+            Registro inmediato de afectaciones a infraestructura, suministros y productividad.
           </p>
         </div>
 
         <button
           type="button"
           onClick={() => navigate('/supervision?tab=incidencias')}
-          className="min-h-11 px-4 rounded-xl bg-[#0E2A47] hover:bg-[#173d66] dark:bg-[#2E75B6] dark:hover:bg-[#235d94] text-white font-extrabold text-xs sm:text-sm inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+          className="h-9 px-4 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white font-semibold text-xs inline-flex items-center justify-center gap-2 cursor-pointer transition-colors self-start lg:self-auto"
         >
           <span>Ver Historial en Supervisión</span>
-          <ArrowRight className="w-4 h-4" />
+          <ArrowRight className="w-3.5 h-3.5" />
         </button>
       </section>
 

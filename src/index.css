@@ -1,12 +1,25 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-display: "Plus Jakarta Sans", "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
 @layer base {
   html,
   body {
-    font-family: "Plus Jakarta Sans", "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-family: var(--font-sans);
     -webkit-tap-highlight-color: transparent;
     overscroll-behavior-y: contain;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-display);
   }
 
   button,
@@ -18,14 +31,22 @@
   }
 
   html {
-    background-color: #ECEFF1;
-    color: #0E2A47;
+    background-color: #F5F7FA;
+    color: #0F172A;
   }
 
   html.dark {
-    background-color: #020617;
-    color: #f1f5f9;
+    background-color: #080E1A;
+    color: #F1F5F9;
   }
+}
+
+/* Precision architectural grid texture for brand surfaces */
+.bg-precision-grid {
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.045) 1px, transparent 1px);
+  background-size: 36px 36px;
 }
 
 /* Clean industrial scrollbars for light & dark themes */
@@ -37,10 +58,16 @@
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #94a3b8;
+  background: #CBD5E1;
   border-radius: 9999px;
 }
+::-webkit-scrollbar-thumb:hover {
+  background: #94A3B8;
+}
 html.dark ::-webkit-scrollbar-thumb {
+  background: #1E293B;
+}
+html.dark ::-webkit-scrollbar-thumb:hover {
   background: #334155;
 }
 
@@ -64,7 +91,7 @@ html.dark ::-webkit-scrollbar-thumb {
 @keyframes splashLogoIn {
   0% {
     opacity: 0;
-    transform: scale(0.86);
+    transform: scale(0.92);
   }
   100% {
     opacity: 1;
@@ -74,19 +101,19 @@ html.dark ::-webkit-scrollbar-thumb {
 
 @keyframes splashRingPulse {
   0% {
-    opacity: 0.55;
-    transform: scale(0.88);
+    opacity: 0.45;
+    transform: scale(0.9);
   }
   100% {
     opacity: 0;
-    transform: scale(1.28);
+    transform: scale(1.24);
   }
 }
 
 @keyframes splashSubtitleIn {
   0% {
     opacity: 0;
-    transform: translateY(6px);
+    transform: translateY(5px);
   }
   100% {
     opacity: 1;
@@ -104,21 +131,21 @@ html.dark ::-webkit-scrollbar-thumb {
 }
 
 .splash-logo-in {
-  animation: splashLogoIn 0.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: splashLogoIn 0.55s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .splash-ring-pulse {
-  animation: splashRingPulse 1.6s cubic-bezier(0.16, 1, 0.3, 1) 0.15s forwards;
+  animation: splashRingPulse 1.5s cubic-bezier(0.16, 1, 0.3, 1) 0.15s forwards;
 }
 
 .splash-subtitle-in {
   opacity: 0;
-  animation: splashSubtitleIn 0.5s cubic-bezier(0.16, 1, 0.3, 1) 0.25s forwards;
+  animation: splashSubtitleIn 0.45s cubic-bezier(0.16, 1, 0.3, 1) 0.2s forwards;
 }
 
 .splash-bar-fill {
   width: 0%;
-  animation: splashBarFill 2s cubic-bezier(0.22, 1, 0.36, 1) 0.12s forwards;
+  animation: splashBarFill 1.85s cubic-bezier(0.22, 1, 0.36, 1) 0.1s forwards;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -141,7 +168,7 @@ html.dark ::-webkit-scrollbar-thumb {
   width: 100% !important;
   height: 100% !important;
   object-fit: cover !important;
-  border-radius: 0.75rem;
+  border-radius: 0.625rem;
 }
 
 /* Dedicated print layout for Schivo Manufacturing QR Asset Labels */
@@ -157,6 +184,26 @@ html.dark ::-webkit-scrollbar-thumb {
 
   body * {
     visibility: hidden;
+  }
+
+  .qr-print-hide {
+    display: none !important;
+  }
+
+  .qr-modal-backdrop,
+  .qr-modal-shell,
+  .qr-modal-scroll {
+    position: static !important;
+    inset: auto !important;
+    max-width: none !important;
+    max-height: none !important;
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    border: none !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+    display: block !important;
   }
 
   #qr-label-print-area,
@@ -176,5 +223,21 @@ html.dark ::-webkit-scrollbar-thumb {
     box-shadow: none !important;
     border-radius: 0 !important;
     padding: 6mm !important;
+  }
+
+  #qr-label-print-area[data-batch="true"] {
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    display: grid !important;
+    grid-template-columns: repeat(2, 1fr) !important;
+    gap: 8mm !important;
+  }
+
+  #qr-label-print-area[data-batch="true"] > div {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    border: 1px solid #cbd5e1 !important;
   }
 }

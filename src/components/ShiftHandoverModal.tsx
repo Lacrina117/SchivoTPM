@@ -24,10 +24,16 @@ import {
 export const ShiftHandoverModal: React.FC = () => {
   const navigate = useNavigate();
   const { user, isSupervisor } = useAuth();
-  const { isReady, assets, auditRuns } = useGemba();
+  const { isReady, assets, auditRuns, templates } = useGemba();
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [showCompliantToast, setShowCompliantToast] = useState(false);
+  const [clockTick, setClockTick] = useState(() => Math.floor(Date.now() / 60000));
+
+  useEffect(() => {
+    const id = window.setInterval(() => setClockTick(Math.floor(Date.now() / 60000)), 60000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const handoverScope = useMemo(() => getUserHandoverScope(user), [user]);
 
@@ -38,8 +44,13 @@ export const ShiftHandoverModal: React.FC = () => {
 
   const report = useMemo(() => {
     if (!scopedData) return null;
-    return evaluatePreviousShiftHandover(scopedData.scopedAssets, scopedData.scopedRuns);
-  }, [scopedData]);
+    return evaluatePreviousShiftHandover(
+      scopedData.scopedAssets,
+      scopedData.scopedRuns,
+      new Date(clockTick * 60000),
+      templates
+    );
+  }, [scopedData, clockTick, templates]);
 
   // Register check-in scoped to the user's own (department, area)
   const nextShiftActive = useMemo(() => {
@@ -115,51 +126,51 @@ export const ShiftHandoverModal: React.FC = () => {
 
   return (
     <>
-      {/* 100% Compliant Discreet Green Toast (Supervisors/Admins only, bottom-right) */}
+      {/* 100% Compliant Discreet Green Toast */}
       {showCompliantToast && isSupervisor && (
-        <div className="fixed bottom-20 md:bottom-5 right-4 z-50 max-w-sm rounded-2xl bg-[#74B85B] text-white px-4 py-3 shadow-xl border border-white/25 flex items-center gap-3">
-          <CheckCircle2 className="w-6 h-6 shrink-0" />
-          <div className="text-xs sm:text-sm font-extrabold leading-snug">
+        <div className="fixed bottom-20 md:bottom-5 right-4 z-50 max-w-sm rounded-xl bg-emerald-600 text-white px-4 py-3 shadow-lg border border-emerald-500/50 flex items-center gap-3">
+          <CheckCircle2 className="w-5 h-5 shrink-0" />
+          <div className="text-xs sm:text-[13px] font-semibold leading-snug">
             Entrega de turno anterior ({scopeBadgeLabel}) completada al 100% (TPM y 5S)
           </div>
           <button
             type="button"
             onClick={() => setShowCompliantToast(false)}
-            className="p-1 rounded-lg bg-white/15 hover:bg-white/25 cursor-pointer shrink-0"
+            className="p-1 rounded-md bg-white/15 hover:bg-white/25 cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
       )}
 
-      {/* Critical Shift Handover Non-Compliance Modal (Triggered for ANY incoming-shift user) */}
+      {/* Critical Shift Handover Non-Compliance Modal */}
       {isModalOpen && report.omissions.length > 0 && (
         <div
           role="dialog"
           aria-modal="true"
           aria-labelledby="handover-alert-title"
-          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6"
+          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6"
         >
-          <div className="w-full max-w-2xl max-h-[90vh] rounded-2xl bg-white dark:bg-slate-900 border-2 border-[#E05252] shadow-2xl overflow-hidden flex flex-col">
-            {/* Red Alert Header (#E05252) */}
-            <div className="px-5 py-4 sm:px-6 sm:py-5 bg-[#E05252] text-white flex items-start gap-3.5 shrink-0">
-              <div className="w-12 h-12 rounded-2xl bg-white/20 flex items-center justify-center shrink-0">
-                <BellRing className="w-7 h-7 animate-bounce" />
+          <div className="w-full max-w-2xl max-h-[90vh] rounded-xl bg-white dark:bg-[#0F1928] border border-rose-300 dark:border-rose-500/40 shadow-2xl overflow-hidden flex flex-col">
+            {/* Red Alert Header */}
+            <div className="px-5 py-4 sm:px-6 bg-rose-600 text-white flex items-start gap-3.5 shrink-0">
+              <div className="w-10 h-10 rounded-lg bg-white/15 flex items-center justify-center shrink-0 mt-0.5">
+                <BellRing className="w-5 h-5" />
               </div>
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2 mb-1">
-                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white text-[#b91c1c] text-[11px] font-black uppercase tracking-wider">
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/15 text-white text-[11px] font-semibold">
                     <MapPin className="w-3 h-3" />
                     {scopeBadgeLabel}
                   </span>
                 </div>
                 <h2
                   id="handover-alert-title"
-                  className="text-base sm:text-lg font-black uppercase tracking-wide leading-tight"
+                  className="text-base sm:text-lg font-bold tracking-tight leading-snug"
                 >
-                  ALERTA DE ENTREGA DE TURNO — TPM NO REALIZADO
+                  Alerta de Entrega de Turno — TPM no realizado
                 </h2>
-                <p className="text-xs sm:text-sm text-white/95 font-semibold mt-1">
+                <p className="text-xs sm:text-[13px] text-white/90 mt-0.5">
                   Ingreso de <strong>{report.windowInfo.currentShift}</strong>: omisiones detectadas del{' '}
                   <strong>{report.windowInfo.previousShiftLabel}</strong> ({report.omissions.length} de{' '}
                   {report.totalAssetsEvaluated} máquina
@@ -169,32 +180,32 @@ export const ShiftHandoverModal: React.FC = () => {
             </div>
 
             {/* Scrollable List of Omitted Machines */}
-            <div className="p-4 sm:p-6 space-y-3 overflow-y-auto flex-1 bg-[#ECEFF1] dark:bg-slate-950">
+            <div className="p-4 sm:p-5 space-y-2.5 overflow-y-auto flex-1 bg-slate-50 dark:bg-slate-950/60">
               {report.omissions.map((item) => (
                 <div
                   key={item.assetId}
-                  className="rounded-xl bg-white dark:bg-slate-900 border border-[#E05252]/40 shadow-sm p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  className="rounded-lg bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                 >
-                  <div className="space-y-1.5 min-w-0">
+                  <div className="space-y-1 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-mono text-xs font-black text-[#2E75B6] dark:text-cyan-400">
+                      <span className="font-mono text-xs font-semibold text-[#0E2A47] dark:text-sky-400">
                         {item.assetCode}
                       </span>
-                      <span className="inline-flex items-center gap-1 text-xs font-bold text-slate-500 dark:text-slate-400">
-                        <MapPin className="w-3.5 h-3.5 text-[#2E75B6]" />
+                      <span className="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400">
+                        <MapPin className="w-3 h-3" />
                         {item.area}
                       </span>
                     </div>
 
-                    <h3 className="text-base sm:text-lg font-black text-[#0E2A47] dark:text-white leading-tight">
+                    <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white leading-tight">
                       {item.assetName}
                     </h3>
 
-                    <p className="text-xs sm:text-sm font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
-                      <UserCheck className="w-4 h-4 text-[#4F7CAC] shrink-0" />
+                    <p className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                      <UserCheck className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                       <span>
                         Responsable turno anterior:{' '}
-                        <strong className="text-[#0E2A47] dark:text-white">
+                        <strong className="font-semibold text-slate-900 dark:text-white">
                           {item.responsibleName}
                           {item.employeeNumber ? ` (#${item.employeeNumber})` : ''}
                         </strong>
@@ -202,16 +213,16 @@ export const ShiftHandoverModal: React.FC = () => {
                     </p>
                   </div>
 
-                  {/* Missing TPM / 5S Red Badges */}
+                  {/* Missing TPM / 5S Badges */}
                   <div className="flex flex-wrap sm:flex-col items-start sm:items-end gap-1.5 shrink-0">
                     {item.missingTpm && (
-                      <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#E05252] text-white text-xs font-black uppercase tracking-wide shadow-xs">
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-rose-600 text-white text-[11px] font-semibold">
                         <AlertTriangle className="w-3.5 h-3.5" />
                         Falta TPM
                       </span>
                     )}
                     {item.missing5s && (
-                      <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#E05252]/15 border border-[#E05252] text-[#b52b2b] dark:text-red-300 text-xs font-black uppercase tracking-wide">
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-rose-50 dark:bg-rose-500/15 border border-rose-200 dark:border-rose-500/30 text-rose-700 dark:text-rose-300 text-[11px] font-semibold">
                         <AlertTriangle className="w-3.5 h-3.5" />
                         Falta 5S
                       </span>
@@ -221,21 +232,21 @@ export const ShiftHandoverModal: React.FC = () => {
               ))}
             </div>
 
-            {/* Footer Tactile Action Buttons */}
-            <div className="p-4 sm:p-5 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-3 shrink-0">
+            {/* Footer Action Buttons */}
+            <div className="p-4 sm:p-5 bg-white dark:bg-[#0F1928] border-t border-slate-200/80 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-2.5 shrink-0">
               <button
                 type="button"
                 onClick={handlePrimaryAction}
-                className="min-h-14 px-5 rounded-xl bg-[#0E2A47] hover:bg-[#173d66] dark:bg-[#2E75B6] dark:hover:bg-[#235d94] text-white font-black text-sm sm:text-base flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                className="h-11 px-4 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
                 <span>{isSupervisor ? 'Ir al Panel de Supervisión' : 'Ir a Realizar TPM Ahora'}</span>
-                <ArrowRight className="w-5 h-5" />
+                <ArrowRight className="w-4 h-4" />
               </button>
 
               <button
                 type="button"
                 onClick={handleAcknowledgeAndClose}
-                className="min-h-14 px-5 rounded-xl bg-[#B0CAD8] hover:bg-[#9AB9CA] text-[#0E2A47] dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-white font-extrabold text-sm sm:text-base flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                className="h-11 px-4 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
                 <span>Enterado / Cerrar Alerta</span>
               </button>

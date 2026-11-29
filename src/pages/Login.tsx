@@ -2,12 +2,11 @@ import React, { useState } from 'react';
 import { Navigate, useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
-  Building2,
+  ArrowRight,
   Delete,
   Eye,
   EyeOff,
   HardHat,
-  KeyRound,
   Keyboard,
   Moon,
   Sun,
@@ -75,22 +74,80 @@ export const Login: React.FC = () => {
   const isComingSoonDept = !isOperationalDepartment(selectedDepartment);
 
   return (
-    <div className="min-h-screen bg-[#ECEFF1] dark:bg-slate-950 text-[#0E2A47] dark:text-slate-100 flex flex-col justify-between transition-colors">
-      {/* Top Corporate Bar */}
-      <header className="bg-[#0E2A47] dark:bg-[#091A2C] text-white border-b border-white/10 dark:border-slate-800 px-4 sm:px-6 py-3.5">
-        <div className="max-w-5xl mx-auto flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+    <div className="min-h-screen bg-[#F5F7FA] dark:bg-[#080E1A] text-slate-900 dark:text-slate-100 flex flex-col lg:flex-row transition-colors">
+      {/* Left Architectural Brand Column (Desktop) */}
+      <aside className="hidden lg:flex lg:w-[44%] xl:w-[46%] bg-[#091626] bg-precision-grid text-white flex-col justify-between p-10 xl:p-14 relative border-r border-white/[0.06]">
+        <div className="flex items-center gap-3">
+          <img
+            src="/icon-192.png"
+            alt="Schivo 360"
+            className="w-10 h-10 rounded-xl object-cover ring-1 ring-white/15"
+          />
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="text-base font-bold tracking-tight text-white">Schivo 360</span>
+              <span className="w-1.5 h-1.5 rounded-full bg-[#92C020]" />
+            </div>
+            <p className="text-xs text-slate-400">Schivo Manufacturing Mexico SA de CV</p>
+          </div>
+        </div>
+
+        <div className="max-w-md space-y-6">
+          <div className="inline-flex items-center gap-2 text-[11px] font-mono uppercase tracking-[0.14em] text-[#92C020]">
+            <span className="w-5 h-px bg-[#92C020]" />
+            <span>Sistema Operativo de Piso</span>
+          </div>
+
+          <h1 className="text-3xl xl:text-4xl font-bold tracking-[-0.03em] leading-[1.15] text-white">
+            Precisión operativa en cada turno y cada estación.
+          </h1>
+
+          <p className="text-sm leading-relaxed text-slate-400">
+            Gestión unificada de mantenimiento autónomo, auditorías en piso, tarjetas rojas y
+            trazabilidad de incidencias con soporte offline-first.
+          </p>
+
+          <div className="grid grid-cols-2 gap-3 pt-4 border-t border-white/[0.08]">
+            {[
+              { code: '01', label: 'TPM & 5S', desc: 'Checklist guiado por QR' },
+              { code: '02', label: 'Andon & Hallazgos', desc: 'Cierre Antes / Después' },
+              { code: '03', label: 'Entrega de Turno', desc: 'Control Día y Noche' },
+              { code: '04', label: 'Supervisión', desc: 'Métricas y reportes PDF' },
+            ].map((mod) => (
+              <div
+                key={mod.code}
+                className="rounded-lg bg-white/[0.03] border border-white/[0.07] p-3.5"
+              >
+                <span className="font-mono text-[11px] text-[#92C020]">{mod.code}</span>
+                <p className="text-[13px] font-semibold text-white mt-1">{mod.label}</p>
+                <p className="text-[11px] text-slate-400 mt-0.5">{mod.desc}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between text-[11px] text-slate-500">
+          <span>Planta México · Control de Acceso</span>
+          <span>Ing. Jesus Jimenez</span>
+        </div>
+      </aside>
+
+      {/* Right Authentication Workspace */}
+      <div className="flex-1 flex flex-col justify-between bg-white dark:bg-[#0B1220]">
+        {/* Slim Top Controls */}
+        <header className="px-5 sm:px-8 h-16 flex items-center justify-between lg:justify-end">
+          <div className="flex lg:hidden items-center gap-2.5">
             <img
               src="/icon-192.png"
               alt="Schivo 360"
-              className="w-11 h-11 rounded-xl object-cover shrink-0 shadow-sm ring-1 ring-white/15"
+              className="w-8 h-8 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-slate-700"
             />
             <div>
-              <p className="text-sm sm:text-base font-extrabold leading-tight">
-                Schivo Manufacturing Mexico SA de CV
+              <p className="text-sm font-bold text-slate-900 dark:text-white leading-none">
+                Schivo 360
               </p>
-              <p className="text-[11px] text-[#C2D6E2]">
-                Plataforma Industrial Multidepartamental · TPM · 5S · LPA · Andon
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                Schivo Manufacturing Mexico
               </p>
             </div>
           </div>
@@ -98,48 +155,31 @@ export const Login: React.FC = () => {
           <button
             type="button"
             onClick={toggleTheme}
-            title={
-              isDark ? 'Cambiar a Modo Claro Corporativo' : 'Cambiar a Modo Oscuro Turno Nocturno'
-            }
-            className="w-11 h-11 rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer transition-colors"
+            title={isDark ? 'Cambiar a Modo Claro' : 'Cambiar a Modo Oscuro'}
+            className="w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center cursor-pointer transition-colors"
           >
-            {isDark ? (
-              <Sun className="w-5 h-5 text-[#F59E0B]" />
-            ) : (
-              <Moon className="w-5 h-5 text-[#C2D6E2]" />
-            )}
+            {isDark ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
           </button>
-        </div>
-      </header>
+        </header>
 
-      {/* Centered Login Card */}
-      <main className="flex-1 flex items-center justify-center p-4 sm:p-6">
-        <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-lg overflow-hidden">
-          <div className="h-2 bg-[#92C020]" />
-
-          {/* Corporate Identity Header */}
-          <div className="px-6 pt-5 pb-4 bg-[#C2D6E2]/55 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700 text-center space-y-1.5">
-            <img
-              src="/icon-192.png"
-              alt="Schivo 360"
-              className="w-16 h-16 mx-auto rounded-2xl object-cover shadow-md ring-1 ring-[#0E2A47]/20"
-            />
-            <h1 className="text-base sm:text-lg font-black text-[#0E2A47] dark:text-white tracking-tight pt-1">
-              Schivo Manufacturing Mexico SA de CV
-            </h1>
-            <p className="text-[11px] font-bold text-[#0E2A47]/75 dark:text-slate-300">
-              Control de Acceso por Departamento · Autenticación Segura
-            </p>
-          </div>
-
-          <div className="p-5 sm:p-6 space-y-4">
-            {/* Department Selector */}
+        {/* Centered Focused Form */}
+        <main className="flex-1 flex items-center justify-center px-5 sm:px-8 py-6">
+          <div className="w-full max-w-[420px] space-y-6">
             <div className="space-y-1.5">
-              <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-200 flex items-center gap-1.5">
-                <Building2 className="w-3.5 h-3.5 text-[#2E75B6]" />
-                <span>Departamento</span>
+              <h2 className="text-2xl font-bold tracking-[-0.025em] text-slate-900 dark:text-white">
+                Iniciar sesión
+              </h2>
+              <p className="text-sm text-slate-500 dark:text-slate-400">
+                Selecciona tu departamento y perfil para acceder al piso de planta.
+              </p>
+            </div>
+
+            {/* Department Selector — Clean Compact Pills */}
+            <div className="space-y-2">
+              <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">
+                Departamento
               </label>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+              <div className="flex flex-wrap gap-1.5">
                 {DEPARTMENTS.map((dept) => {
                   const isActive = selectedDepartment === dept;
                   const operational = isOperationalDepartment(dept);
@@ -151,62 +191,61 @@ export const Login: React.FC = () => {
                         setSelectedDepartment(dept);
                         setErrorMsg(null);
                       }}
-                      className={`min-h-11 px-2.5 py-1.5 rounded-xl border-2 text-xs font-extrabold flex flex-col items-center justify-center gap-0.5 transition-all cursor-pointer ${
+                      className={`h-9 px-3 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
                         isActive
-                          ? 'bg-[#0E2A47] border-[#0E2A47] text-white shadow-xs dark:bg-[#2E75B6] dark:border-[#2E75B6]'
-                          : 'bg-[#ECEFF1] border-slate-200 text-[#0E2A47] hover:bg-[#C2D6E2]/70 dark:bg-slate-950 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+                          ? 'bg-[#0E2A47] border-[#0E2A47] text-white dark:bg-[#2E75B6] dark:border-[#2E75B6] font-semibold'
+                          : operational
+                            ? 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:border-slate-300 dark:hover:border-slate-700'
+                            : 'bg-slate-50 dark:bg-slate-900/50 border-slate-200/80 dark:border-slate-800/80 text-slate-400 dark:text-slate-500 hover:text-slate-600 dark:hover:text-slate-300'
                       }`}
                     >
-                      <span className="truncate max-w-full">{dept}</span>
                       <span
-                        className={`text-[9px] font-black uppercase px-1.5 py-0.2 rounded ${
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                           operational
-                            ? isActive
-                              ? 'bg-[#92C020] text-[#0E2A47]'
-                              : 'bg-[#74B85B]/20 text-[#2b6318] dark:text-[#98db7f]'
+                            ? 'bg-[#92C020]'
                             : isActive
-                              ? 'bg-white/20 text-[#C2D6E2]'
-                              : 'bg-slate-200 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                              ? 'bg-white/50'
+                              : 'bg-slate-300 dark:bg-slate-700'
                         }`}
-                      >
-                        {operational ? 'Activo' : 'Próximamente'}
-                      </span>
+                      />
+                      <span>{dept}</span>
                     </button>
                   );
                 })}
               </div>
               {isComingSoonDept && (
-                <p className="text-[11px] font-semibold text-[#2E75B6] dark:text-cyan-400">
-                  Módulo operativo en configuración. Admin Principal y líderes autorizados pueden ingresar para configurar personal.
+                <p className="text-xs text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 rounded-lg px-3 py-2">
+                  Módulo en configuración. Admin Principal y líderes autorizados pueden acceder para
+                  gestionar personal.
                 </p>
               )}
             </div>
 
-            {/* Two Giant Tactile Role Tabs */}
-            <div className="grid grid-cols-2 gap-2.5">
+            {/* Unified Segmented Role Control */}
+            <div className="p-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 grid grid-cols-2 gap-1">
               <button
                 type="button"
                 onClick={() => switchTab('maquinista')}
-                className={`min-h-13 px-3 rounded-xl border-2 font-extrabold text-xs sm:text-sm flex flex-col items-center justify-center gap-1 transition-all cursor-pointer ${
+                className={`h-10 px-3 rounded-lg text-xs sm:text-[13px] font-semibold flex items-center justify-center gap-2 transition-all cursor-pointer ${
                   activeTab === 'maquinista'
-                    ? 'bg-[#0E2A47] border-[#0E2A47] text-white shadow-sm dark:bg-[#2E75B6] dark:border-[#2E75B6]'
-                    : 'bg-[#B0CAD8]/55 border-slate-200 text-[#0E2A47] hover:bg-[#B0CAD8] dark:bg-slate-800 dark:border-slate-700 dark:text-slate-300'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                 }`}
               >
-                <HardHat className="w-5 h-5" />
-                <span>Operador / Maquinista</span>
+                <HardHat className="w-4 h-4 shrink-0" />
+                <span>Operador</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => switchTab('supervisor')}
-                className={`min-h-13 px-3 rounded-xl border-2 font-extrabold text-xs sm:text-sm flex flex-col items-center justify-center gap-1 transition-all cursor-pointer ${
+                className={`h-10 px-3 rounded-lg text-xs sm:text-[13px] font-semibold flex items-center justify-center gap-2 transition-all cursor-pointer ${
                   activeTab === 'supervisor'
-                    ? 'bg-[#0E2A47] border-[#0E2A47] text-white shadow-sm dark:bg-[#2E75B6] dark:border-[#2E75B6]'
-                    : 'bg-[#B0CAD8]/55 border-slate-200 text-[#0E2A47] hover:bg-[#B0CAD8] dark:bg-slate-800 dark:border-slate-700 dark:text-slate-300'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                 }`}
               >
-                <UserCheck className="w-5 h-5" />
+                <UserCheck className="w-4 h-4 shrink-0" />
                 <span>Supervisor / Líder</span>
               </button>
             </div>
@@ -217,15 +256,15 @@ export const Login: React.FC = () => {
                 <div className="flex items-center justify-between gap-2">
                   <label
                     htmlFor="emp-number-input"
-                    className="text-xs sm:text-sm font-extrabold text-[#0E2A47] dark:text-slate-200 block"
+                    className="text-xs font-semibold text-slate-700 dark:text-slate-300 block"
                   >
-                    Número de Empleado *
+                    Número de empleado
                   </label>
                   {activeTab === 'maquinista' && (
                     <button
                       type="button"
                       onClick={() => setShowKeypad((prev) => !prev)}
-                      className="text-[11px] font-extrabold text-[#2E75B6] dark:text-cyan-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                      className="text-xs font-medium text-[#0E2A47] dark:text-sky-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
                     >
                       <Keyboard className="w-3.5 h-3.5" />
                       <span>{showKeypad ? 'Ocultar teclado' : 'Teclado táctil'}</span>
@@ -243,16 +282,12 @@ export const Login: React.FC = () => {
                     setErrorMsg(null);
                     setEmployeeNumber(e.target.value);
                   }}
-                  placeholder={
-                    activeTab === 'maquinista'
-                      ? 'Ej. 1001, 1002, 1003'
-                      : 'Ej. 9001, 9002 o 0001 (Admin)'
-                  }
-                  className="w-full min-h-13 px-4 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border-2 border-slate-300 dark:border-slate-700 focus:border-[#2E75B6] text-base sm:text-lg font-mono font-extrabold text-[#0E2A47] dark:text-white placeholder:text-slate-400 outline-none"
+                  placeholder={activeTab === 'maquinista' ? 'Ej. 1001' : 'Ej. 9001'}
+                  className="w-full h-11 px-3.5 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] focus:ring-3 focus:ring-[#0E2A47]/10 dark:focus:ring-[#2E75B6]/20 text-sm font-mono font-semibold text-slate-900 dark:text-white placeholder:text-slate-400 outline-none transition-all"
                 />
 
                 {activeTab === 'maquinista' && showKeypad && (
-                  <div className="grid grid-cols-3 gap-2 pt-1">
+                  <div className="grid grid-cols-3 gap-1.5 pt-1.5">
                     {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((digit) => (
                       <button
                         key={digit}
@@ -261,7 +296,7 @@ export const Login: React.FC = () => {
                           setErrorMsg(null);
                           setEmployeeNumber((prev) => (prev.length < 10 ? prev + digit : prev));
                         }}
-                        className="min-h-12 rounded-xl bg-[#B0CAD8]/65 hover:bg-[#9AB9CA] active:scale-95 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-300/70 dark:border-slate-700 text-lg font-black text-[#0E2A47] dark:text-white transition-all cursor-pointer"
+                        className="h-11 rounded-lg bg-slate-100 hover:bg-slate-200 active:scale-[0.98] dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-base font-mono font-semibold text-slate-900 dark:text-white transition-all cursor-pointer"
                       >
                         {digit}
                       </button>
@@ -272,7 +307,7 @@ export const Login: React.FC = () => {
                         setErrorMsg(null);
                         setEmployeeNumber('');
                       }}
-                      className="min-h-12 rounded-xl bg-[#ECEFF1] hover:bg-slate-200 active:scale-95 dark:bg-slate-950 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 text-xs font-extrabold text-slate-600 dark:text-slate-300 transition-all cursor-pointer"
+                      className="h-11 rounded-lg bg-slate-50 hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-300 transition-all cursor-pointer"
                     >
                       Limpiar
                     </button>
@@ -282,7 +317,7 @@ export const Login: React.FC = () => {
                         setErrorMsg(null);
                         setEmployeeNumber((prev) => (prev.length < 10 ? prev + '0' : prev));
                       }}
-                      className="min-h-12 rounded-xl bg-[#B0CAD8]/65 hover:bg-[#9AB9CA] active:scale-95 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-300/70 dark:border-slate-700 text-lg font-black text-[#0E2A47] dark:text-white transition-all cursor-pointer"
+                      className="h-11 rounded-lg bg-slate-100 hover:bg-slate-200 active:scale-[0.98] dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-base font-mono font-semibold text-slate-900 dark:text-white transition-all cursor-pointer"
                     >
                       0
                     </button>
@@ -293,21 +328,21 @@ export const Login: React.FC = () => {
                         setEmployeeNumber((prev) => prev.slice(0, -1));
                       }}
                       aria-label="Borrar último dígito"
-                      className="min-h-12 rounded-xl bg-[#E05252]/15 hover:bg-[#E05252]/25 active:scale-95 border border-[#E05252]/40 text-[#b52b2b] dark:text-red-300 flex items-center justify-center transition-all cursor-pointer"
+                      className="h-11 rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 dark:hover:bg-rose-900/50 border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-300 flex items-center justify-center transition-all cursor-pointer"
                     >
-                      <Delete className="w-5 h-5" />
+                      <Delete className="w-4 h-4" />
                     </button>
                   </div>
                 )}
               </div>
 
-              {/* Mandatory Password for BOTH Operators and Supervisors/Leaders/Admin */}
+              {/* Password */}
               <div className="space-y-1.5">
                 <label
                   htmlFor="user-password-input"
-                  className="text-xs sm:text-sm font-extrabold text-[#0E2A47] dark:text-slate-200 block"
+                  className="text-xs font-semibold text-slate-700 dark:text-slate-300 block"
                 >
-                  Contraseña *
+                  Contraseña
                 </label>
                 <div className="relative">
                   <input
@@ -325,21 +360,21 @@ export const Login: React.FC = () => {
                         ? 'Ingresa tu contraseña de operador'
                         : 'Ingresa tu contraseña de acceso'
                     }
-                    className="w-full min-h-13 pl-4 pr-14 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border-2 border-slate-300 dark:border-slate-700 focus:border-[#2E75B6] text-base font-bold text-[#0E2A47] dark:text-white placeholder:text-slate-400 outline-none"
+                    className="w-full h-11 pl-3.5 pr-11 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] focus:ring-3 focus:ring-[#0E2A47]/10 dark:focus:ring-[#2E75B6]/20 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 outline-none transition-all"
                   />
                   <button
                     type="button"
                     onClick={() => setShowPassword((prev) => !prev)}
                     aria-label={showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 w-10 h-10 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 flex items-center justify-center cursor-pointer"
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 flex items-center justify-center cursor-pointer transition-colors"
                   >
-                    {showPassword ? <EyeOff className="w-5 h-5" /> : <Eye className="w-5 h-5" />}
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
               </div>
 
               {errorMsg && (
-                <div className="rounded-xl bg-[#E05252]/12 border border-[#E05252]/40 px-3.5 py-2.5 text-xs sm:text-sm font-bold text-[#b52b2b] dark:text-red-300 flex items-start gap-2">
+                <div className="rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/80 px-3.5 py-2.5 text-xs font-medium text-rose-700 dark:text-rose-300 flex items-start gap-2">
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                   <span>{errorMsg}</span>
                 </div>
@@ -348,9 +383,8 @@ export const Login: React.FC = () => {
               <button
                 type="submit"
                 disabled={isSubmitting}
-                className="w-full min-h-14 rounded-xl bg-[#2E75B6] hover:bg-[#235d94] disabled:opacity-60 text-white font-black text-base shadow-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                className="w-full h-11 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] disabled:opacity-50 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
-                <KeyRound className="w-5 h-5" />
                 <span>
                   {isSubmitting
                     ? 'Verificando acceso...'
@@ -358,15 +392,17 @@ export const Login: React.FC = () => {
                       ? `Ingresar a ${selectedDepartment}`
                       : `Acceder como Líder · ${selectedDepartment}`}
                 </span>
+                <ArrowRight className="w-4 h-4" />
               </button>
             </form>
           </div>
-        </div>
-      </main>
+        </main>
 
-      <footer className="py-3 text-center text-[11px] font-semibold text-slate-500 dark:text-slate-500">
-        Schivo 360 · Schivo Manufacturing Mexico SA de CV · Desarrollada por Ing. Jesus Jimenez
-      </footer>
+        <footer className="py-4 px-5 text-center text-[11px] text-slate-400 dark:text-slate-600 lg:hidden">
+          Schivo 360 · Schivo Manufacturing Mexico SA de CV · Ing. Jesus Jimenez
+        </footer>
+        <div className="hidden lg:block h-8" />
+      </div>
     </div>
   );
 };

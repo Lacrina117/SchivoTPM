@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertOctagon,
@@ -137,20 +137,27 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
     });
   }, [scopedIncidents, typeFilter, statusFilter, periodFilter]);
 
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const activeCount = scopedIncidents.filter((i) => i.status !== 'Resuelto').length;
   const criticalOpenCount = scopedIncidents.filter(
     (i) => i.status !== 'Resuelto' && i.severity === 'Critica'
   ).length;
   const resolvedInPeriodCount = filteredIncidents.filter((i) => i.status === 'Resuelto').length;
 
+  useEffect(() => {
+    if (activeCount === 0) return;
+    const id = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [activeCount]);
+
   const totalDowntimeSeconds = useMemo(() => {
     return filteredIncidents.reduce((acc, inc) => {
       if (inc.status === 'Resuelto') {
         return acc + (inc.durationSeconds ?? (inc.durationMinutes ?? 0) * 60);
       }
-      return acc + getIncidentElapsedSeconds(inc.createdAtIso);
+      return acc + getIncidentElapsedSeconds(inc.createdAtIso, nowTick);
     }, 0);
-  }, [filteredIncidents]);
+  }, [filteredIncidents, nowTick]);
 
   const handleSetInAttention = async (inc: PlantIncident) => {
     setIsProcessingId(inc.id);
@@ -192,14 +199,14 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
   return (
     <div className="space-y-5">
       {/* Header + Actions */}
-      <section className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+      <section className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div>
-          <h2 className="text-base sm:text-lg font-black text-[#0E2A47] dark:text-white flex items-center gap-2">
-            <ShieldAlert className="w-5 h-5 text-[#E05252]" />
+          <h2 className="text-[15px] sm:text-base font-bold text-slate-900 dark:text-white flex items-center gap-2 tracking-tight">
+            <ShieldAlert className="w-4 h-4 text-rose-600 dark:text-rose-400" />
             Incidencias Generales de Planta
           </h2>
-          <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-0.5">
-            Bitácora de eventos de infraestructura y suministros para respaldo de productividad (
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            Bitácora de infraestructura y suministros para respaldo de productividad (
             {isSuperAdmin ? `Vista: ${selectedDepartment}` : `Depto: ${user?.department ?? 'Maquinado'}`})
           </p>
         </div>
@@ -209,10 +216,10 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
             <button
               type="button"
               onClick={() => navigate('/incidencias-planta')}
-              className="min-h-11 px-4 rounded-xl bg-[#E05252] hover:bg-[#c83e3e] text-white font-black text-xs sm:text-sm inline-flex items-center gap-2 shadow-sm cursor-pointer transition-colors"
+              className="h-9 px-3.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer transition-colors"
             >
-              <Plus className="w-4 h-4" />
-              <span>Reportar Problema de Planta</span>
+              <Plus className="w-3.5 h-3.5" />
+              <span>Reportar Problema</span>
             </button>
           )}
 
@@ -220,92 +227,92 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
             type="button"
             disabled={filteredIncidents.length === 0}
             onClick={() => exportPlantIncidentsToCsv(filteredIncidents, periodFilter)}
-            className="min-h-11 px-4 rounded-xl bg-[#ECEFF1] hover:bg-[#C2D6E2]/70 dark:bg-slate-800 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 dark:border-slate-700 text-[#0E2A47] dark:text-emerald-300 font-extrabold text-xs sm:text-sm inline-flex items-center gap-2 cursor-pointer transition-colors"
+            className="h-9 px-3.5 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800/80 dark:hover:bg-slate-800 disabled:opacity-40 disabled:pointer-events-none border border-slate-200/90 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer transition-colors"
           >
-            <FileSpreadsheet className="w-4 h-4 text-[#74B85B]" />
+            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
             <span>Exportar CSV ({periodFilter})</span>
           </button>
         </div>
       </section>
 
       {/* KPI Summary Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 shadow-sm">
-          <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <div className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
             Incidencias Activas
           </p>
           <p
-            className={`text-2xl sm:text-3xl font-black mt-1 ${
-              activeCount > 0 ? 'text-[#E05252]' : 'text-[#74B85B]'
+            className={`text-2xl font-mono font-bold tabular-nums mt-1.5 ${
+              activeCount > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-white'
             }`}
           >
             {activeCount}
           </p>
-          <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mt-0.5">
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
             Abiertas o en atención
           </p>
         </div>
 
-        <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 shadow-sm">
-          <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+        <div className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
             Críticas Sin Resolver
           </p>
           <p
-            className={`text-2xl sm:text-3xl font-black mt-1 ${
-              criticalOpenCount > 0 ? 'text-[#E05252]' : 'text-[#0E2A47] dark:text-white'
+            className={`text-2xl font-mono font-bold tabular-nums mt-1.5 ${
+              criticalOpenCount > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-white'
             }`}
           >
             {criticalOpenCount}
           </p>
-          <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mt-0.5">
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
             Agua / Luz / Químico agotado
           </p>
         </div>
 
-        <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 shadow-sm">
-          <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+        <div className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
             Tiempo Afectación ({periodFilter})
           </p>
-          <p className="text-2xl sm:text-3xl font-black mt-1 text-[#2E75B6] dark:text-cyan-400">
+          <p className="text-2xl font-mono font-bold tabular-nums mt-1.5 text-slate-900 dark:text-white">
             {formatDurationHuman(totalDowntimeSeconds)}
           </p>
-          <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mt-0.5">
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
             Respaldo de productividad
           </p>
         </div>
 
-        <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 shadow-sm">
-          <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+        <div className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
             Resueltas ({periodFilter})
           </p>
-          <p className="text-2xl sm:text-3xl font-black mt-1 text-[#74B85B]">
+          <p className="text-2xl font-mono font-bold tabular-nums mt-1.5 text-emerald-600 dark:text-emerald-400">
             {resolvedInPeriodCount}
           </p>
-          <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mt-0.5">
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
             De {filteredIncidents.length} filtrada(s)
           </p>
         </div>
       </div>
 
       {/* Filters Bar */}
-      <section className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm p-4 space-y-3">
+      <section className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-            <Filter className="w-4 h-4 text-[#2E75B6]" />
-            Filtros de Historial de Incidencias
+          <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+            <Filter className="w-3.5 h-3.5 text-slate-400" />
+            Filtros de Historial
           </span>
 
           {/* Period Filter (Diario / Semanal / Mensual) */}
-          <div className="inline-flex rounded-xl bg-[#ECEFF1] dark:bg-slate-950 p-1 border border-slate-200 dark:border-slate-800">
+          <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-900 p-0.5 border border-slate-200/80 dark:border-slate-800">
             {(['Diario', 'Semanal', 'Mensual'] as IncidentPeriodFilter[]).map((p) => (
               <button
                 key={p}
                 type="button"
                 onClick={() => setPeriodFilter(p)}
-                className={`min-h-9 px-3 rounded-lg text-xs font-extrabold flex items-center gap-1.5 transition-colors cursor-pointer ${
+                className={`h-8 px-3 rounded-md text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer ${
                   periodFilter === p
-                    ? 'bg-[#0E2A47] dark:bg-[#2E75B6] text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-[#0E2A47] dark:hover:text-white'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
                 <CalendarDays className="w-3.5 h-3.5" />
@@ -317,14 +324,14 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
           {/* Type Filter */}
-          <div className="space-y-1.5 lg:col-span-5">
-            <label className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">
+          <div className="space-y-1 lg:col-span-5">
+            <label className="text-xs font-medium text-slate-500 dark:text-slate-400 block">
               Tipo de Incidencia
             </label>
             <select
               value={typeFilter}
               onChange={(e) => setTypeFilter(e.target.value as 'Todas' | PlantIncidentType)}
-              className="w-full h-11 px-3 py-2 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs sm:text-sm font-bold text-[#0E2A47] dark:text-white outline-none focus:border-[#2E75B6]"
+              className="w-full h-10 px-3 rounded-lg bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 text-xs sm:text-sm font-medium text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6]"
             >
               <option value="Todas">Todas las categorías</option>
               {PLANT_INCIDENT_CATEGORY_LIST.map((cat) => (
@@ -336,8 +343,8 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
           </div>
 
           {/* Status Filter */}
-          <div className="space-y-1.5 lg:col-span-7">
-            <label className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">
+          <div className="space-y-1 lg:col-span-7">
+            <label className="text-xs font-medium text-slate-500 dark:text-slate-400 block">
               Estado de Atención
             </label>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
@@ -353,10 +360,10 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
                   key={opt.value}
                   type="button"
                   onClick={() => setStatusFilter(opt.value)}
-                  className={`min-h-11 px-2.5 rounded-xl text-xs font-extrabold border whitespace-nowrap transition-colors cursor-pointer ${
+                  className={`h-10 px-2.5 rounded-lg text-xs font-semibold border whitespace-nowrap transition-colors cursor-pointer ${
                     statusFilter === opt.value
-                      ? 'bg-[#2E75B6] border-[#2E75B6] text-white'
-                      : 'bg-[#ECEFF1] dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-[#0E2A47] dark:text-slate-300 hover:bg-[#C2D6E2]/50'
+                      ? 'bg-[#0E2A47] border-[#0E2A47] text-white dark:bg-[#2E75B6] dark:border-[#2E75B6]'
+                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
                   }`}
                 >
                   {opt.label}
@@ -369,9 +376,9 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
 
       {/* Incidents List */}
       {filteredIncidents.length === 0 ? (
-        <section className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-8 text-center space-y-2 shadow-sm">
-          <CheckCircle2 className="w-10 h-10 mx-auto text-[#74B85B]" />
-          <p className="text-sm sm:text-base font-black text-[#0E2A47] dark:text-white">
+        <section className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 p-9 text-center space-y-2">
+          <CheckCircle2 className="w-8 h-8 mx-auto text-emerald-500 stroke-[1.75]" />
+          <p className="text-sm font-bold text-slate-900 dark:text-white">
             Sin incidencias registradas con los filtros actuales
           </p>
           <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
@@ -621,34 +628,34 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
       {/* Resolve Plant Incident Modal */}
       {closingIncident && (
         <div
-          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
           onClick={() => setClosingIncident(null)}
         >
           <div
-            className="max-w-lg w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden"
+            className="max-w-lg w-full rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800 shadow-2xl overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-4 bg-[#0E2A47] dark:bg-[#091A2C] text-white flex items-center justify-between gap-2">
+            <div className="px-5 py-4 bg-[#091626] text-white flex items-center justify-between gap-2">
               <div>
-                <h3 className="text-base font-black">Cerrar Incidencia de Planta</h3>
-                <p className="text-xs text-[#C2D6E2]">
-                  {closingIncident.id} · {closingIncident.title}
+                <h3 className="text-sm sm:text-base font-bold tracking-tight">Cerrar Incidencia de Planta</h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  <span className="font-mono">{closingIncident.id}</span> · {closingIncident.title}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setClosingIncident(null)}
-                className="w-9 h-9 rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+                className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer transition-colors"
               >
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4" />
               </button>
             </div>
 
             <form onSubmit={handleConfirmResolve} className="p-5 space-y-4">
-              <div className="rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3.5 flex items-center justify-between gap-3">
+              <div className="rounded-lg bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 p-3.5 flex items-center justify-between gap-3">
                 <div>
-                  <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                    Duración de Afectación a Registrar
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Duración de afectación a registrar
                   </p>
                   <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
                     Inicio: {formatDateTimeShort(closingIncident.createdAtIso, closingIncident.createdAt)}
@@ -661,14 +668,14 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
               </div>
 
               {closingIncident.type === 'apagon_luz' && (
-                <div className="rounded-xl bg-[#F59E0B]/15 border border-[#F59E0B]/40 px-3.5 py-2.5 text-xs font-bold text-[#92400e] dark:text-amber-200">
+                <div className="rounded-lg bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 px-3.5 py-2.5 text-xs font-medium text-amber-800 dark:text-amber-200">
                   Recuerda: tras restablecer energía, las máquinas CNC requieren de 1 a 2 horas de
                   warm-up antes de recuperar productividad nominal.
                 </div>
               )}
 
               <div className="space-y-1.5">
-                <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-200">
+                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">
                   Acción realizada / Nota de cierre (Opcional)
                 </label>
                 <textarea
@@ -676,7 +683,7 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
                   value={resolutionNotes}
                   onChange={(e) => setResolutionNotes(e.target.value)}
                   placeholder="Ej. Suministro restablecido, cisterna llena, tanque de gas cambiado o químico surtido..."
-                  className="w-full p-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none focus:border-[#2E75B6]"
+                  className="w-full p-3 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6] resize-none"
                 />
               </div>
 
@@ -684,14 +691,14 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => setClosingIncident(null)}
-                  className="min-h-12 px-4 rounded-xl bg-[#ECEFF1] dark:bg-slate-800 text-[#0E2A47] dark:text-slate-200 font-extrabold text-sm cursor-pointer"
+                  className="h-10 px-4 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-sm cursor-pointer transition-colors"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
                   disabled={isProcessingId === closingIncident.id}
-                  className="flex-1 min-h-12 rounded-xl bg-[#74B85B] hover:bg-[#5ea145] disabled:opacity-60 text-white font-black text-sm cursor-pointer"
+                  className="flex-1 h-10 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] disabled:opacity-50 text-white font-semibold text-sm cursor-pointer transition-colors"
                 >
                   {isProcessingId === closingIncident.id
                     ? 'Guardando cierre...'
@@ -706,23 +713,23 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
       {/* Photo Lightbox */}
       {lightboxImage && (
         <div
-          className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-4"
           onClick={() => setLightboxImage(null)}
         >
           <div
-            className="max-w-2xl w-full rounded-2xl bg-white dark:bg-slate-900 overflow-hidden shadow-2xl border border-slate-700"
+            className="max-w-2xl w-full rounded-xl bg-white dark:bg-[#0F1928] overflow-hidden shadow-2xl border border-slate-200/20 dark:border-slate-800"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-4 py-3 bg-[#0E2A47] text-white flex items-center justify-between gap-2">
-              <span className="text-xs sm:text-sm font-extrabold truncate">
+            <div className="px-4 py-3 bg-[#091626] text-white flex items-center justify-between gap-2">
+              <span className="text-xs sm:text-sm font-semibold truncate">
                 {lightboxImage.title}
               </span>
               <button
                 type="button"
                 onClick={() => setLightboxImage(null)}
-                className="w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+                className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
               >
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4" />
               </button>
             </div>
             <img

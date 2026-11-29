@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Html5Qrcode } from 'html5-qrcode';
 import {
@@ -20,6 +20,7 @@ import {
   QrCode,
   RefreshCw,
   Save,
+  Search,
   Trash2,
   UserPlus,
   Users,
@@ -54,8 +55,8 @@ export const Admin: React.FC = () => {
   const { user: currentUser, isSuperAdmin, activeDepartment } = useAuth();
   const {
     profiles,
-    assets,
-    templates,
+    assets: allAssets,
+    templates: allTemplates,
     refreshFromCloud,
     updateAssetStatus,
     addAsset,
@@ -70,10 +71,35 @@ export const Admin: React.FC = () => {
 
   const [activeTab, setActiveTab] = useState<AdminTab>('personnel');
   const [qrModalAsset, setQrModalAsset] = useState<Asset | null>(null);
+  const [qrBatchAssets, setQrBatchAssets] = useState<Asset[] | null>(null);
   const [globalNotice, setGlobalNotice] = useState<string | null>(null);
+  const [personnelSearch, setPersonnelSearch] = useState('');
+  const [personnelShiftFilter, setPersonnelShiftFilter] = useState<'Todos' | ShiftName>('Todos');
 
   // --- PERSONNEL / MACHINIST CREATION STATE ---
   const lockedDept: Department = currentUser?.department ?? 'Maquinado';
+
+  // Scope machines & dedicated machine templates to the supervisor's own department (Admin Principal sees all)
+  const assets = useMemo(
+    () =>
+      isSuperAdmin
+        ? allAssets
+        : allAssets.filter((a) => (a.department ?? 'Maquinado') === lockedDept),
+    [allAssets, isSuperAdmin, lockedDept]
+  );
+
+  const templates = useMemo(() => {
+    if (isSuperAdmin) return allTemplates;
+    const deptAssetIds = new Set(assets.map((a) => `machine-tpl-${a.id}`));
+    return allTemplates.filter(
+      (t) => !t.id.startsWith('machine-tpl-') || deptAssetIds.has(t.id)
+    );
+  }, [allTemplates, isSuperAdmin, assets]);
+
+  const closeQrModal = useCallback(() => {
+    setQrModalAsset(null);
+    setQrBatchAssets(null);
+  }, []);
   const [empRole, setEmpRole] = useState<UserRole>('maquinista');
   const [empDepartment, setEmpDepartment] = useState<Department>(
     isSuperAdmin ? activeDepartment : lockedDept
@@ -98,6 +124,9 @@ export const Admin: React.FC = () => {
   const [assetName, setAssetName] = useState('');
   const [assetModel, setAssetModel] = useState('');
   const [assetArea, setAssetArea] = useState<PlantArea>('GROB 350');
+  const [assetDepartment, setAssetDepartment] = useState<Department>(
+    isSuperAdmin ? activeDepartment : lockedDept
+  );
   const [assetFormError, setAssetFormError] = useState<string | null>(null);
   const [isSavingAsset, setIsSavingAsset] = useState(false);
   const [isRefreshingProfiles, setIsRefreshingProfiles] = useState(false);
@@ -117,6 +146,7 @@ export const Admin: React.FC = () => {
 
   // --- GENERAL TEMPLATE EDITOR STATE ---
   const [editingTemplate, setEditingTemplate] = useState<AuditTemplate | null>(null);
+  const [isSavingTemplate, setIsSavingTemplate] = useState(false);
 
   const openMachineStepEditor = useCallback(
     (asset: Asset) => {
@@ -169,20 +199,23 @@ export const Admin: React.FC = () => {
     }
 
     let cancelled = false;
+    let handled = false;
     const startScan = async () => {
       setAdminQrError(null);
       if (!navigator.mediaDevices?.getUserMedia) {
         setAdminQrError('Cámara no disponible en este dispositivo. Agrega o elige la máquina manualmente.');
         return;
       }
+      let scanner: Html5Qrcode | null = null;
       try {
-        const scanner = new Html5Qrcode(ADMIN_QR_READER_ID, { verbose: false });
+        scanner = new Html5Qrcode(ADMIN_QR_READER_ID, { verbose: false });
         adminScannerRef.current = scanner;
         await scanner.start(
           { facingMode: 'environment' },
           { fps: 10, qrbox: { width: 220, height: 220 } },
           (decoded) => {
-            if (cancelled) return;
+            if (cancelled || handled) return;
+            handled = true;
             const clean = decoded
               .trim()
               .replace(/^gf:\/\//i, '')
@@ -217,8 +250,14 @@ export const Admin: React.FC = () => {
           } catch {
             // Ignore race cleanup
           }
+          if (adminScannerRef.current === scanner) {
+            adminScannerRef.current = null;
+          }
         }
       } catch (err) {
+        if (adminScannerRef.current === scanner) {
+          adminScannerRef.current = null;
+        }
         if (!cancelled) {
           setAdminQrError(
             err instanceof Error ? err.message : 'No se pudo iniciar la cámara trasera.'
@@ -303,23 +342,26 @@ export const Admin: React.FC = () => {
       setAssetFormError('El código (ej. GROB-01) y nombre de la máquina son obligatorios.');
       return;
     }
-    if (assets.some((a) => a.code.toUpperCase() === cleanCode)) {
-      setAssetFormError(`Ya existe una máquina con el código ${cleanCode}.`);
-      return;
-    }
 
     setAssetFormError(null);
     setIsSavingAsset(true);
     try {
-      const created = await addAsset({
+      const res = await addAsset({
         code: cleanCode,
         name: assetName,
         model: assetModel || 'Equipo CNC',
         area: assetArea,
+        department: isSuperAdmin ? assetDepartment : lockedDept,
         operator: 'Por asignar',
         defaultTemplateId: '',
       });
 
+      if (!res.ok || !res.asset) {
+        setAssetFormError(res.error ?? 'No se pudo registrar la máquina.');
+        return;
+      }
+
+      const created = res.asset;
       setAssetCode('');
       setAssetName('');
       setAssetModel('');
@@ -380,11 +422,24 @@ export const Admin: React.FC = () => {
 
   const handleSaveMachineSteps = async () => {
     if (!configuringAsset || machineItemsDraft.length === 0) return;
+    if (machineItemsDraft.some((it) => !it.title.trim())) {
+      setGlobalNotice('Todos los puntos TPM / 5S deben tener un título antes de guardar.');
+      return;
+    }
     setIsSavingMachineSteps(true);
     try {
-      await saveMachineChecklist(configuringAsset.id, machineItemsDraft);
+      const cleanedItems = machineItemsDraft.map((it) => ({
+        ...it,
+        title: it.title.trim(),
+        question: it.question.trim() || `¿Se revisó "${it.title.trim()}" y cumple con el estándar establecido?`,
+      }));
+      const saved = await saveMachineChecklist(configuringAsset.id, cleanedItems);
+      if (!saved) {
+        setGlobalNotice('No se pudieron guardar los puntos en Supabase. Verifica tu conexión.');
+        return;
+      }
       setGlobalNotice(
-        `Se guardaron ${machineItemsDraft.length} punto(s) de TPM / 5S para ${configuringAsset.name} (${configuringAsset.code}). Ya están activos para los maquinistas.`
+        `Se guardaron ${cleanedItems.length} punto(s) de TPM / 5S para ${configuringAsset.name} (${configuringAsset.code}). Ya están activos para los maquinistas.`
       );
       setConfiguringAsset(null);
     } finally {
@@ -419,72 +474,106 @@ export const Admin: React.FC = () => {
   const visibleProfiles = isSuperAdmin
     ? profiles
     : profiles.filter((p) => (p.department ?? 'Maquinado') === lockedDept);
+  const filteredProfiles = visibleProfiles.filter((emp) => {
+    const q = personnelSearch.trim().toLowerCase();
+    const okShift = personnelShiftFilter === 'Todos' || emp.shift === personnelShiftFilter;
+    const okQuery =
+      !q ||
+      emp.name.toLowerCase().includes(q) ||
+      emp.employeeNumber.toLowerCase().includes(q) ||
+      (emp.area ?? '').toLowerCase().includes(q) ||
+      (emp.department ?? '').toLowerCase().includes(q);
+    return okShift && okQuery;
+  });
   const machinistsCount = visibleProfiles.filter((p) => p.role === 'maquinista').length;
   const supervisorsCount = visibleProfiles.filter((p) => p.role !== 'maquinista').length;
 
   return (
     <div className="space-y-6">
-      {/* Steel-Blue Corporate Sub-Header */}
-      <section className="-mx-3.5 sm:-mx-6 -mt-4 sm:-mt-6 px-4 sm:px-6 py-4 bg-[#C2D6E2] dark:bg-slate-800 border-b border-slate-300/80 dark:border-slate-700">
-        <h1 className="text-xl sm:text-2xl font-black text-[#0E2A47] dark:text-white tracking-tight">
-          Administración Exclusiva de Líderes &amp; Supervisores
+      {/* Editorial Page Header */}
+      <section className="pb-5 border-b border-slate-200/80 dark:border-slate-800/80">
+        <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-[-0.025em]">
+          Administración de Planta
         </h1>
-        <p className="text-xs sm:text-sm font-bold text-[#0E2A47]/80 dark:text-slate-300 mt-0.5">
-          Schivo Manufacturing Mexico SA de CV · Alta de maquinistas, configuración de TPM por máquina (ej. GROB 1) y etiquetas QR.
+        <p className="text-xs sm:text-[13px] text-slate-500 dark:text-slate-400 mt-1">
+          Alta de personal, configuración de TPM por máquina (ej. GROB 1) y generación de etiquetas QR.
         </p>
       </section>
 
       {globalNotice && (
-        <div className="rounded-xl bg-[#74B85B]/15 border border-[#74B85B] px-4 py-3 text-sm font-bold text-[#2b6318] dark:text-[#98db7f] flex items-center justify-between gap-2">
+        <div className="rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/30 px-4 py-3 text-xs sm:text-sm font-medium text-emerald-800 dark:text-emerald-300 flex items-center justify-between gap-2">
           <span className="flex items-center gap-2">
-            <Check className="w-5 h-5 text-[#74B85B] shrink-0" />
+            <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
             {globalNotice}
           </span>
-          <button type="button" onClick={() => setGlobalNotice(null)} className="cursor-pointer">
+          <button
+            type="button"
+            onClick={() => setGlobalNotice(null)}
+            className="p-1 rounded hover:bg-emerald-100 dark:hover:bg-emerald-500/20 cursor-pointer"
+          >
             <X className="w-4 h-4" />
           </button>
         </div>
       )}
 
-      {/* 3 Admin Navigation Tabs */}
-      <div className="grid grid-cols-3 gap-2 max-w-2xl">
+      {/* Clean Horizontal Underline Tabs */}
+      <div className="border-b border-slate-200 dark:border-slate-800 grid grid-cols-3 sm:flex sm:items-center gap-0.5 sm:gap-1 max-w-full">
         <button
           type="button"
           onClick={() => setActiveTab('personnel')}
-          className={`min-h-12 px-3 rounded-xl font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 border cursor-pointer transition-colors ${
+          className={`relative h-11 px-1.5 sm:px-4 text-[11.5px] sm:text-[13.5px] font-semibold inline-flex items-center justify-center sm:justify-start gap-1 sm:gap-2 whitespace-nowrap cursor-pointer transition-colors ${
             activeTab === 'personnel'
-              ? 'bg-[#2E75B6] border-[#2E75B6] text-white shadow-sm'
-              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-[#0E2A47] dark:text-slate-400 hover:bg-[#C2D6E2]/60'
+              ? 'text-[#0E2A47] dark:text-white'
+              : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
           }`}
         >
-          <Users className="w-4 h-4" />
-          <span>Personal ({visibleProfiles.length})</span>
+          <Users className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 hidden min-[380px]:inline-block" />
+          <span>Personal</span>
+          <span className="font-mono text-[10.5px] sm:text-[11px] px-1 sm:px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
+            {visibleProfiles.length}
+          </span>
+          {activeTab === 'personnel' && (
+            <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[#0E2A47] dark:bg-[#92C020] rounded-full" />
+          )}
         </button>
 
         <button
           type="button"
           onClick={() => setActiveTab('assets')}
-          className={`min-h-12 px-3 rounded-xl font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 border cursor-pointer transition-colors ${
+          className={`relative h-11 px-1.5 sm:px-4 text-[11.5px] sm:text-[13.5px] font-semibold inline-flex items-center justify-center sm:justify-start gap-1 sm:gap-2 whitespace-nowrap cursor-pointer transition-colors ${
             activeTab === 'assets'
-              ? 'bg-[#2E75B6] border-[#2E75B6] text-white shadow-sm'
-              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-[#0E2A47] dark:text-slate-400 hover:bg-[#C2D6E2]/60'
+              ? 'text-[#0E2A47] dark:text-white'
+              : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
           }`}
         >
-          <Cpu className="w-4 h-4" />
-          <span>Máquinas &amp; TPM ({assets.length})</span>
+          <Cpu className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 hidden min-[380px]:inline-block" />
+          <span className="sm:hidden">Máquinas</span>
+          <span className="hidden sm:inline">Máquinas &amp; TPM</span>
+          <span className="font-mono text-[10.5px] sm:text-[11px] px-1 sm:px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
+            {assets.length}
+          </span>
+          {activeTab === 'assets' && (
+            <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[#0E2A47] dark:bg-[#92C020] rounded-full" />
+          )}
         </button>
 
         <button
           type="button"
           onClick={() => setActiveTab('templates')}
-          className={`min-h-12 px-3 rounded-xl font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 border cursor-pointer transition-colors ${
+          className={`relative h-11 px-1.5 sm:px-4 text-[11.5px] sm:text-[13.5px] font-semibold inline-flex items-center justify-center sm:justify-start gap-1 sm:gap-2 whitespace-nowrap cursor-pointer transition-colors ${
             activeTab === 'templates'
-              ? 'bg-[#2E75B6] border-[#2E75B6] text-white shadow-sm'
-              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-[#0E2A47] dark:text-slate-400 hover:bg-[#C2D6E2]/60'
+              ? 'text-[#0E2A47] dark:text-white'
+              : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
           }`}
         >
-          <ClipboardList className="w-4 h-4" />
-          <span>Plantillas ({templates.length})</span>
+          <ClipboardList className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 hidden min-[380px]:inline-block" />
+          <span>Plantillas</span>
+          <span className="font-mono text-[10.5px] sm:text-[11px] px-1 sm:px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
+            {templates.length}
+          </span>
+          {activeTab === 'templates' && (
+            <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[#0E2A47] dark:bg-[#92C020] rounded-full" />
+          )}
         </button>
       </div>
 
@@ -496,29 +585,27 @@ export const Admin: React.FC = () => {
           {/* Create Machinist / Supervisor Form */}
           <form
             onSubmit={handleCreateEmployee}
-            className="lg:col-span-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden h-fit"
+            className="lg:col-span-5 rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-5 space-y-4 h-fit"
           >
-            <div className="h-1.5 bg-[#92C020]" />
-            <div className="p-5 space-y-4">
-              <div className="flex items-center gap-2.5">
-                <div className="w-10 h-10 rounded-xl bg-[#C2D6E2] dark:bg-slate-800 text-[#0E2A47] dark:text-cyan-400 flex items-center justify-center">
-                  <UserPlus className="w-5 h-5" />
-                </div>
-                <div>
-                  <h2 className="text-base sm:text-lg font-extrabold text-[#0E2A47] dark:text-white">
-                    Dar de Alta Personal
-                  </h2>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Contraseña obligatoria para todo el personal
-                  </p>
-                </div>
+            <div className="flex items-center gap-3 pb-3.5 border-b border-slate-100 dark:border-slate-800/80">
+              <div className="w-9 h-9 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0">
+                <UserPlus className="w-4 h-4" />
               </div>
+              <div>
+                <h2 className="text-[15px] font-bold text-slate-900 dark:text-white tracking-tight">
+                  Dar de Alta Personal
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Contraseña obligatoria para todo el personal
+                </p>
+              </div>
+            </div>
 
               {/* Role & Department (super_admin vs locked department leader) */}
               {isSuperAdmin ? (
-                <div className="space-y-2.5">
+                <div className="space-y-3">
                   <div className="space-y-1">
-                    <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+                    <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                       Departamento *
                     </label>
                     <select
@@ -532,7 +619,7 @@ export const Admin: React.FC = () => {
                           setEmpArea('');
                         }
                       }}
-                      className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm font-bold text-[#0E2A47] dark:text-white outline-none"
+                      className="w-full h-10 px-3 rounded-lg bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6]"
                     >
                       {DEPARTMENTS.map((dept) => (
                         <option key={dept} value={dept}>
@@ -542,36 +629,36 @@ export const Admin: React.FC = () => {
                     </select>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="p-1 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 grid grid-cols-2 gap-1">
                     <button
                       type="button"
                       onClick={() => setEmpRole('maquinista')}
-                      className={`min-h-12 rounded-xl border-2 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                      className={`h-9 rounded-md text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
                         empRole === 'maquinista'
-                          ? 'bg-[#0E2A47] border-[#0E2A47] text-white dark:bg-[#2E75B6] dark:border-[#2E75B6]'
-                          : 'bg-[#ECEFF1] dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-[#0E2A47] dark:text-slate-400'
+                          ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                          : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                       }`}
                     >
-                      <HardHat className="w-4 h-4" />
-                      <span>Operador / Maquinista</span>
+                      <HardHat className="w-3.5 h-3.5" />
+                      <span>Operador</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setEmpRole('supervisor')}
-                      className={`min-h-12 rounded-xl border-2 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                      className={`h-9 rounded-md text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
                         empRole === 'supervisor'
-                          ? 'bg-[#0E2A47] border-[#0E2A47] text-white dark:bg-[#2E75B6] dark:border-[#2E75B6]'
-                          : 'bg-[#ECEFF1] dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-[#0E2A47] dark:text-slate-400'
+                          ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                          : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                       }`}
                     >
-                      <Users className="w-4 h-4" />
+                      <Users className="w-3.5 h-3.5" />
                       <span>Supervisor / Líder</span>
                     </button>
                   </div>
                 </div>
               ) : (
-                <div className="rounded-xl bg-[#C2D6E2]/45 dark:bg-slate-800/80 border border-[#2E75B6]/30 px-3.5 py-2.5 flex items-center gap-2 text-xs font-extrabold text-[#0E2A47] dark:text-slate-200">
-                  <Lock className="w-4 h-4 text-[#2E75B6] shrink-0" />
+                <div className="rounded-lg bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 px-3.5 py-2.5 flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+                  <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                   <span>
                     Candado de área: solo personal operativo para <strong>{lockedDept}</strong>
                   </span>
@@ -580,7 +667,7 @@ export const Admin: React.FC = () => {
 
               <div className="space-y-3">
                 <div className="space-y-1">
-                  <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Número de Empleado *
                   </label>
                   <input
@@ -590,12 +677,12 @@ export const Admin: React.FC = () => {
                     value={empNumber}
                     onChange={(e) => setEmpNumber(e.target.value)}
                     placeholder="Ej. 1045"
-                    className="w-full min-h-12 px-3.5 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-[#2E75B6] text-sm font-mono font-bold text-[#0E2A47] dark:text-white outline-none"
+                    className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/80 border border-slate-300 dark:border-slate-700 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] text-sm font-mono font-semibold text-slate-900 dark:text-white outline-none"
                   />
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Nombre Completo *
                   </label>
                   <input
@@ -604,27 +691,27 @@ export const Admin: React.FC = () => {
                     value={empName}
                     onChange={(e) => setEmpName(e.target.value)}
                     placeholder="Ej. Juan Carlos Pérez"
-                    className="w-full min-h-12 px-3.5 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-[#2E75B6] text-sm text-[#0E2A47] dark:text-white outline-none"
+                    className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/80 border border-slate-300 dark:border-slate-700 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] text-sm text-slate-900 dark:text-white outline-none"
                   />
                 </div>
 
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="space-y-1">
-                    <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+                    <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                       Turno
                     </label>
                     <select
                       value={empShift}
                       onChange={(e) => setEmpShift(e.target.value as ShiftName)}
-                      className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none"
+                      className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/80 border border-slate-300 dark:border-slate-700 text-xs sm:text-sm text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6]"
                     >
-                      <option value="Turno Día">Turno Día (7:00 AM - 7:00 PM)</option>
-                      <option value="Turno Noche">Turno Noche (7:00 PM - 7:00 AM)</option>
+                      <option value="Turno Día">Turno Día (7AM–7PM)</option>
+                      <option value="Turno Noche">Turno Noche (7PM–7AM)</option>
                     </select>
                   </div>
 
                   <div className="space-y-1">
-                    <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+                    <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                       {(isSuperAdmin ? empDepartment : lockedDept) === 'Maquinado'
                         ? 'Área CNC'
                         : 'Área / Celda (Opcional)'}
@@ -633,10 +720,10 @@ export const Admin: React.FC = () => {
                       <select
                         value={empArea}
                         onChange={(e) => setEmpArea(e.target.value as PlantArea)}
-                        className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none"
+                        className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/80 border border-slate-300 dark:border-slate-700 text-xs sm:text-sm text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6]"
                       >
                         {(isSuperAdmin ? empRole : 'maquinista') !== 'maquinista' && (
-                          <option value="">Todas las áreas de Maquinado</option>
+                          <option value="">Todas las áreas</option>
                         )}
                         {PLANT_AREAS.map((area) => (
                           <option key={area} value={area}>
@@ -649,15 +736,15 @@ export const Admin: React.FC = () => {
                         type="text"
                         value={empArea}
                         onChange={(e) => setEmpArea(e.target.value)}
-                        placeholder="Ej. CMM, Inspección Final, Línea 1..."
-                        className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none focus:border-[#2E75B6]"
+                        placeholder="Ej. CMM, Inspección Final..."
+                        className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/80 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6]"
                       />
                     )}
                   </div>
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Contraseña de Acceso *
                   </label>
                   <div className="relative">
@@ -667,14 +754,14 @@ export const Admin: React.FC = () => {
                       minLength={4}
                       value={empPassword}
                       onChange={(e) => setEmpPassword(e.target.value)}
-                      placeholder="Mínimo 4 caracteres (obligatoria)"
-                      className="w-full min-h-12 pl-3.5 pr-12 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-[#2E75B6] text-sm font-bold text-[#0E2A47] dark:text-white outline-none"
+                      placeholder="Mínimo 4 caracteres"
+                      className="w-full h-10 pl-3 pr-10 rounded-lg bg-white dark:bg-slate-900/80 border border-slate-300 dark:border-slate-700 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] text-sm text-slate-900 dark:text-white outline-none"
                     />
                     <button
                       type="button"
                       onClick={() => setShowEmpPassword((prev) => !prev)}
                       aria-label={showEmpPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}
-                      className="absolute right-1.5 top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 flex items-center justify-center cursor-pointer"
+                      className="absolute right-1 top-1/2 -translate-y-1/2 w-8 h-8 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 flex items-center justify-center cursor-pointer"
                     >
                       {showEmpPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     </button>
@@ -683,7 +770,7 @@ export const Admin: React.FC = () => {
               </div>
 
               {empError && (
-                <p className="text-xs font-bold text-[#b52b2b] dark:text-red-300 bg-[#E05252]/15 border border-[#E05252]/40 rounded-lg px-3 py-2">
+                <p className="text-xs font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 rounded-lg px-3 py-2">
                   {empError}
                 </p>
               )}
@@ -691,9 +778,9 @@ export const Admin: React.FC = () => {
               <button
                 type="submit"
                 disabled={isSavingEmp}
-                className="w-full min-h-14 rounded-xl bg-[#74B85B] hover:bg-[#62a14c] disabled:opacity-60 text-white font-black text-sm sm:text-base flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                className="w-full h-11 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] disabled:opacity-50 text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors"
               >
-                <UserPlus className="w-5 h-5" />
+                <UserPlus className="w-4 h-4" />
                 <span>
                   {isSavingEmp
                     ? 'Guardando en Supabase...'
@@ -702,19 +789,16 @@ export const Admin: React.FC = () => {
                       : 'Crear Supervisor / Líder'}
                 </span>
               </button>
-            </div>
           </form>
 
           {/* Registered Personnel Directory */}
-          <div className="lg:col-span-7 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
-            <div className="h-1.5 bg-[#2E75B6]" />
-            <div className="p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="lg:col-span-7 rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3.5 border-b border-slate-100 dark:border-slate-800/80">
                 <div>
-                  <h2 className="text-base sm:text-lg font-extrabold text-[#0E2A47] dark:text-white">
+                  <h2 className="text-[15px] font-bold text-slate-900 dark:text-white tracking-tight">
                     Personal Registrado en Planta
                   </h2>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                     {machinistsCount} maquinista(s) · {supervisorsCount} supervisor(es) / líder(es)
                   </p>
                 </div>
@@ -730,7 +814,7 @@ export const Admin: React.FC = () => {
                       setIsRefreshingProfiles(false);
                     }
                   }}
-                  className="min-h-10 px-3 rounded-xl bg-[#ECEFF1] hover:bg-[#C2D6E2] dark:bg-slate-800 dark:hover:bg-slate-700 disabled:opacity-60 text-[#0E2A47] dark:text-slate-200 text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+                  className="h-8 px-3 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 disabled:opacity-50 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingProfiles ? 'animate-spin' : ''}`} />
                   <span>{isRefreshingProfiles ? 'Actualizando...' : 'Actualizar'}</span>
@@ -742,8 +826,44 @@ export const Admin: React.FC = () => {
                   Aún no hay personal registrado. Da de alta a tus operadores en el formulario.
                 </p>
               ) : (
-                <div className="space-y-2.5 max-h-[520px] overflow-y-auto pr-1">
-                  {visibleProfiles.map((emp) => {
+                <>
+                  {/* Fast Search & Shift Filter Bar */}
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <div className="relative flex-1">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={personnelSearch}
+                        onChange={(e) => setPersonnelSearch(e.target.value)}
+                        placeholder="Buscar por nombre, # empleado o área..."
+                        className="w-full h-9 pl-9 pr-3 rounded-lg bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] text-xs sm:text-[13px] text-slate-900 dark:text-white placeholder:text-slate-400 outline-none transition-colors"
+                      />
+                    </div>
+                    <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-0.5 self-start sm:self-auto">
+                      {(['Todos', 'Turno Día', 'Turno Noche'] as const).map((sh) => (
+                        <button
+                          key={sh}
+                          type="button"
+                          onClick={() => setPersonnelShiftFilter(sh)}
+                          className={`h-8 px-2.5 rounded-md text-xs font-semibold whitespace-nowrap transition-all cursor-pointer ${
+                            personnelShiftFilter === sh
+                              ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                              : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          {sh === 'Todos' ? 'Todos' : sh === 'Turno Día' ? 'Día' : 'Noche'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {filteredProfiles.length === 0 ? (
+                    <p className="text-xs sm:text-sm text-slate-500 py-8 text-center">
+                      Ningún usuario coincide con el filtro actual.
+                    </p>
+                  ) : (
+                <div className="divide-y divide-slate-100 dark:divide-slate-800/80 max-h-[480px] overflow-y-auto -mx-5 px-5">
+                  {filteredProfiles.map((emp) => {
                     const isSelf = emp.employeeNumber === currentUser?.employeeNumber;
                     const canManage =
                       !isSelf &&
@@ -753,20 +873,30 @@ export const Admin: React.FC = () => {
                     return (
                       <div
                         key={emp.employeeNumber}
-                        className="rounded-xl bg-[#ECEFF1]/70 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3.5 flex items-center justify-between gap-3"
+                        className="py-3.5 flex items-center justify-between gap-3"
                       >
                         <div className="min-w-0">
                           <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-mono text-xs font-black text-[#2E75B6] dark:text-cyan-400">
+                            <span className="font-mono text-xs font-semibold text-slate-500 dark:text-slate-400">
                               #{emp.employeeNumber}
                             </span>
+                            <span className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                              {emp.name}
+                            </span>
+                            {isSelf && (
+                              <span className="text-[11px] font-medium text-slate-400">
+                                (Tú)
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 flex-wrap mt-1">
                             <span
-                              className={`px-2 py-0.5 rounded text-[10px] font-black uppercase ${
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium border ${
                                 emp.role === 'super_admin'
-                                  ? 'bg-[#F59E0B] text-[#0E2A47]'
+                                  ? 'bg-amber-50 dark:bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-200/80 dark:border-amber-500/25'
                                   : emp.role === 'maquinista'
-                                    ? 'bg-[#92C020] text-[#0E2A47]'
-                                    : 'bg-[#0E2A47] text-white dark:bg-[#2E75B6]'
+                                    ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-200/80 dark:border-emerald-500/25'
+                                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200/80 dark:border-slate-700'
                               }`}
                             >
                               {emp.role === 'super_admin'
@@ -775,23 +905,15 @@ export const Admin: React.FC = () => {
                                   ? 'Operador'
                                   : 'Supervisor / Líder'}
                             </span>
-                            <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px] font-extrabold text-[#0E2A47] dark:text-slate-300">
+                            <span className="text-xs text-slate-500 dark:text-slate-400">
                               {emp.department ?? 'Maquinado'}
-                            </span>
-                            <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                              {emp.shift}
+                              {emp.area ? ` · ${emp.area}` : ''} · {emp.shift}
                             </span>
                           </div>
-                          <p className="text-sm font-extrabold text-[#0E2A47] dark:text-white mt-0.5 truncate">
-                            {emp.name} {isSelf && '(Sesión actual)'}
-                          </p>
-                          {emp.area && (
-                            <p className="text-xs text-slate-500 dark:text-slate-400">{emp.area}</p>
-                          )}
                         </div>
 
                         {canManage && (
-                          <div className="flex items-center gap-1.5 shrink-0">
+                          <div className="flex items-center gap-1 shrink-0">
                             <button
                               type="button"
                               onClick={() => {
@@ -801,23 +923,30 @@ export const Admin: React.FC = () => {
                                 setResetPwdError(null);
                               }}
                               title="Restablecer Contraseña"
-                              className="w-10 h-10 rounded-xl bg-[#2E75B6]/12 hover:bg-[#2E75B6] text-[#2E75B6] hover:text-white border border-[#2E75B6]/30 flex items-center justify-center transition-colors cursor-pointer"
+                              className="w-8 h-8 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 hover:text-[#0E2A47] dark:text-slate-400 dark:hover:text-sky-400 flex items-center justify-center transition-colors cursor-pointer"
                             >
                               <KeyRound className="w-4 h-4" />
                             </button>
                             <button
                               type="button"
-                              onClick={() => {
+                              onClick={async () => {
                                 if (
                                   window.confirm(
                                     `¿Eliminar al usuario #${emp.employeeNumber} (${emp.name})?`
                                   )
                                 ) {
-                                  void deleteEmployeeProfile(emp.employeeNumber);
+                                  const res = await deleteEmployeeProfile(emp.employeeNumber);
+                                  if (!res.ok) {
+                                    setGlobalNotice(
+                                      res.error ?? `No se pudo eliminar a #${emp.employeeNumber}.`
+                                    );
+                                  } else {
+                                    setGlobalNotice(`Usuario #${emp.employeeNumber} eliminado.`);
+                                  }
                                 }
                               }}
                               title="Eliminar usuario"
-                              className="w-10 h-10 rounded-xl bg-[#E05252]/12 hover:bg-[#E05252] text-[#E05252] hover:text-white border border-[#E05252]/30 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+                              className="w-8 h-8 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-500/15 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
                             >
                               <Trash2 className="w-4 h-4" />
                             </button>
@@ -827,6 +956,8 @@ export const Admin: React.FC = () => {
                     );
                   })}
                 </div>
+                  )}
+                </>
               )}
 
               {resetTarget && (
@@ -835,22 +966,22 @@ export const Admin: React.FC = () => {
                   onClick={() => setResetTarget(null)}
                 >
                   <div
-                    className="max-w-md w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 overflow-hidden shadow-2xl"
+                    className="max-w-md w-full rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800 overflow-hidden shadow-2xl"
                     onClick={(e) => e.stopPropagation()}
                   >
-                    <div className="px-5 py-4 bg-[#0E2A47] dark:bg-[#091A2C] text-white flex items-center justify-between gap-2">
+                    <div className="px-5 py-4 bg-[#091626] text-white flex items-center justify-between gap-2">
                       <div>
-                        <p className="text-[11px] font-black uppercase tracking-wider text-[#92C020]">
+                        <p className="font-mono text-[11px] text-[#92C020]">
                           #{resetTarget.employeeNumber} · {resetTarget.name}
                         </p>
-                        <h3 className="text-base font-extrabold">Restablecer Contraseña</h3>
+                        <h3 className="text-base font-bold tracking-tight">Restablecer Contraseña</h3>
                       </div>
                       <button
                         type="button"
                         onClick={() => setResetTarget(null)}
-                        className="w-10 h-10 rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+                        className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer transition-colors"
                       >
-                        <X className="w-5 h-5" />
+                        <X className="w-4 h-4" />
                       </button>
                     </div>
                     <form onSubmit={handleResetPassword} className="p-5 space-y-4">
@@ -866,25 +997,25 @@ export const Admin: React.FC = () => {
                             setResetPwdValue(e.target.value);
                           }}
                           placeholder="Nueva contraseña (mín. 4 caracteres)"
-                          className="w-full min-h-12 pl-4 pr-12 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border-2 border-slate-300 dark:border-slate-700 focus:border-[#2E75B6] text-sm font-bold text-[#0E2A47] dark:text-white outline-none"
+                          className="w-full h-11 pl-3.5 pr-11 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] text-sm text-slate-900 dark:text-white outline-none"
                         />
                         <button
                           type="button"
                           onClick={() => setShowResetPwd((prev) => !prev)}
-                          className="absolute right-1.5 top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 flex items-center justify-center cursor-pointer"
+                          className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 flex items-center justify-center cursor-pointer"
                         >
                           {showResetPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                         </button>
                       </div>
                       {resetPwdError && (
-                        <p className="text-xs font-bold text-[#b52b2b] dark:text-red-300 bg-[#E05252]/15 border border-[#E05252]/40 rounded-lg px-3 py-2">
+                        <p className="text-xs font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 rounded-lg px-3 py-2">
                           {resetPwdError}
                         </p>
                       )}
                       <button
                         type="submit"
                         disabled={isResettingPwd}
-                        className="w-full min-h-12 rounded-xl bg-[#2E75B6] hover:bg-[#235d94] disabled:opacity-60 text-white font-black text-sm cursor-pointer"
+                        className="w-full h-10 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] disabled:opacity-50 text-white font-semibold text-sm cursor-pointer transition-colors"
                       >
                         {isResettingPwd ? 'Guardando...' : 'Guardar Nueva Contraseña'}
                       </button>
@@ -892,7 +1023,6 @@ export const Admin: React.FC = () => {
                   </div>
                 </div>
               )}
-            </div>
           </div>
         </div>
       )}
@@ -901,28 +1031,39 @@ export const Admin: React.FC = () => {
       {/* TAB 2: MACHINES & PER-MACHINE TPM / 5S CONFIGURATOR (GROB 1, etc.)    */}
       {/* ===================================================================== */}
       {activeTab === 'assets' && (
-        <div className="space-y-4">
+        <div className="space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <p className="text-sm font-medium text-slate-600 dark:text-slate-400">
-              Escanea el QR de una máquina o agrégala manualmente para definir sus puntos exactos de TPM / 5S.
+            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+              Registra tus equipos o escanea su QR para definir sus puntos exactos de TPM / 5S e imprimir etiquetas.
             </p>
             <div className="flex flex-wrap gap-2">
+              {assets.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setQrBatchAssets(assets)}
+                  className="h-9 px-3.5 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200/90 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Printer className="w-4 h-4" />
+                  <span>Imprimir QR por Lote ({assets.length})</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setShowAdminQrModal(true)}
-                className="min-h-12 px-4 rounded-xl bg-[#92C020] hover:brightness-95 text-[#0E2A47] font-black text-sm flex items-center justify-center gap-2 cursor-pointer"
+                className="h-9 px-3.5 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200/90 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
               >
-                <Camera className="w-5 h-5" />
+                <Camera className="w-4 h-4" />
                 <span>Escanear QR Máquina</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setShowNewAssetForm((prev) => !prev)}
-                className="min-h-12 px-4 rounded-xl bg-[#0E2A47] hover:bg-[#173d66] dark:bg-[#2E75B6] dark:hover:bg-[#235d94] text-white font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer"
+                className="h-9 px-4 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
               >
-                {showNewAssetForm ? <X className="w-5 h-5" /> : <Plus className="w-5 h-5" />}
-                <span>{showNewAssetForm ? 'Cancelar' : 'Agregar Máquina Manual'}</span>
+                {showNewAssetForm ? <X className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
+                <span>{showNewAssetForm ? 'Cancelar' : 'Agregar Máquina'}</span>
               </button>
             </div>
           </div>
@@ -931,16 +1072,16 @@ export const Admin: React.FC = () => {
           {showNewAssetForm && (
             <form
               onSubmit={handleCreateAsset}
-              className="rounded-xl bg-white dark:bg-slate-900 border-2 border-[#2E75B6] shadow-sm p-5 space-y-4"
+              className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-5 space-y-4"
             >
-              <h2 className="text-lg font-extrabold text-[#0E2A47] dark:text-white flex items-center gap-2">
-                <QrCode className="w-5 h-5 text-[#2E75B6]" />
+              <h2 className="text-[15px] font-bold text-slate-900 dark:text-white flex items-center gap-2 tracking-tight">
+                <QrCode className="w-4 h-4 text-[#0E2A47] dark:text-sky-400" />
                 Dar de Alta Máquina (ej. GROB 1)
               </h2>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-                <div className="space-y-1.5">
-                  <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="space-y-1">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Código QR Único * (ej. GROB-01)
                   </label>
                   <input
@@ -949,12 +1090,12 @@ export const Admin: React.FC = () => {
                     value={assetCode}
                     onChange={(e) => setAssetCode(e.target.value)}
                     placeholder="GROB-01"
-                    className="w-full min-h-12 px-3.5 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-[#2E75B6] text-sm font-mono uppercase text-[#0E2A47] dark:text-white outline-none"
+                    className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] text-sm font-mono uppercase text-slate-900 dark:text-white outline-none"
                   />
                 </div>
 
-                <div className="space-y-1.5">
-                  <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+                <div className="space-y-1">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Nombre de Máquina *
                   </label>
                   <input
@@ -963,12 +1104,12 @@ export const Admin: React.FC = () => {
                     value={assetName}
                     onChange={(e) => setAssetName(e.target.value)}
                     placeholder="GROB 1"
-                    className="w-full min-h-12 px-3.5 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-[#2E75B6] text-sm text-[#0E2A47] dark:text-white outline-none"
+                    className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] text-sm text-slate-900 dark:text-white outline-none"
                   />
                 </div>
 
-                <div className="space-y-1.5">
-                  <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+                <div className="space-y-1">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Modelo / Descripción
                   </label>
                   <input
@@ -976,18 +1117,18 @@ export const Admin: React.FC = () => {
                     value={assetModel}
                     onChange={(e) => setAssetModel(e.target.value)}
                     placeholder="Centro Maquinado 5 Ejes"
-                    className="w-full min-h-12 px-3.5 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-[#2E75B6] text-sm text-[#0E2A47] dark:text-white outline-none"
+                    className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] text-sm text-slate-900 dark:text-white outline-none"
                   />
                 </div>
 
-                <div className="space-y-1.5">
-                  <label className="text-xs font-extrabold text-[#0E2A47] dark:text-slate-300">
+                <div className="space-y-1">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Área de Planta
                   </label>
                   <select
                     value={assetArea}
                     onChange={(e) => setAssetArea(e.target.value as PlantArea)}
-                    className="w-full min-h-12 px-3.5 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none"
+                    className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6]"
                   >
                     {PLANT_AREAS.map((area) => (
                       <option key={area} value={area}>
@@ -996,10 +1137,29 @@ export const Admin: React.FC = () => {
                     ))}
                   </select>
                 </div>
+
+                {isSuperAdmin && (
+                  <div className="space-y-1">
+                    <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                      Departamento
+                    </label>
+                    <select
+                      value={assetDepartment}
+                      onChange={(e) => setAssetDepartment(e.target.value as Department)}
+                      className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6]"
+                    >
+                      {DEPARTMENTS.map((dept) => (
+                        <option key={dept} value={dept}>
+                          {dept}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
 
               {assetFormError && (
-                <p className="text-xs font-bold text-[#b52b2b] dark:text-red-300 bg-[#E05252]/15 border border-[#E05252]/40 rounded-lg px-3 py-2">
+                <p className="text-xs font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 rounded-lg px-3 py-2">
                   {assetFormError}
                 </p>
               )}
@@ -1008,7 +1168,7 @@ export const Admin: React.FC = () => {
                 <button
                   type="submit"
                   disabled={isSavingAsset}
-                  className="min-h-12 px-6 rounded-xl bg-[#74B85B] hover:bg-[#62a14c] disabled:opacity-60 text-white font-extrabold text-sm flex items-center gap-2 cursor-pointer"
+                  className="h-10 px-5 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] disabled:opacity-50 text-white font-semibold text-xs sm:text-sm flex items-center gap-2 cursor-pointer transition-colors"
                 >
                   <Save className="w-4 h-4" />
                   <span>
@@ -1023,33 +1183,32 @@ export const Admin: React.FC = () => {
 
           {/* PER-MACHINE TPM / 5S STEP BUILDER PANEL */}
           {configuringAsset && (
-            <div className="rounded-xl bg-white dark:bg-slate-900 border-2 border-[#92C020] shadow-md overflow-hidden">
-              <div className="px-5 py-4 bg-[#0E2A47] dark:bg-[#091A2C] text-white flex items-center justify-between gap-3">
+            <div className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800 shadow-md overflow-hidden">
+              <div className="px-5 py-4 bg-[#091626] text-white flex items-center justify-between gap-3">
                 <div>
-                  <p className="text-[11px] font-black uppercase tracking-wider text-[#92C020]">
-                    Configuración de Puntos a Revisar por Máquina
+                  <p className="font-mono text-[11px] uppercase tracking-wider text-[#92C020]">
+                    Configuración de Puntos TPM / 5S
                   </p>
-                  <h2 className="text-lg font-extrabold">
+                  <h2 className="text-base font-bold tracking-tight mt-0.5">
                     {configuringAsset.code} — {configuringAsset.name} ({configuringAsset.area})
                   </h2>
                 </div>
                 <button
                   type="button"
                   onClick={() => setConfiguringAsset(null)}
-                  className="w-10 h-10 rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+                  className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer transition-colors"
                 >
-                  <X className="w-5 h-5" />
+                  <X className="w-4 h-4" />
                 </button>
               </div>
 
               <div className="p-5 space-y-5">
-                {/* Fast Step Adder (e.g. Aceite del spindle, Papel de la rebaba, Carritos de la rebaba) */}
                 <form
                   onSubmit={handleAddQuickMachineStep}
-                  className="rounded-xl bg-[#C2D6E2]/45 dark:bg-slate-800/80 border border-slate-300 dark:border-slate-700 p-4 space-y-3"
+                  className="rounded-lg bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 p-4 space-y-3"
                 >
-                  <p className="text-xs font-black uppercase tracking-wider text-[#0E2A47] dark:text-cyan-300">
-                    Agregar Punto a Revisar en {configuringAsset.name}
+                  <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    Agregar punto a revisar en {configuringAsset.name}
                   </p>
                   <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
                     <input
@@ -1057,12 +1216,12 @@ export const Admin: React.FC = () => {
                       value={quickStepTitle}
                       onChange={(e) => setQuickStepTitle(e.target.value)}
                       placeholder="Ej. Aceite del spindle, Papel de la rebaba, Carritos de la rebaba..."
-                      className="md:col-span-5 min-h-12 px-3.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm font-bold text-[#0E2A47] dark:text-white outline-none focus:border-[#2E75B6]"
+                      className="md:col-span-5 h-10 px-3 rounded-lg bg-white dark:bg-[#0F1928] border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6]"
                     />
                     <select
                       value={quickStepCategory}
                       onChange={(e) => setQuickStepCategory(e.target.value as ChecklistCategory)}
-                      className="md:col-span-2 min-h-12 px-3 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm font-bold text-[#0E2A47] dark:text-white outline-none"
+                      className="md:col-span-2 h-10 px-3 rounded-lg bg-white dark:bg-[#0F1928] border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none"
                     >
                       {CATEGORIES.map((cat) => (
                         <option key={cat} value={cat}>
@@ -1075,11 +1234,11 @@ export const Admin: React.FC = () => {
                       value={quickStepCriteria}
                       onChange={(e) => setQuickStepCriteria(e.target.value)}
                       placeholder="Criterio / estándar (opcional)"
-                      className="md:col-span-3 min-h-12 px-3.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none focus:border-[#2E75B6]"
+                      className="md:col-span-3 h-10 px-3 rounded-lg bg-white dark:bg-[#0F1928] border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6]"
                     />
                     <button
                       type="submit"
-                      className="md:col-span-2 min-h-12 px-4 rounded-xl bg-[#2E75B6] hover:bg-[#235d94] text-white font-extrabold text-sm flex items-center justify-center gap-1.5 cursor-pointer"
+                      className="md:col-span-2 h-10 px-4 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white font-semibold text-xs sm:text-sm flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                     >
                       <Plus className="w-4 h-4" />
                       <span>Agregar</span>
@@ -1087,9 +1246,8 @@ export const Admin: React.FC = () => {
                   </div>
                 </form>
 
-                {/* Configured Steps List */}
                 {machineItemsDraft.length === 0 ? (
-                  <p className="text-sm text-slate-500 text-center py-6">
+                  <p className="text-xs sm:text-sm text-slate-500 text-center py-6">
                     Agrega arriba los pasos que el maquinista deberá revisar en {configuringAsset.name}.
                   </p>
                 ) : (
@@ -1097,14 +1255,14 @@ export const Admin: React.FC = () => {
                     {machineItemsDraft.map((item, idx) => (
                       <div
                         key={item.id}
-                        className="rounded-xl bg-[#ECEFF1]/70 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3.5 space-y-2.5"
+                        className="rounded-lg bg-slate-50/80 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 p-3.5 space-y-2.5"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
-                            <span className="px-2.5 py-0.5 rounded-lg bg-[#0E2A47] text-white text-xs font-black">
+                            <span className="font-mono px-2 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold">
                               Paso {idx + 1}
                             </span>
-                            <span className="px-2 py-0.5 rounded bg-[#92C020] text-[#0E2A47] text-[11px] font-black">
+                            <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200/80 dark:border-emerald-500/25 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold">
                               {item.categoryTag}
                             </span>
                           </div>
@@ -1113,24 +1271,24 @@ export const Admin: React.FC = () => {
                               type="button"
                               disabled={idx === 0}
                               onClick={() => moveMachineDraftItem(idx, -1)}
-                              className="w-9 h-9 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 disabled:opacity-35 flex items-center justify-center cursor-pointer"
+                              className="w-8 h-8 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 disabled:opacity-35 flex items-center justify-center cursor-pointer"
                             >
-                              <ArrowUp className="w-4 h-4" />
+                              <ArrowUp className="w-3.5 h-3.5" />
                             </button>
                             <button
                               type="button"
                               disabled={idx === machineItemsDraft.length - 1}
                               onClick={() => moveMachineDraftItem(idx, 1)}
-                              className="w-9 h-9 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 disabled:opacity-35 flex items-center justify-center cursor-pointer"
+                              className="w-8 h-8 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 disabled:opacity-35 flex items-center justify-center cursor-pointer"
                             >
-                              <ArrowDown className="w-4 h-4" />
+                              <ArrowDown className="w-3.5 h-3.5" />
                             </button>
                             <button
                               type="button"
                               onClick={() => removeMachineDraftItem(item.id)}
-                              className="w-9 h-9 rounded-lg bg-[#E05252]/15 hover:bg-[#E05252] text-[#E05252] hover:text-white flex items-center justify-center cursor-pointer"
+                              className="w-8 h-8 rounded-md hover:bg-rose-50 dark:hover:bg-rose-500/15 text-slate-400 hover:text-rose-600 flex items-center justify-center cursor-pointer transition-colors"
                             >
-                              <Trash2 className="w-4 h-4" />
+                              <Trash2 className="w-3.5 h-3.5" />
                             </button>
                           </div>
                         </div>
@@ -1145,7 +1303,7 @@ export const Admin: React.FC = () => {
                                 question: `¿Se revisó "${e.target.value}" y cumple con el estándar establecido?`,
                               })
                             }
-                            className="min-h-10 px-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-sm font-bold text-[#0E2A47] dark:text-white outline-none"
+                            className="h-9 px-3 rounded-lg bg-white dark:bg-[#0F1928] border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-900 dark:text-white outline-none"
                           />
                           <input
                             type="text"
@@ -1155,7 +1313,7 @@ export const Admin: React.FC = () => {
                                 acceptanceCriteria: e.target.value,
                               })
                             }
-                            className="min-h-10 px-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs sm:text-sm text-slate-600 dark:text-slate-300 outline-none"
+                            className="h-9 px-3 rounded-lg bg-white dark:bg-[#0F1928] border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 outline-none"
                           />
                         </div>
                       </div>
@@ -1163,11 +1321,11 @@ export const Admin: React.FC = () => {
                   </div>
                 )}
 
-                <div className="flex flex-wrap justify-end gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <div className="flex flex-wrap justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                   <button
                     type="button"
                     onClick={() => setConfiguringAsset(null)}
-                    className="min-h-12 px-5 rounded-xl bg-[#ECEFF1] dark:bg-slate-800 text-[#0E2A47] dark:text-slate-200 font-bold text-sm cursor-pointer"
+                    className="h-10 px-4 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs sm:text-sm cursor-pointer transition-colors"
                   >
                     Cancelar
                   </button>
@@ -1175,7 +1333,7 @@ export const Admin: React.FC = () => {
                     type="button"
                     disabled={machineItemsDraft.length === 0 || isSavingMachineSteps}
                     onClick={() => void handleSaveMachineSteps()}
-                    className="min-h-12 px-6 rounded-xl bg-[#74B85B] hover:bg-[#62a14c] disabled:opacity-50 text-white font-black text-sm flex items-center gap-2 cursor-pointer"
+                    className="h-10 px-5 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] disabled:opacity-50 text-white font-semibold text-xs sm:text-sm flex items-center gap-2 cursor-pointer transition-colors"
                   >
                     <Save className="w-4 h-4" />
                     <span>
@@ -1190,59 +1348,68 @@ export const Admin: React.FC = () => {
           )}
 
           {/* Machines List */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {assets.map((asset) => {
-              const machineTpl =
-                templates.find((t) => t.id === asset.defaultTemplateId) ??
-                templates.find(
-                  (t) => !t.id.startsWith('machine-tpl-') && t.applicableAreas.includes(asset.area)
-                );
-              return (
-                <div
-                  key={asset.id}
-                  className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden"
-                >
+          {assets.length === 0 ? (
+            <div className="rounded-xl bg-white dark:bg-[#0F1928] border border-dashed border-slate-200 dark:border-slate-800 p-10 text-center space-y-2">
+              <Cpu className="w-8 h-8 text-slate-400 mx-auto stroke-[1.75]" />
+              <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                Aún no hay máquinas registradas
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                Haz clic en &ldquo;Agregar Máquina&rdquo; para dar de alta tus estaciones (ej. GROB 1) y configurar su checklist TPM.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {assets.map((asset) => {
+                const machineTpl =
+                  templates.find((t) => t.id === asset.defaultTemplateId) ??
+                  templates.find(
+                    (t) => !t.id.startsWith('machine-tpl-') && t.applicableAreas.includes(asset.area)
+                  );
+                const dotColor =
+                  asset.status === 'Operativa'
+                    ? 'bg-emerald-500'
+                    : asset.status === 'Advertencia'
+                      ? 'bg-amber-500'
+                      : 'bg-rose-500';
+                return (
                   <div
-                    className={`h-1.5 ${
-                      asset.status === 'Operativa'
-                        ? 'bg-[#92C020]'
-                        : asset.status === 'Advertencia'
-                          ? 'bg-[#F59E0B]'
-                          : 'bg-[#E05252]'
-                    }`}
-                  />
-                  <div className="p-4 sm:p-5 space-y-3.5">
+                    key={asset.id}
+                    className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-5 space-y-4"
+                  >
                     <div className="flex items-start justify-between gap-2">
-                      <div>
+                      <div className="min-w-0">
                         <div className="flex items-center gap-2">
-                          <span className="font-mono text-xs font-extrabold text-[#2E75B6] dark:text-cyan-400">
+                          <span className={`w-2 h-2 rounded-full shrink-0 ${dotColor}`} />
+                          <span className="font-mono text-xs font-semibold text-[#0E2A47] dark:text-sky-400">
                             {asset.code}
                           </span>
+                          <span className="text-xs text-slate-400">·</span>
                           <span className="text-xs text-slate-500 dark:text-slate-400">
                             {asset.area}
                           </span>
                         </div>
-                        <h2 className="text-base sm:text-lg font-extrabold text-[#0E2A47] dark:text-white mt-0.5">
+                        <h2 className="text-base font-bold text-slate-900 dark:text-white mt-1 truncate">
                           {asset.name}
                         </h2>
-                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                        <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
                           {asset.model}
                         </p>
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex items-center gap-1 shrink-0">
                         <button
                           type="button"
                           onClick={() => setQrModalAsset(asset)}
                           title="Imprimir Etiqueta QR"
-                          className="min-h-10 px-3 rounded-xl bg-[#2E75B6] hover:bg-[#235d94] text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+                          className="h-8 px-2.5 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
                         >
-                          <Printer className="w-4 h-4" />
+                          <Printer className="w-3.5 h-3.5" />
                           <span>QR</span>
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
+                          onClick={async () => {
                             if (
                               window.confirm(
                                 `¿Eliminar la máquina ${asset.code} (${asset.name}) y sus puntos TPM configurados?`
@@ -1251,34 +1418,40 @@ export const Admin: React.FC = () => {
                               if (configuringAsset?.id === asset.id) {
                                 setConfiguringAsset(null);
                               }
-                              void deleteAsset(asset.id);
+                              const res = await deleteAsset(asset.id);
+                              if (!res.ok) {
+                                setGlobalNotice(
+                                  res.error ?? `No se pudo eliminar la máquina ${asset.code}.`
+                                );
+                              } else {
+                                setGlobalNotice(`Máquina ${asset.code} eliminada.`);
+                              }
                             }
                           }}
                           title="Eliminar máquina"
-                          className="w-10 h-10 rounded-xl bg-[#E05252]/12 hover:bg-[#E05252] text-[#E05252] hover:text-white flex items-center justify-center cursor-pointer transition-colors"
+                          className="w-8 h-8 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-500/15 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 flex items-center justify-center cursor-pointer transition-colors"
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
                       </div>
                     </div>
 
-                    {/* Preview of configured TPM / 5S points */}
                     {machineTpl && (
-                      <div className="rounded-lg bg-[#ECEFF1] dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-2.5 space-y-1.5">
-                        <p className="text-[11px] font-extrabold text-[#2E75B6] dark:text-cyan-400">
-                          Puntos TPM / 5S asignados ({machineTpl.items.length}):
+                      <div className="rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 p-3 space-y-1.5">
+                        <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                          Puntos TPM / 5S asignados ({machineTpl.items.length})
                         </p>
-                        <div className="flex flex-wrap gap-1">
+                        <div className="flex flex-wrap gap-1.5">
                           {machineTpl.items.slice(0, 4).map((pt) => (
                             <span
                               key={pt.id}
-                              className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[11px] font-bold text-[#0E2A47] dark:text-slate-300"
+                              className="px-2 py-0.5 rounded bg-white dark:bg-[#0F1928] border border-slate-200/80 dark:border-slate-800 text-[11px] font-medium text-slate-700 dark:text-slate-300"
                             >
                               {pt.order}. {pt.title}
                             </span>
                           ))}
                           {machineTpl.items.length > 4 && (
-                            <span className="px-2 py-0.5 text-[11px] font-bold text-slate-500">
+                            <span className="px-1.5 py-0.5 text-[11px] text-slate-400">
                               +{machineTpl.items.length - 4} más
                             </span>
                           )}
@@ -1286,14 +1459,14 @@ export const Admin: React.FC = () => {
                       </div>
                     )}
 
-                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                    <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-100 dark:border-slate-800/80">
                       <button
                         type="button"
                         onClick={() => openMachineStepEditor(asset)}
-                        className="min-h-11 flex-1 px-3.5 rounded-xl bg-[#92C020] hover:brightness-95 text-[#0E2A47] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer"
+                        className="h-9 flex-1 px-3 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                       >
-                        <ListChecks className="w-4 h-4" />
-                        <span>Configurar Puntos TPM / 5S</span>
+                        <ListChecks className="w-3.5 h-3.5" />
+                        <span>Configurar Puntos TPM</span>
                       </button>
 
                       <select
@@ -1302,7 +1475,7 @@ export const Admin: React.FC = () => {
                           void updateAssetStatus(asset.id, e.target.value as AssetStatus)
                         }
                         aria-label={`Estatus de ${asset.code}`}
-                        className="min-h-11 px-2.5 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-extrabold text-[#0E2A47] dark:text-slate-200 outline-none cursor-pointer"
+                        className="h-9 px-2.5 rounded-lg bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 outline-none cursor-pointer"
                       >
                         <option value="Operativa">Operativa</option>
                         <option value="Advertencia">Advertencia</option>
@@ -1318,17 +1491,17 @@ export const Admin: React.FC = () => {
                               : `/audit/${asset.id}`
                           )
                         }
-                        className="min-h-11 px-3 rounded-xl bg-[#B0CAD8] hover:bg-[#9AB9CA] text-[#0E2A47] dark:bg-slate-800 dark:text-slate-200 text-xs font-extrabold flex items-center gap-1 cursor-pointer"
+                        className="h-9 px-3 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
                       >
                         <Wrench className="w-3.5 h-3.5" />
                         <span>Probar</span>
                       </button>
                     </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
@@ -1338,31 +1511,31 @@ export const Admin: React.FC = () => {
       {activeTab === 'templates' && (
         <div className="space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <p className="text-sm font-medium text-slate-600 dark:text-slate-400">
+            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
               Administra plantillas generales o edita las plantillas específicas por máquina.
             </p>
             {!editingTemplate && (
               <button
                 type="button"
                 onClick={startNewTemplate}
-                className="min-h-12 px-5 rounded-xl bg-[#0E2A47] hover:bg-[#173d66] dark:bg-[#2E75B6] text-white font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer"
+                className="h-9 px-4 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
               >
-                <Plus className="w-5 h-5" />
+                <Plus className="w-4 h-4" />
                 <span>Nueva Plantilla General</span>
               </button>
             )}
           </div>
 
           {editingTemplate ? (
-            <div className="rounded-xl bg-white dark:bg-slate-900 border-2 border-[#2E75B6] shadow-sm p-5 space-y-4">
-              <div className="flex items-center justify-between">
-                <h2 className="text-lg font-extrabold text-[#0E2A47] dark:text-white">
+            <div className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-5 space-y-4">
+              <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
+                <h2 className="text-base font-bold text-slate-900 dark:text-white tracking-tight">
                   Editar Plantilla
                 </h2>
                 <button
                   type="button"
                   onClick={() => setEditingTemplate(null)}
-                  className="min-h-10 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-800 text-xs font-extrabold cursor-pointer"
+                  className="h-8 px-3 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
                 >
                   Cancelar
                 </button>
@@ -1375,7 +1548,7 @@ export const Admin: React.FC = () => {
                     setEditingTemplate({ ...editingTemplate, name: e.target.value })
                   }
                   placeholder="Nombre de la plantilla"
-                  className="sm:col-span-2 min-h-12 px-3.5 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm font-bold text-[#0E2A47] dark:text-white outline-none"
+                  className="sm:col-span-2 h-10 px-3 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6]"
                 />
                 <select
                   value={editingTemplate.category}
@@ -1385,7 +1558,7 @@ export const Admin: React.FC = () => {
                       category: e.target.value as ChecklistCategory,
                     })
                   }
-                  className="min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm font-bold text-[#0E2A47] dark:text-white outline-none"
+                  className="h-10 px-3 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none"
                 >
                   {CATEGORIES.map((cat) => (
                     <option key={cat} value={cat}>
@@ -1398,10 +1571,12 @@ export const Admin: React.FC = () => {
                 {editingTemplate.items.map((item, idx) => (
                   <div
                     key={item.id}
-                    className="rounded-xl bg-[#ECEFF1] dark:bg-slate-950 p-3 space-y-2"
+                    className="rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 p-3 space-y-2"
                   >
                     <div className="flex items-center gap-2">
-                      <span className="text-xs font-black text-[#2E75B6] w-6">{idx + 1}.</span>
+                      <span className="font-mono text-xs font-semibold text-slate-400 w-6">
+                        {idx + 1}.
+                      </span>
                       <input
                         type="text"
                         value={item.title}
@@ -1420,7 +1595,7 @@ export const Admin: React.FC = () => {
                           })
                         }
                         placeholder="Título del punto"
-                        className="flex-1 min-h-10 px-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-sm font-bold text-[#0E2A47] dark:text-white"
+                        className="flex-1 h-9 px-3 rounded-lg bg-white dark:bg-[#0F1928] border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none"
                       />
                       <button
                         type="button"
@@ -1434,9 +1609,9 @@ export const Admin: React.FC = () => {
                           })
                         }
                         title="Eliminar punto"
-                        className="w-9 h-9 rounded-lg bg-[#E05252]/15 hover:bg-[#E05252] text-[#E05252] hover:text-white disabled:opacity-35 flex items-center justify-center shrink-0 cursor-pointer"
+                        className="w-8 h-8 rounded-md hover:bg-rose-50 dark:hover:bg-rose-500/15 text-slate-400 hover:text-rose-600 disabled:opacity-35 flex items-center justify-center shrink-0 cursor-pointer"
                       >
-                        <Trash2 className="w-4 h-4" />
+                        <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     </div>
                     <input
@@ -1451,12 +1626,12 @@ export const Admin: React.FC = () => {
                         })
                       }
                       placeholder="Criterio de aceptación"
-                      className="w-full min-h-9 px-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300"
+                      className="w-full h-9 px-3 rounded-lg bg-white dark:bg-[#0F1928] border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 outline-none"
                     />
                   </div>
                 ))}
               </div>
-              <div className="flex justify-end gap-2">
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   onClick={() =>
@@ -1465,7 +1640,7 @@ export const Admin: React.FC = () => {
                       items: [
                         ...editingTemplate.items,
                         {
-                          id: `item-${Date.now()}`,
+                          id: `item-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
                           order: editingTemplate.items.length + 1,
                           title: 'Nuevo punto de revisión',
                           question: '¿Cumple con el estándar?',
@@ -1475,70 +1650,113 @@ export const Admin: React.FC = () => {
                       ],
                     })
                   }
-                  className="min-h-11 px-4 rounded-xl bg-[#B0CAD8] text-[#0E2A47] text-xs font-extrabold cursor-pointer"
+                  className="h-9 px-3.5 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer"
                 >
                   + Agregar Punto
                 </button>
                 <button
                   type="button"
-                  disabled={!editingTemplate.name.trim() || editingTemplate.items.length === 0}
+                  disabled={
+                    isSavingTemplate ||
+                    !editingTemplate.name.trim() ||
+                    editingTemplate.items.length === 0 ||
+                    editingTemplate.items.some((it) => !it.title.trim())
+                  }
                   onClick={async () => {
-                    if (!editingTemplate.name.trim() || editingTemplate.items.length === 0) return;
-                    await saveTemplate(editingTemplate);
-                    setGlobalNotice(`Plantilla "${editingTemplate.name}" actualizada.`);
-                    setEditingTemplate(null);
+                    if (
+                      isSavingTemplate ||
+                      !editingTemplate.name.trim() ||
+                      editingTemplate.items.length === 0 ||
+                      editingTemplate.items.some((it) => !it.title.trim())
+                    ) {
+                      return;
+                    }
+                    setIsSavingTemplate(true);
+                    try {
+                      const res = await saveTemplate({
+                        ...editingTemplate,
+                        name: editingTemplate.name.trim(),
+                        items: editingTemplate.items.map((it) => ({
+                          ...it,
+                          title: it.title.trim(),
+                          question:
+                            it.question.trim() || `¿Se revisó "${it.title.trim()}" y cumple?`,
+                        })),
+                      });
+                      if (!res.ok) {
+                        setGlobalNotice(res.error ?? 'No se pudo guardar la plantilla.');
+                        return;
+                      }
+                      setGlobalNotice(`Plantilla "${editingTemplate.name.trim()}" actualizada.`);
+                      setEditingTemplate(null);
+                    } finally {
+                      setIsSavingTemplate(false);
+                    }
                   }}
-                  className="min-h-11 px-5 rounded-xl bg-[#74B85B] disabled:opacity-50 text-white text-xs font-extrabold cursor-pointer"
+                  className="h-9 px-4 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer transition-colors"
                 >
-                  Guardar Cambios
+                  {isSavingTemplate ? 'Guardando...' : 'Guardar Cambios'}
                 </button>
               </div>
             </div>
+          ) : templates.length === 0 ? (
+            <div className="rounded-xl bg-white dark:bg-[#0F1928] border border-dashed border-slate-200 dark:border-slate-800 p-10 text-center space-y-2">
+              <ClipboardList className="w-8 h-8 text-slate-400 mx-auto stroke-[1.75]" />
+              <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                Sin plantillas creadas todavía
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Crea una plantilla general o configura puntos directamente desde cada máquina.
+              </p>
+            </div>
           ) : (
-            <div className="space-y-3">
+            <div className="space-y-2.5">
               {templates.map((tpl) => (
                 <div
                   key={tpl.id}
-                  className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                 >
                   <div>
                     <div className="flex items-center gap-2">
-                      <span className="px-2 py-0.5 rounded bg-[#C2D6E2] dark:bg-slate-800 text-[#0E2A47] dark:text-cyan-300 text-xs font-extrabold">
+                      <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold">
                         {tpl.category}
                       </span>
-                      <span className="text-xs text-slate-500">
+                      <span className="text-xs text-slate-500 dark:text-slate-400">
                         {tpl.items.length} puntos · {tpl.frequency}
                       </span>
                     </div>
-                    <h3 className="text-base font-extrabold text-[#0E2A47] dark:text-white mt-1">
+                    <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white mt-1">
                       {tpl.name}
                     </h3>
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() =>
                         setEditingTemplate(JSON.parse(JSON.stringify(tpl)) as AuditTemplate)
                       }
-                      className="min-h-10 px-4 rounded-xl bg-[#B0CAD8] hover:bg-[#9AB9CA] text-[#0E2A47] dark:bg-slate-800 dark:text-cyan-300 text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+                      className="h-9 px-3.5 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
                     >
-                      <Edit3 className="w-4 h-4" />
+                      <Edit3 className="w-3.5 h-3.5" />
                       <span>Editar</span>
                     </button>
-                    {templates.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (window.confirm(`¿Eliminar la plantilla "${tpl.name}"?`)) {
-                            void deleteTemplate(tpl.id);
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (window.confirm(`¿Eliminar la plantilla "${tpl.name}"?`)) {
+                          const res = await deleteTemplate(tpl.id);
+                          if (!res.ok) {
+                            setGlobalNotice(res.error ?? 'No se pudo eliminar la plantilla.');
+                          } else {
+                            setGlobalNotice(`Plantilla "${tpl.name}" eliminada.`);
                           }
-                        }}
-                        className="w-10 h-10 rounded-xl bg-[#E05252]/12 hover:bg-[#E05252] text-[#E05252] hover:text-white flex items-center justify-center cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    )}
+                        }
+                      }}
+                      className="w-9 h-9 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-500/15 text-slate-400 hover:text-rose-600 flex items-center justify-center cursor-pointer transition-colors"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
                   </div>
                 </div>
               ))}
@@ -1547,38 +1765,38 @@ export const Admin: React.FC = () => {
         </div>
       )}
 
-      {/* Admin QR Scanner Modal (Scan QR -> Configure Machine TPM/5S directly) */}
+      {/* Admin QR Scanner Modal */}
       {showAdminQrModal && (
         <div
-          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
           onClick={() => setShowAdminQrModal(false)}
         >
           <div
-            className="max-w-md w-full rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 overflow-hidden shadow-2xl"
+            className="max-w-md w-full rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800 overflow-hidden shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-4 bg-[#0E2A47] text-white flex items-center justify-between">
+            <div className="px-5 py-4 bg-[#091626] text-white flex items-center justify-between">
               <div>
-                <h3 className="text-sm font-extrabold">Escanear QR para Configurar TPM</h3>
-                <p className="text-[11px] text-[#C2D6E2]">
+                <h3 className="text-sm font-bold tracking-tight">Escanear QR para Configurar TPM</h3>
+                <p className="text-xs text-slate-400 mt-0.5">
                   Apunta al código QR de la máquina (ej. GROB-01)
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setShowAdminQrModal(false)}
-                className="w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+                className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer transition-colors"
               >
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4" />
               </button>
             </div>
             <div className="p-4 space-y-3">
               <div
                 id={ADMIN_QR_READER_ID}
-                className="w-full min-h-64 rounded-xl bg-slate-950 overflow-hidden"
+                className="w-full min-h-64 rounded-lg bg-[#091626] overflow-hidden"
               />
               {adminQrError && (
-                <p className="text-xs font-bold text-[#b52b2b] bg-[#E05252]/10 border border-[#E05252]/30 rounded-lg p-3">
+                <p className="text-xs font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 rounded-lg p-3">
                   {adminQrError}
                 </p>
               )}
@@ -1587,7 +1805,11 @@ export const Admin: React.FC = () => {
         </div>
       )}
 
-      <QrLabelModal asset={qrModalAsset} onClose={() => setQrModalAsset(null)} />
+      <QrLabelModal
+        asset={qrModalAsset}
+        batchAssets={qrBatchAssets}
+        onClose={closeQrModal}
+      />
     </div>
   );
 };

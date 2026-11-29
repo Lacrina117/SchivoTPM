@@ -165,14 +165,25 @@ export const Dashboard: React.FC = () => {
     };
 
     const pointsWithData = days
+      .filter(
+        ({ key }) =>
+          runsByDayArea.has(`${key}|GROB 350`) || runsByDayArea.has(`${key}|Nakamura-Tome`)
+      )
       .map(({ key, label }) => ({
         day: label,
         'GROB 350': avgOrZero(key, 'GROB 350'),
         'Nakamura-Tome': avgOrZero(key, 'Nakamura-Tome'),
-      }))
-      .filter((p) => p['GROB 350'] > 0 || p['Nakamura-Tome'] > 0);
+      }));
 
     if (pointsWithData.length > 0) return pointsWithData;
+
+    const hasAuditedGrob = assets.some(
+      (a) => a.area === 'GROB 350' && a.lastAuditAt !== 'Sin recorrido'
+    );
+    const hasAuditedNaka = assets.some(
+      (a) => a.area === 'Nakamura-Tome' && a.lastAuditAt !== 'Sin recorrido'
+    );
+    if (!hasAuditedGrob && !hasAuditedNaka) return [];
 
     const computeAreaAvg = (area: PlantArea) => {
       const areaAssets = assets.filter((a) => a.area === area && a.lastAuditAt !== 'Sin recorrido');
@@ -182,19 +193,20 @@ export const Dashboard: React.FC = () => {
       );
     };
 
-    const todayPoint: WeeklyCompliancePoint = {
-      day: 'Hoy',
-      'GROB 350': computeAreaAvg('GROB 350'),
-      'Nakamura-Tome': computeAreaAvg('Nakamura-Tome'),
-    };
-
-    return todayPoint['GROB 350'] > 0 || todayPoint['Nakamura-Tome'] > 0 ? [todayPoint] : [];
+    return [
+      {
+        day: 'Hoy',
+        'GROB 350': computeAreaAvg('GROB 350'),
+        'Nakamura-Tome': computeAreaAvg('Nakamura-Tome'),
+      },
+    ];
   }, [assets, auditRuns]);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedRoundId, setExpandedRoundId] = useState<string | null>(null);
   const [deletingRunId, setDeletingRunId] = useState<string | null>(null);
   const [isClearingHistory, setIsClearingHistory] = useState(false);
+  const [historyFeedback, setHistoryFeedback] = useState<string | null>(null);
 
   const operationalCount = assets.filter((a) => a.status === 'Operativa').length;
   const faultCount = assets.filter((a) => a.status === 'Con Falla').length;
@@ -211,10 +223,14 @@ export const Dashboard: React.FC = () => {
   const openFindings = findings.filter((f) => f.status !== 'Resuelto');
   const criticalOpenCount = openFindings.filter((f) => f.severity === 'Critica').length;
 
+  const findingsWithResponse = findings.filter(
+    (f) => typeof f.responseMinutes === 'number' && !Number.isNaN(f.responseMinutes)
+  );
   const avgResponseMinutes =
-    findings.length > 0
+    findingsWithResponse.length > 0
       ? Math.round(
-          findings.reduce((acc, f) => acc + (f.responseMinutes ?? 12), 0) / findings.length
+          findingsWithResponse.reduce((acc, f) => acc + (f.responseMinutes ?? 0), 0) /
+            findingsWithResponse.length
         )
       : null;
 
@@ -277,81 +293,94 @@ export const Dashboard: React.FC = () => {
 
   const activeName = user?.name ?? CURRENT_OPERATOR.name;
   const activeShift = user?.shiftHours ?? CURRENT_OPERATOR.shift;
-  const activePlant = user?.plant ?? CURRENT_OPERATOR.plant;
   const firstName = activeName.split(' ')[0];
 
   return (
-    <div className="space-y-5 sm:space-y-6">
-      {/* Corporate Steel-Blue Sub-Header / Welcome Banner */}
-      <section className="-mx-3.5 sm:-mx-6 -mt-4 sm:-mt-6 px-4 sm:px-6 py-4 bg-[#C2D6E2] dark:bg-slate-800 border-b border-slate-300/80 dark:border-slate-700">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h2 className="text-xl sm:text-2xl font-black text-[#0E2A47] dark:text-slate-100 tracking-tight">
-              Hola, {firstName}
-            </h2>
-            <p className="text-xs sm:text-sm font-bold text-[#0E2A47]/80 dark:text-slate-300 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
-              {user && <span className="font-mono">#{user.employeeNumber}</span>}
-              <span>•</span>
-              <span>{activeShift}</span>
-              <span className="hidden sm:inline">•</span>
-              <span className="w-full sm:w-auto">{activePlant}</span>
-            </p>
-          </div>
+    <div className="space-y-6">
+      {/* Editorial Page Header */}
+      <section className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-slate-200/80 dark:border-slate-800/80">
+        <div className="space-y-1">
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            {dateHeading}
+          </p>
+          <h2 className="text-2xl sm:text-[26px] font-bold text-slate-900 dark:text-white tracking-[-0.025em] leading-tight">
+            Hola, {firstName}
+          </h2>
+          <p className="text-xs sm:text-[13px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            {user && (
+              <span className="font-mono font-medium text-slate-700 dark:text-slate-300">
+                #{user.employeeNumber}
+              </span>
+            )}
+            <span className="text-slate-300 dark:text-slate-700">·</span>
+            <span>{activeShift}</span>
+          </p>
+        </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <span
-              className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-extrabold border ${
-                !isOnline
-                  ? 'bg-[#F59E0B]/20 border-[#F59E0B] text-[#78350f] dark:text-amber-200'
-                  : pendingSyncCount > 0
-                    ? 'bg-white/80 dark:bg-slate-900 border-[#2E75B6]/40 text-[#0E2A47] dark:text-slate-200'
-                    : 'bg-white/80 dark:bg-slate-900 border-[#74B85B]/50 text-[#2b6318] dark:text-[#74B85B]'
-              }`}
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`inline-flex items-center gap-2 h-9 px-3 rounded-lg text-xs font-medium border ${
+              !isOnline
+                ? 'bg-amber-50 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/30 text-amber-800 dark:text-amber-300'
+                : pendingSyncCount > 0
+                  ? 'bg-white dark:bg-[#0F1928] border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200'
+                  : 'bg-white dark:bg-[#0F1928] border-slate-200/90 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            {!isOnline ? (
+              <>
+                <CloudOff className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                <span>Offline ({pendingSyncCount})</span>
+              </>
+            ) : pendingSyncCount > 0 ? (
+              <>
+                <RefreshCw className={`w-3.5 h-3.5 text-[#0E2A47] dark:text-sky-400 ${isSyncing ? 'animate-spin' : ''}`} />
+                <span>{pendingSyncCount} pend.</span>
+              </>
+            ) : (
+              <>
+                <span className="w-1.5 h-1.5 rounded-full bg-[#84B819]" />
+                <span>Sincronizado · {lastSyncedAt}</span>
+              </>
+            )}
+          </span>
+
+          {canReportPlantIncidents && (
+            <button
+              type="button"
+              onClick={() => navigate('/incidencias-planta')}
+              className="h-9 px-3.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
             >
-              {!isOnline ? (
-                <>
-                  <CloudOff className="w-4 h-4 text-[#F59E0B]" />
-                  <span>Modo Offline ({pendingSyncCount} en cola)</span>
-                </>
-              ) : pendingSyncCount > 0 ? (
-                <>
-                  <RefreshCw className={`w-4 h-4 text-[#2E75B6] ${isSyncing ? 'animate-spin' : ''}`} />
-                  <span>{pendingSyncCount} pend. sincronizar</span>
-                </>
-              ) : (
-                <>
-                  <CheckCircle2 className="w-4 h-4 text-[#74B85B]" />
-                  <span>Sincronizado · {lastSyncedAt}</span>
-                </>
-              )}
-            </span>
+              <Siren className="w-3.5 h-3.5 shrink-0" />
+              <span>Reportar Problema</span>
+            </button>
+          )}
 
-            {canReportPlantIncidents && (
-              <button
-                type="button"
-                onClick={() => navigate('/incidencias-planta')}
-                className="min-h-10 px-3.5 rounded-xl bg-[#E05252] hover:bg-[#c83e3e] text-white text-xs font-black inline-flex items-center gap-1.5 shadow-sm cursor-pointer transition-colors"
-              >
-                <Siren className="w-4 h-4 shrink-0" />
-                <span>Reportar Problema de Planta</span>
-              </button>
-            )}
+          {pendingSyncCount > 0 && isOnline && (
+            <button
+              type="button"
+              onClick={() => void syncNow()}
+              disabled={isSyncing}
+              className="h-9 px-3.5 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer transition-colors"
+            >
+              {isSyncing ? 'Sincronizando...' : 'Sincronizar'}
+            </button>
+          )}
 
-            {pendingSyncCount > 0 && isOnline && (
-              <button
-                type="button"
-                onClick={() => void syncNow()}
-                disabled={isSyncing}
-                className="min-h-10 px-3.5 rounded-xl bg-[#0E2A47] hover:bg-[#173d66] text-white text-xs font-extrabold cursor-pointer transition-colors"
-              >
-                {isSyncing ? 'Sincronizando...' : 'Sincronizar'}
-              </button>
-            )}
-          </div>
+          {!isSuperAdmin && (
+            <button
+              type="button"
+              onClick={() => navigate('/scan')}
+              className="h-9 px-4 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white font-semibold text-xs sm:text-[13px] inline-flex items-center gap-2 transition-colors cursor-pointer"
+            >
+              <QrCode className="w-4 h-4 text-[#92C020] dark:text-white" />
+              <span>Escanear QR</span>
+            </button>
+          )}
         </div>
       </section>
 
-      {/* ACTIVE CRITICAL PLANT INCIDENTS BANNER (Visible strictly to Maquinado/Calidad Leaders & super_admin) */}
+      {/* ACTIVE CRITICAL PLANT INCIDENTS BANNER */}
       {canViewPlantIncidents && (
         <PlantIncidentAlertBanner
           incidents={plantIncidents}
@@ -359,21 +388,14 @@ export const Dashboard: React.FC = () => {
         />
       )}
 
-      {/* SUPER_ADMIN DEPARTMENT SELECTOR ON INICIO (Todas las áreas o área específica) */}
+      {/* SUPER_ADMIN COMPACT INLINE DEPARTMENT FILTER */}
       {isSuperAdmin && (
-        <section className="rounded-xl bg-white dark:bg-slate-900 border-2 border-[#0E2A47]/20 dark:border-[#2E75B6]/40 shadow-sm p-3.5 sm:p-4 space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-black uppercase tracking-wider text-[#0E2A47] dark:text-cyan-400 flex items-center gap-1.5">
-              <Building2 className="w-4 h-4 text-[#2E75B6]" />
-              Vista por Departamento (Admin Principal)
+        <section className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400 inline-flex items-center gap-1.5 mr-1 shrink-0">
+              <Building2 className="w-3.5 h-3.5" />
+              Área:
             </span>
-            <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
-              Mostrando:{' '}
-              <strong className="text-[#0E2A47] dark:text-white">{effectiveDepartment}</strong>
-            </span>
-          </div>
-
-          <div className="flex flex-wrap gap-2">
             {(['Toda la Planta', ...DEPARTMENTS] as SupervisionDepartmentFilter[]).map((dept) => {
               const isSelected = effectiveDepartment === dept;
               const isConfig = dept !== 'Toda la Planta' && !isOperationalDepartment(dept);
@@ -393,38 +415,25 @@ export const Dashboard: React.FC = () => {
                   key={dept}
                   type="button"
                   onClick={() => handleSelectDepartment(dept)}
-                  className={`min-h-11 px-3.5 rounded-xl border-2 text-xs sm:text-sm font-extrabold inline-flex items-center gap-2 transition-all cursor-pointer ${
+                  className={`h-8 px-3 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
                     isSelected
-                      ? 'bg-[#0E2A47] border-[#0E2A47] text-white shadow-sm dark:bg-[#2E75B6] dark:border-[#2E75B6]'
-                      : 'bg-[#ECEFF1] border-slate-200 text-[#0E2A47] hover:bg-[#C2D6E2]/70 dark:bg-slate-950 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-800'
+                      ? 'bg-[#0E2A47] border-[#0E2A47] text-white dark:bg-[#2E75B6] dark:border-[#2E75B6] font-semibold'
+                      : isConfig
+                        ? 'bg-transparent border-slate-200/80 dark:border-slate-800 text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 hover:bg-white dark:hover:bg-slate-900'
+                        : 'bg-white dark:bg-[#0F1928] border-slate-200/90 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
                   }`}
                 >
                   <span>{dept}</span>
                   <span
-                    className={`px-1.5 py-0.5 rounded-md text-[10px] font-black ${
-                      isSelected
-                        ? 'bg-white/20 text-white'
-                        : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                    className={`font-mono text-[11px] ${
+                      isSelected ? 'text-white/75' : 'text-slate-400 dark:text-slate-500'
                     }`}
                     title="Auditorías registradas"
                   >
                     {deptRunsCount}
                   </span>
                   {deptOpenCount > 0 && (
-                    <span className="px-1.5 py-0.5 rounded-md bg-[#E05252] text-white text-[10px] font-black">
-                      {deptOpenCount}
-                    </span>
-                  )}
-                  {isConfig && (
-                    <span
-                      className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${
-                        isSelected
-                          ? 'bg-[#F59E0B] text-[#0E2A47]'
-                          : 'bg-[#F59E0B]/20 text-[#92400e] dark:text-amber-300'
-                      }`}
-                    >
-                      En config.
-                    </span>
+                    <span className="w-1.5 h-1.5 rounded-full bg-rose-500" title={`${deptOpenCount} hallazgos abiertos`} />
                   )}
                 </button>
               );
@@ -434,12 +443,13 @@ export const Dashboard: React.FC = () => {
       )}
 
       {isSelectedDeptConfiguring && (
-        <section className="rounded-xl bg-white dark:bg-slate-900 border-2 border-[#F59E0B]/45 shadow-sm p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <section className="rounded-xl bg-white dark:bg-[#0F1928] border border-amber-200/90 dark:border-amber-500/30 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1">
-            <span className="inline-block px-2.5 py-0.5 rounded-full bg-[#F59E0B]/15 text-[#92400e] dark:text-amber-300 text-[11px] font-black uppercase">
-              Módulo operativo en configuración · {effectiveDepartment}
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-400">
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+              Módulo en configuración · {effectiveDepartment}
             </span>
-            <p className="text-sm font-extrabold text-[#0E2A47] dark:text-white">
+            <p className="text-sm font-semibold text-slate-900 dark:text-white">
               {effectiveDepartment} aún no tiene máquinas operativas asignadas ({profiles.filter((p) => (p.department ?? 'Maquinado') === effectiveDepartment).length} usuario(s) registrados).
             </p>
             <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -449,7 +459,7 @@ export const Dashboard: React.FC = () => {
           <button
             type="button"
             onClick={() => navigate('/supervision')}
-            className="min-h-11 px-4 rounded-xl bg-[#2E75B6] hover:bg-[#235d94] text-white text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer"
+            className="h-9 px-4 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white text-xs font-semibold inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer transition-colors"
           >
             <Users className="w-4 h-4" />
             <span>Ir a Supervisión de {effectiveDepartment}</span>
@@ -457,205 +467,44 @@ export const Dashboard: React.FC = () => {
         </section>
       )}
 
-      {/* Wide Rounded Search Bar (Right Magnifying Glass) + Quick QR CTA */}
-      <section className="flex flex-col md:flex-row gap-3">
-        <div className="relative flex-1">
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Buscar máquina, área o TPM..."
-            className="w-full min-h-13 sm:min-h-14 pl-5 pr-13 rounded-2xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 focus:border-[#2E75B6] focus:ring-2 focus:ring-[#2E75B6]/20 shadow-sm text-sm sm:text-base font-medium text-[#0E2A47] dark:text-white placeholder:text-slate-400 outline-none"
-          />
-          <Search className="w-5 h-5 text-[#2E75B6] dark:text-slate-400 absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none" />
-        </div>
-
-        <button
-          type="button"
-          onClick={() => navigate('/scan')}
-          className="min-h-13 sm:min-h-14 px-6 rounded-2xl bg-[#0E2A47] hover:bg-[#163d66] dark:bg-[#2E75B6] dark:hover:bg-[#245f96] text-white font-extrabold text-sm sm:text-base shadow-sm flex items-center justify-center gap-2.5 shrink-0 transition-colors cursor-pointer"
-        >
-          <QrCode className="w-5 h-5 text-[#92C020] dark:text-white" />
-          <span>Iniciar Recorrido / Escanear QR</span>
-        </button>
-      </section>
-
-      {/* Date-Grouped Scheduled Rounds (Mobile/Tablet-First iGo&See Cards) */}
-      <section className="space-y-3.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <CalendarDays className="w-5 h-5 text-[#2E75B6]" />
-            <h3 className="text-base sm:text-lg font-black text-[#0E2A47] dark:text-white">
-              {dateHeading}
-            </h3>
-          </div>
-          <span className="text-xs font-bold text-slate-500 dark:text-slate-400">
-            {scheduledRounds.length} recorrido(s) programado(s)
-          </span>
-        </div>
-
-        {scheduledRounds.length === 0 ? (
-          <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm p-8 text-center space-y-3">
-            <Cpu className="w-10 h-10 text-[#2E75B6] mx-auto" />
-            {templates.length > 0 && searchQuery.trim() ? (
-              <>
-                <h4 className="text-base sm:text-lg font-extrabold text-[#0E2A47] dark:text-white">
-                  Sin resultados para &ldquo;{searchQuery.trim()}&rdquo;
-                </h4>
-                <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 max-w-lg mx-auto">
-                  No se encontraron máquinas ni recorridos TPM con ese criterio de búsqueda.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery('')}
-                  className="min-h-11 px-5 rounded-xl bg-[#2E75B6] hover:bg-[#235d94] text-white font-extrabold text-sm cursor-pointer"
-                >
-                  Limpiar Búsqueda
-                </button>
-              </>
-            ) : (
-              <>
-                <h4 className="text-base sm:text-lg font-extrabold text-[#0E2A47] dark:text-white">
-                  Base de Planta en Limpio — Sin Máquinas ni TPMs Cargados
-                </h4>
-                <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 max-w-lg mx-auto">
-                  {isSupervisor
-                    ? 'Aún no has dado de alta máquinas ni sus pasos de TPM / 5S. Ve a Admin para registrar tus equipos (ej. GROB 1) y a tus maquinistas.'
-                    : 'Tu Supervisor / Líder aún no ha dado de alta las máquinas y pasos de TPM para este turno.'}
-                </p>
-                {isSupervisor && (
-                  <button
-                    type="button"
-                    onClick={() => navigate('/admin')}
-                    className="min-h-12 px-5 rounded-xl bg-[#2E75B6] hover:bg-[#235d94] text-white font-extrabold text-sm cursor-pointer"
-                  >
-                    Ir a Admin para Agregar Máquinas y Personal
-                  </button>
-                )}
-              </>
-            )}
-          </div>
-        ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {scheduledRounds.map((round) => {
-            const isExpanded = expandedRoundId === round.template.id;
-            return (
-              <article
-                key={round.template.id}
-                className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden flex flex-col justify-between"
-              >
-                {/* Lime / Corporate Blue / Amber Top Strip */}
-                <div className={`h-2 w-full ${round.stripColor}`} />
-
-                <div className="p-4 sm:p-5 space-y-4">
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="px-2.5 py-0.5 rounded-md bg-[#ECEFF1] dark:bg-slate-800 text-[#0E2A47] dark:text-slate-200 text-[11px] font-extrabold uppercase tracking-wide">
-                          {round.template.category}
-                        </span>
-                        <span className="text-xs font-bold text-slate-500 dark:text-slate-400 inline-flex items-center gap-1">
-                          <Clock className="w-3.5 h-3.5" />
-                          {round.scheduleWindow}
-                        </span>
-                      </div>
-                      <h4 className="text-base sm:text-lg font-extrabold text-[#0E2A47] dark:text-white mt-1.5">
-                        {round.template.name}
-                      </h4>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                        {round.template.items.length} puntos · ~{round.template.estimatedMinutes} min ·{' '}
-                        {round.template.applicableAreas.join(', ')}
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* Clickable Blue Pending Machines Counter + Direct QR Scan CTA */}
-                  <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setExpandedRoundId(isExpanded ? null : round.template.id)
-                      }
-                      className="min-h-12 px-3.5 rounded-xl bg-[#C2D6E2]/55 hover:bg-[#C2D6E2] dark:bg-slate-800 dark:hover:bg-slate-700 text-[#2E75B6] dark:text-[#60a5fa] font-extrabold text-xs sm:text-sm inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-                    >
-                      <span>
-                        {round.pendingCount} máquina{round.pendingCount === 1 ? '' : 's'} pendientes
-                      </span>
-                      {isExpanded ? (
-                        <ChevronUp className="w-4 h-4" />
-                      ) : (
-                        <ChevronDown className="w-4 h-4" />
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => navigate('/scan')}
-                      className="min-h-12 px-4 rounded-xl bg-[#2E75B6] hover:bg-[#235d94] text-white font-extrabold text-xs sm:text-sm inline-flex items-center gap-2 transition-colors cursor-pointer"
-                    >
-                      <QrCode className="w-4 h-4" />
-                      <span>Escanear QR</span>
-                    </button>
-                  </div>
-
-                  {/* Expandable Machine List for Direct Audit Launch */}
-                  {isExpanded && (
-                    <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-                      {round.machines.map((machine) => (
-                        <div
-                          key={machine.id}
-                          className="rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-200 dark:border-slate-800 px-3.5 py-2.5 flex items-center justify-between gap-2"
-                        >
-                          <div className="min-w-0">
-                            <span className="font-mono text-xs font-extrabold text-[#2E75B6] dark:text-cyan-400">
-                              {machine.code}
-                            </span>
-                            <p className="text-xs font-bold text-[#0E2A47] dark:text-slate-100 truncate">
-                              {machine.name}
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              navigate(`/audit/${machine.id}/${round.template.id}`)
-                            }
-                            className="min-h-10 px-3 rounded-lg bg-[#92C020] hover:brightness-95 text-[#0E2A47] text-xs font-black flex items-center gap-1 shrink-0 cursor-pointer"
-                          >
-                            <Wrench className="w-3.5 h-3.5" />
-                            <span>Iniciar</span>
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </article>
-            );
-          })}
-        </div>
-        )}
-      </section>
-
-      {/* 4 Shift KPI Cards */}
+      {/* 4 Shift KPI Cards (Immediately visible above the fold) */}
       <section aria-label="Indicadores clave del turno" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <KPICard
-          title="% Cumplimiento TPM (Turno)"
-          value={`${avgCompliance}%`}
+          title="Cumplimiento TPM (Turno)"
+          value={auditedAssets.length > 0 ? `${avgCompliance}%` : '—'}
           subtitle="Meta Schivo: ≥ 92% por turno"
           icon={CheckCircle2}
-          accent={avgCompliance >= 92 ? 'emerald' : 'amber'}
-          badge={avgCompliance >= 92 ? 'En Meta' : 'Atención'}
+          accent={
+            auditedAssets.length === 0
+              ? 'cyan'
+              : avgCompliance >= 92
+                ? 'emerald'
+                : 'amber'
+          }
+          badge={
+            auditedAssets.length === 0
+              ? 'Sin recorridos'
+              : avgCompliance >= 92
+                ? 'En meta'
+                : 'Atención'
+          }
         />
         <KPICard
-          title="Máquinas Operativas vs Falla"
+          title="Máquinas Operativas"
           value={`${operationalCount} / ${assets.length}`}
           subtitle={`${faultCount} con paro · ${warningCount} en advertencia`}
           icon={Cpu}
-          accent={faultCount > 0 ? 'red' : 'emerald'}
-          badge={faultCount > 0 ? `${faultCount} Paro` : '100% OK'}
+          accent={assets.length === 0 ? 'cyan' : faultCount > 0 ? 'red' : 'emerald'}
+          badge={
+            assets.length === 0
+              ? 'Sin equipos'
+              : faultCount > 0
+                ? `${faultCount} Paro`
+                : 'Operando'
+          }
         />
         <KPICard
-          title="Hallazgos / Tarjetas Rojas"
+          title="Tarjetas Rojas Abiertas"
           value={String(openFindings.length)}
           subtitle={
             criticalOpenCount > 0
@@ -680,195 +529,508 @@ export const Dashboard: React.FC = () => {
         />
       </section>
 
-      {/* Hourly Visual Compliance Board (Green / Red / Gray + TOTAL + Blue '+' Notes) */}
-      <HourlyComplianceBoard departmentFilter={effectiveDepartment} />
-
-      {/* Desktop / Supervisor Programming Calendar (Mes | Semana | Día) */}
-      <ScheduleCalendar departmentFilter={effectiveDepartment} />
-
-      {/* Weekly Compliance Chart */}
-      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-sm overflow-hidden">
-        <div className="h-1.5 bg-[#92C020]" />
-        <div className="p-4 sm:p-6">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-5">
+      {/* Clean 3-Step Onboarding Guide when plant/department has no machines or audits yet */}
+      {assets.length === 0 && auditRuns.length === 0 && !isSelectedDeptConfiguring ? (
+        <section className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-5 sm:p-6 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100 dark:border-slate-800/80">
             <div>
-              <h3 className="text-base sm:text-lg font-extrabold text-[#0E2A47] dark:text-white">
-                Cumplimiento Semanal por Área (%)
+              <p className="text-[11px] font-mono uppercase tracking-[0.12em] text-[#84B819] font-semibold">
+                Puesta en marcha · {effectiveDepartment}
+              </p>
+              <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white tracking-tight mt-0.5">
+                Configura tu planta en 3 pasos
               </h3>
-              <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-                Comparativa diaria de GROB 350 y Nakamura-Tome
+              <p className="text-xs sm:text-[13px] text-slate-500 dark:text-slate-400 mt-0.5">
+                Al registrar tu primera máquina se activarán automáticamente el tablero hora por hora, el calendario y las gráficas de cumplimiento.
               </p>
             </div>
-            <span className="inline-flex items-center px-3 py-1 rounded-lg bg-[#ECEFF1] dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-bold text-[#0E2A47] dark:text-slate-300 self-start sm:self-auto">
-              Últimos 7 días
-            </span>
-          </div>
-
-          {weeklyData.length === 0 ? (
-            <div className="rounded-xl bg-[#ECEFF1]/60 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 py-12 px-4 text-center">
-              <p className="text-sm font-bold text-slate-600 dark:text-slate-400">
-                Aún no hay auditorías registradas para graficar cumplimiento por área.
-              </p>
-            </div>
-          ) : (
-            <div className="w-full min-w-0 h-72 sm:h-80">
-              <ResponsiveContainer width="100%" height="100%" minWidth={0}>
-                <BarChart data={weeklyData} margin={{ top: 8, right: 12, left: -16, bottom: 4 }}>
-                  <CartesianGrid
-                    strokeDasharray="3 3"
-                    stroke={isDark ? '#1e293b' : '#e2e8f0'}
-                    vertical={false}
-                  />
-                  <XAxis
-                    dataKey="day"
-                    stroke={isDark ? '#94a3b8' : '#64748b'}
-                    tick={{ fill: isDark ? '#cbd5e1' : '#0E2A47', fontSize: 12, fontWeight: 700 }}
-                    axisLine={{ stroke: isDark ? '#334155' : '#cbd5e1' }}
-                    tickLine={false}
-                  />
-                  <YAxis
-                    domain={[0, 100]}
-                    stroke={isDark ? '#94a3b8' : '#64748b'}
-                    tick={{ fill: isDark ? '#94a3b8' : '#475569', fontSize: 12 }}
-                    axisLine={false}
-                    tickLine={false}
-                    tickFormatter={(v: number) => `${v}%`}
-                  />
-                  <Tooltip
-                    cursor={{ fill: isDark ? 'rgba(148,163,184,0.08)' : 'rgba(14,42,71,0.05)' }}
-                    contentStyle={{
-                      backgroundColor: isDark ? '#091A2C' : '#ffffff',
-                      borderColor: isDark ? '#334155' : '#cbd5e1',
-                      borderRadius: '12px',
-                      color: isDark ? '#f8fafc' : '#0E2A47',
-                      fontSize: '13px',
-                      fontWeight: 600,
-                    }}
-                  />
-                  <Legend wrapperStyle={{ paddingTop: '12px', fontSize: '12px', fontWeight: 700 }} />
-                  <Bar dataKey="GROB 350" fill="#2E75B6" radius={[6, 6, 0, 0]} maxBarSize={28} />
-                  <Bar
-                    dataKey="Nakamura-Tome"
-                    fill="#92C020"
-                    radius={[6, 6, 0, 0]}
-                    maxBarSize={28}
-                  />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          )}
-        </div>
-      </section>
-
-      {/* Audit History with Formal PDF & CSV Export */}
-      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-sm overflow-hidden">
-        <div className="h-1.5 bg-[#0E2A47] dark:bg-[#2E75B6]" />
-        <div className="p-4 sm:p-6 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div>
-              <h3 className="text-base sm:text-lg font-extrabold text-[#0E2A47] dark:text-white">
-                Historial de Auditorías del Turno — {effectiveDepartment}
-              </h3>
-              <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-                Exporta reportes oficiales de Schivo Manufacturing en PDF o CSV para Excel
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+            {isSupervisor && (
               <button
                 type="button"
-                disabled={auditRuns.length === 0}
-                onClick={() => exportAuditsToCsv(auditRuns)}
-                className="min-h-12 px-4 rounded-xl bg-[#ECEFF1] hover:bg-[#C2D6E2] dark:bg-slate-800 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 dark:border-slate-700 text-[#0E2A47] dark:text-emerald-300 text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                onClick={() => navigate('/admin')}
+                className="h-9 px-4 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white font-semibold text-xs shrink-0 cursor-pointer transition-colors self-start sm:self-auto"
               >
-                <FileSpreadsheet className="w-4 h-4 text-[#74B85B]" />
-                <span>Exportar CSV (Excel)</span>
+                Abrir Administración
               </button>
+            )}
+          </div>
 
-              {isSuperAdmin && auditRuns.length > 0 && (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+            {/* Step 1: Personnel */}
+            <div className="rounded-lg bg-slate-50/80 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 p-4 flex flex-col justify-between gap-3">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-xs font-bold text-slate-400">01</span>
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border ${
+                      profiles.length > 0
+                        ? 'bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500'
+                    }`}
+                  >
+                    {profiles.length > 0 ? `${profiles.length} registrado(s)` : 'Pendiente'}
+                  </span>
+                </div>
+                <h4 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Alta de personal
+                </h4>
+                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Registra operadores y supervisores con su número de empleado, turno y área asignada.
+                </p>
+              </div>
+              {isSupervisor && (
                 <button
                   type="button"
-                  disabled={isClearingHistory}
-                  onClick={async () => {
-                    if (
-                      !window.confirm(
-                        `¿Eliminar TODO el historial de auditorías (${auditRuns.length} registro(s))? Esta acción no se puede deshacer.`
-                      )
-                    ) {
-                      return;
-                    }
-                    setIsClearingHistory(true);
-                    try {
-                      await clearAuditHistory();
-                    } finally {
-                      setIsClearingHistory(false);
-                    }
-                  }}
-                  className="min-h-12 px-4 rounded-xl bg-[#E05252]/12 hover:bg-[#E05252] text-[#b52b2b] hover:text-white dark:text-red-300 dark:hover:text-white border border-[#E05252]/40 disabled:opacity-50 text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                  onClick={() => navigate('/admin')}
+                  className="text-xs font-semibold text-[#0E2A47] dark:text-sky-400 hover:underline text-left cursor-pointer"
                 >
-                  <Trash2 className="w-4 h-4" />
-                  <span>{isClearingHistory ? 'Eliminando...' : 'Limpiar Historial'}</span>
+                  Gestionar personal →
+                </button>
+              )}
+            </div>
+
+            {/* Step 2: Machines & QR */}
+            <div className="rounded-lg bg-slate-50/80 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 p-4 flex flex-col justify-between gap-3">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-xs font-bold text-slate-400">02</span>
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-50 dark:bg-amber-500/10 border border-amber-200/80 dark:border-amber-500/25 text-amber-800 dark:text-amber-300">
+                    Siguiente paso
+                  </span>
+                </div>
+                <h4 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Máquinas, pasos TPM y QR
+                </h4>
+                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Da de alta tus estaciones (ej. GROB 1), define sus puntos de inspección e imprime sus etiquetas QR.
+                </p>
+              </div>
+              {isSupervisor && (
+                <button
+                  type="button"
+                  onClick={() => navigate('/admin')}
+                  className="text-xs font-semibold text-[#0E2A47] dark:text-sky-400 hover:underline text-left cursor-pointer"
+                >
+                  Agregar máquinas →
+                </button>
+              )}
+            </div>
+
+            {/* Step 3: First Floor Audit */}
+            <div className="rounded-lg bg-slate-50/80 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 p-4 flex flex-col justify-between gap-3">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-xs font-bold text-slate-400">03</span>
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400">
+                    En espera
+                  </span>
+                </div>
+                <h4 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Primer recorrido en piso
+                </h4>
+                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Los operadores y líderes escanean el QR en máquina para ejecutar su TPM y reportar hallazgos en vivo.
+                </p>
+              </div>
+              {!isSuperAdmin && (
+                <button
+                  type="button"
+                  onClick={() => navigate('/scan')}
+                  className="text-xs font-semibold text-[#0E2A47] dark:text-sky-400 hover:underline text-left cursor-pointer"
+                >
+                  Ir al escáner QR →
                 </button>
               )}
             </div>
           </div>
+        </section>
+      ) : (
+        <>
+      {/* Scheduled Rounds + Inline Search */}
+      <section className="space-y-3.5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <CalendarDays className="w-4 h-4 text-slate-400" />
+            <h3 className="text-[15px] font-bold text-slate-900 dark:text-white tracking-tight">
+              Recorridos Programados
+            </h3>
+            <span className="text-xs font-mono text-slate-400 dark:text-slate-500">
+              ({scheduledRounds.length})
+            </span>
+          </div>
 
-          {auditRuns.length === 0 ? (
-            <div className="rounded-xl bg-[#ECEFF1]/65 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-8 text-center">
-              <p className="text-sm font-bold text-slate-600 dark:text-slate-400">
-                Aún no se han registrado auditorías TPM en este turno.
-              </p>
+          <div className="relative w-full sm:w-72">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Buscar máquina, área o TPM..."
+              className="w-full h-9 pl-9 pr-3 rounded-lg bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] text-xs sm:text-[13px] text-slate-900 dark:text-white placeholder:text-slate-400 outline-none transition-colors"
+            />
+          </div>
+        </div>
+
+        {scheduledRounds.length === 0 ? (
+          <div className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 p-7 sm:p-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-5">
+            <div className="flex items-start gap-4">
+              <div className="w-10 h-10 rounded-lg bg-slate-100 dark:bg-slate-800/90 border border-slate-200/80 dark:border-slate-700/80 flex items-center justify-center shrink-0">
+                <Cpu className="w-5 h-5 text-slate-500 dark:text-slate-400" />
+              </div>
+              <div className="space-y-1">
+                {templates.length > 0 && searchQuery.trim() ? (
+                  <>
+                    <h4 className="text-sm font-semibold text-slate-900 dark:text-white">
+                      Sin resultados para &ldquo;{searchQuery.trim()}&rdquo;
+                    </h4>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      No se encontraron máquinas ni recorridos TPM con ese criterio de búsqueda.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <h4 className="text-sm font-semibold text-slate-900 dark:text-white">
+                      Sin máquinas ni recorridos TPM configurados
+                    </h4>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xl leading-relaxed">
+                      {isSupervisor
+                        ? 'Registra tus equipos (ej. GROB 1) y sus puntos de revisión en Administración para comenzar a operar en piso.'
+                        : 'Tu Supervisor / Líder aún no ha dado de alta las máquinas y pasos de TPM para este turno.'}
+                    </p>
+                  </>
+                )}
+              </div>
             </div>
-          ) : (
+
+            {templates.length > 0 && searchQuery.trim() ? (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                className="h-9 px-4 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs shrink-0 cursor-pointer transition-colors"
+              >
+                Limpiar búsqueda
+              </button>
+            ) : (
+              isSupervisor && (
+                <button
+                  type="button"
+                  onClick={() => navigate('/admin')}
+                  className="h-9 px-4 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white font-semibold text-xs shrink-0 cursor-pointer transition-colors"
+                >
+                  Configurar en Admin
+                </button>
+              )
+            )}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {scheduledRounds.map((round) => {
+              const isExpanded = expandedRoundId === round.template.id;
+              return (
+                <article
+                  key={round.template.id}
+                  className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-4 sm:p-5 flex flex-col justify-between gap-4"
+                >
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                        <span className={`w-2 h-2 rounded-full ${round.stripColor}`} />
+                        {round.template.category}
+                      </span>
+                      <span className="text-xs text-slate-500 dark:text-slate-400 inline-flex items-center gap-1">
+                        <Clock className="w-3.5 h-3.5" />
+                        {round.scheduleWindow}
+                      </span>
+                    </div>
+                    <h4 className="text-base font-bold text-slate-900 dark:text-white tracking-tight">
+                      {round.template.name}
+                    </h4>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      {round.template.items.length} puntos · ~{round.template.estimatedMinutes} min ·{' '}
+                      {round.template.applicableAreas.join(', ')}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800/80">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedRoundId(isExpanded ? null : round.template.id)
+                      }
+                      className="h-9 px-3 rounded-lg bg-slate-100/90 hover:bg-slate-200/80 dark:bg-slate-800/80 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <span>
+                        {round.pendingCount} máquina{round.pendingCount === 1 ? '' : 's'} pendientes
+                      </span>
+                      {isExpanded ? (
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+
+                    {!isSuperAdmin && (
+                      <button
+                        type="button"
+                        onClick={() => navigate('/scan')}
+                        className="h-9 px-3.5 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white font-semibold text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        <QrCode className="w-3.5 h-3.5" />
+                        <span>Escanear QR</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {isExpanded && (
+                    <div className="space-y-1.5 pt-2 border-t border-slate-100 dark:border-slate-800/80">
+                      {round.machines.map((machine) => (
+                        <div
+                          key={machine.id}
+                          className="rounded-lg bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 px-3 py-2 flex items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-mono text-[11px] font-semibold text-slate-500 dark:text-sky-400">
+                              {machine.code}
+                            </span>
+                            <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                              {machine.name}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              navigate(`/audit/${machine.id}/${round.template.id}`)
+                            }
+                            className="h-8 px-3 rounded-md bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white text-xs font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+                          >
+                            <Wrench className="w-3.5 h-3.5" />
+                            <span>Iniciar</span>
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Hourly Visual Compliance Board */}
+      <HourlyComplianceBoard departmentFilter={effectiveDepartment} />
+
+      {/* Desktop / Supervisor Programming Calendar */}
+      <ScheduleCalendar departmentFilter={effectiveDepartment} />
+
+      {/* Weekly Compliance Chart */}
+      <section className="bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 rounded-xl shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-5 sm:p-6">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-5">
+          <div>
+            <h3 className="text-[15px] sm:text-base font-bold text-slate-900 dark:text-white tracking-tight">
+              Cumplimiento Semanal por Área (%)
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              {effectiveDepartment === 'Maquinado' || effectiveDepartment === 'Toda la Planta'
+                ? 'Comparativa diaria de GROB 350 y Nakamura-Tome'
+                : `Tendencia diaria de cumplimiento en ${effectiveDepartment}`}
+            </p>
+          </div>
+          <span className="inline-flex items-center px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800/80 border border-slate-200/70 dark:border-slate-700/70 text-[11px] font-medium text-slate-600 dark:text-slate-300 self-start sm:self-auto">
+            Últimos 7 días
+          </span>
+        </div>
+
+        {weeklyData.length === 0 ? (
+          <div className="rounded-lg bg-slate-50/80 dark:bg-slate-900/50 border border-dashed border-slate-200 dark:border-slate-800 py-10 px-4 text-center">
+            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+              Aún no hay auditorías registradas para graficar cumplimiento por área.
+            </p>
+          </div>
+        ) : (
+          <div className="w-full min-w-0 h-72 sm:h-80">
+            <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+              <BarChart data={weeklyData} margin={{ top: 8, right: 12, left: -16, bottom: 4 }}>
+                <CartesianGrid
+                  strokeDasharray="3 3"
+                  stroke={isDark ? '#1e293b' : '#e2e8f0'}
+                  vertical={false}
+                />
+                <XAxis
+                  dataKey="day"
+                  stroke={isDark ? '#94a3b8' : '#64748b'}
+                  tick={{ fill: isDark ? '#cbd5e1' : '#334155', fontSize: 12, fontWeight: 500 }}
+                  axisLine={{ stroke: isDark ? '#1e293b' : '#e2e8f0' }}
+                  tickLine={false}
+                />
+                <YAxis
+                  domain={[0, 100]}
+                  stroke={isDark ? '#94a3b8' : '#64748b'}
+                  tick={{ fill: isDark ? '#94a3b8' : '#64748b', fontSize: 12 }}
+                  axisLine={false}
+                  tickLine={false}
+                  tickFormatter={(v: number) => `${v}%`}
+                />
+                <Tooltip
+                  cursor={{ fill: isDark ? 'rgba(148,163,184,0.06)' : 'rgba(15,23,42,0.03)' }}
+                  contentStyle={{
+                    backgroundColor: isDark ? '#0B1220' : '#ffffff',
+                    borderColor: isDark ? '#1e293b' : '#e2e8f0',
+                    borderRadius: '10px',
+                    color: isDark ? '#f8fafc' : '#0f172a',
+                    fontSize: '12px',
+                    fontWeight: 500,
+                    boxShadow: '0 8px 24px rgba(15, 23, 42, 0.1)',
+                  }}
+                />
+                <Legend wrapperStyle={{ paddingTop: '12px', fontSize: '12px', fontWeight: 500 }} />
+                <Bar dataKey="GROB 350" fill="#0E2A47" radius={[5, 5, 0, 0]} maxBarSize={28} />
+                <Bar
+                  dataKey="Nakamura-Tome"
+                  fill="#84B819"
+                  radius={[5, 5, 0, 0]}
+                  maxBarSize={28}
+                />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        )}
+      </section>
+
+      {/* Audit History with Formal PDF & CSV Export */}
+      <section className="bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 rounded-xl shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-5 sm:p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h3 className="text-[15px] sm:text-base font-bold text-slate-900 dark:text-white tracking-tight">
+              Historial de Auditorías — {effectiveDepartment}
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Reportes oficiales exportables en PDF o CSV para Excel
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+            <button
+              type="button"
+              disabled={auditRuns.length === 0}
+              onClick={() => exportAuditsToCsv(auditRuns)}
+              className="h-9 px-3.5 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800/80 dark:hover:bg-slate-800 disabled:opacity-40 disabled:pointer-events-none border border-slate-200/90 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <FileSpreadsheet className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+              <span>Exportar CSV</span>
+            </button>
+
+            {isSuperAdmin && auditRuns.length > 0 && (
+              <button
+                type="button"
+                disabled={isClearingHistory}
+                onClick={async () => {
+                  const scopeLabel =
+                    effectiveDepartment === 'Toda la Planta'
+                      ? 'de TODA LA PLANTA'
+                      : `del departamento de ${effectiveDepartment}`;
+                  if (
+                    !window.confirm(
+                      `¿Eliminar el historial de auditorías ${scopeLabel} (${auditRuns.length} registro(s))? Esta acción no se puede deshacer.`
+                    )
+                  ) {
+                    return;
+                  }
+                  setHistoryFeedback(null);
+                  setIsClearingHistory(true);
+                  try {
+                    const targetDept =
+                      effectiveDepartment === 'Toda la Planta' ? undefined : effectiveDepartment;
+                    const res = await clearAuditHistory(targetDept);
+                    if (!res.ok) {
+                      setHistoryFeedback(
+                        res.error ?? 'No se pudo limpiar el historial de auditorías.'
+                      );
+                    }
+                  } finally {
+                    setIsClearingHistory(false);
+                  }
+                }}
+                className="h-9 px-3.5 rounded-lg bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white dark:bg-rose-500/10 dark:text-rose-300 dark:hover:bg-rose-600 dark:hover:text-white border border-rose-200 dark:border-rose-500/30 disabled:opacity-40 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{isClearingHistory ? 'Eliminando...' : 'Limpiar Historial'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {historyFeedback && (
+          <div className="rounded-lg bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 px-3.5 py-2.5 text-xs font-medium text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2">
+            <span>{historyFeedback}</span>
+            <button
+              type="button"
+              onClick={() => setHistoryFeedback(null)}
+              className="text-xs font-semibold underline cursor-pointer shrink-0"
+            >
+              Cerrar
+            </button>
+          </div>
+        )}
+
+        {auditRuns.length === 0 ? (
+          <div className="rounded-lg bg-slate-50/80 dark:bg-slate-900/50 border border-dashed border-slate-200 dark:border-slate-800 p-8 text-center">
+            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+              Aún no se han registrado auditorías TPM en este turno.
+            </p>
+          </div>
+        ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
             {auditRuns.slice(0, 6).map((run) => {
               const tpl = templates.find((t) => t.id === run.templateId);
               return (
                 <div
                   key={run.id}
-                  className="rounded-xl bg-[#ECEFF1]/65 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4 flex flex-col justify-between gap-3"
+                  className="rounded-lg bg-slate-50/70 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 p-4 flex flex-col justify-between gap-3"
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div>
+                    <div className="min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-mono text-xs font-extrabold text-[#2E75B6] dark:text-cyan-400">
-                          {run.id}
-                        </span>
-                        <span className="text-xs font-extrabold text-[#0E2A47] dark:text-white">
+                        <span className="font-mono text-[11px] font-semibold text-[#0E2A47] dark:text-sky-400">
                           {run.assetCode}
                         </span>
-                        <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px] font-extrabold text-[#0E2A47] dark:text-slate-300">
+                        <span className="text-[11px] text-slate-400">·</span>
+                        <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
                           {run.department ?? 'Maquinado'}
                         </span>
                       </div>
-                      <p className="text-sm font-extrabold text-[#0E2A47] dark:text-slate-100 mt-0.5">
+                      <p className="text-sm font-semibold text-slate-900 dark:text-slate-100 mt-1 truncate">
                         {run.assetName}
                       </p>
-                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
                         {run.templateName}
                       </p>
                     </div>
                     <span
-                      className={`px-2.5 py-1 rounded-lg text-xs font-black border shrink-0 ${
+                      className={`px-2 py-0.5 rounded-md font-mono text-xs font-bold border shrink-0 ${
                         run.score >= 92
-                          ? 'bg-[#74B85B]/15 border-[#74B85B]/40 text-[#2b6318] dark:text-[#74B85B]'
+                          ? 'bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
                           : run.score >= 80
-                            ? 'bg-[#F59E0B]/15 border-[#F59E0B]/40 text-[#92400e] dark:text-amber-300'
-                            : 'bg-[#E05252]/15 border-[#E05252]/40 text-[#b52b2b] dark:text-red-300'
+                            ? 'bg-amber-50 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/25 text-amber-800 dark:text-amber-300'
+                            : 'bg-rose-50 dark:bg-rose-500/10 border-rose-200 dark:border-rose-500/25 text-rose-700 dark:text-rose-300'
                       }`}
                     >
                       {run.score}%
                     </span>
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
+                  <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-slate-200/70 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
                     <span className="truncate">
                       {run.operatorName} · {run.completedAt}
                     </span>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
-                        onClick={() => void exportAuditRunToPdf(run, tpl)}
-                        className="min-h-10 px-3 rounded-lg bg-[#2E75B6] hover:bg-[#235d94] text-white font-extrabold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                        onClick={() => {
+                          void exportAuditRunToPdf(run, tpl).catch(() => {
+                            setHistoryFeedback('No se pudo generar el PDF de la auditoría.');
+                          });
+                        }}
+                        className="h-8 px-2.5 rounded-md bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs inline-flex items-center gap-1 cursor-pointer transition-colors"
                       >
                         <FileDown className="w-3.5 h-3.5" />
                         <span>PDF</span>
@@ -886,18 +1048,24 @@ export const Dashboard: React.FC = () => {
                             ) {
                               return;
                             }
+                            setHistoryFeedback(null);
                             setDeletingRunId(run.id);
                             try {
-                              await deleteAuditRun(run.id);
+                              const res = await deleteAuditRun(run.id);
+                              if (!res.ok) {
+                                setHistoryFeedback(
+                                  res.error ?? 'No se pudo eliminar la auditoría.'
+                                );
+                              }
                             } finally {
                               setDeletingRunId(null);
                             }
                           }}
                           title="Eliminar auditoría (Solo Admin)"
                           aria-label={`Eliminar auditoría ${run.id}`}
-                          className="w-10 h-10 rounded-lg bg-[#E05252]/12 hover:bg-[#E05252] text-[#E05252] hover:text-white border border-[#E05252]/35 disabled:opacity-50 flex items-center justify-center cursor-pointer transition-colors"
+                          className="w-8 h-8 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-500/15 dark:hover:text-rose-400 disabled:opacity-40 flex items-center justify-center cursor-pointer transition-colors"
                         >
-                          <Trash2 className="w-4 h-4" />
+                          <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       )}
                     </div>
@@ -906,9 +1074,10 @@ export const Dashboard: React.FC = () => {
               );
             })}
           </div>
-          )}
-        </div>
+        )}
       </section>
+        </>
+      )}
     </div>
   );
 };

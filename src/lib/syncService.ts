@@ -22,6 +22,7 @@ function formatClockNow(): string {
 class OfflineSyncService {
   private listeners = new Set<SyncListener>();
   private isSyncing = false;
+  private resyncRequested = false;
   private lastSyncedAt = 'En línea';
   private lastSyncSummary: string | null = null;
   private simulatedOffline = false;
@@ -106,7 +107,13 @@ class OfflineSyncService {
   async syncPendingQueue(
     trigger: 'manual' | 'auto-online' | 'reconnected' | 'post-save' = 'manual'
   ): Promise<number> {
-    if (this.isSyncing || !this.isEffectivelyOnline()) {
+    if (!this.isEffectivelyOnline()) {
+      await this.emitStatus();
+      return 0;
+    }
+    if (this.isSyncing) {
+      // Queue a follow-up drain so edits saved while a previous upload is in-flight are never dropped
+      this.resyncRequested = true;
       await this.emitStatus();
       return 0;
     }
@@ -127,6 +134,7 @@ class OfflineSyncService {
     this.isSyncing = true;
     await this.emitStatus();
 
+    let needsResyncAfter = false;
     try {
       if (!isSupabaseConfigured) {
         await new Promise((resolve) =>
@@ -137,21 +145,21 @@ class OfflineSyncService {
       const auditResults = await Promise.all(
         queuedAudits.map(async (rec) => {
           const { run, result } = await supabaseService.syncAuditRun(rec.payload);
-          return { id: rec.id, run, ok: result.ok };
+          return { id: rec.id, queuedAt: rec.createdAt, run, ok: result.ok };
         })
       );
 
       const ticketResults = await Promise.all(
         queuedTickets.map(async (rec) => {
           const { ticket, result } = await supabaseService.syncTicket(rec.payload);
-          return { id: rec.id, ticket, ok: result.ok };
+          return { id: rec.id, queuedAt: rec.createdAt, ticket, ok: result.ok };
         })
       );
 
       const plantIncidentResults = await Promise.all(
         queuedPlantIncidents.map(async (rec) => {
           const { incident, result } = await supabaseService.syncPlantIncident(rec.payload);
-          return { id: rec.id, incident, ok: result.ok };
+          return { id: rec.id, queuedAt: rec.createdAt, incident, ok: result.ok };
         })
       );
 
@@ -171,18 +179,34 @@ class OfflineSyncService {
         ],
         async () => {
           for (const item of succeededAudits) {
-            await offlineDb.auditHistory.put({ ...item.run, synced: true });
-            await offlineDb.pendingAudits.delete(item.id);
+            const currentPending = await offlineDb.pendingAudits.get(item.id);
+            if (!currentPending || currentPending.createdAt === item.queuedAt) {
+              await offlineDb.auditHistory.put({ ...item.run, synced: true });
+              await offlineDb.pendingAudits.delete(item.id);
+            } else {
+              needsResyncAfter = true;
+            }
           }
 
           for (const item of succeededTickets) {
-            await offlineDb.tickets.put({ ...item.ticket, synced: true });
-            await offlineDb.pendingTickets.delete(item.id);
+            const currentPending = await offlineDb.pendingTickets.get(item.id);
+            if (!currentPending || currentPending.createdAt === item.queuedAt) {
+              await offlineDb.tickets.put({ ...item.ticket, synced: true });
+              await offlineDb.pendingTickets.delete(item.id);
+            } else {
+              // A newer edit arrived while this upload was in-flight; keep newer local state & re-sync
+              needsResyncAfter = true;
+            }
           }
 
           for (const item of succeededIncidents) {
-            await offlineDb.plantIncidents.put({ ...item.incident, synced: true });
-            await offlineDb.pendingPlantIncidents.delete(item.id);
+            const currentPending = await offlineDb.pendingPlantIncidents.get(item.id);
+            if (!currentPending || currentPending.createdAt === item.queuedAt) {
+              await offlineDb.plantIncidents.put({ ...item.incident, synced: true });
+              await offlineDb.pendingPlantIncidents.delete(item.id);
+            } else {
+              needsResyncAfter = true;
+            }
           }
         }
       );
@@ -219,7 +243,12 @@ class OfflineSyncService {
       return syncedCount;
     } finally {
       this.isSyncing = false;
+      const shouldDrainAgain = this.resyncRequested || needsResyncAfter;
+      this.resyncRequested = false;
       await this.emitStatus();
+      if (shouldDrainAgain && this.isEffectivelyOnline()) {
+        void this.syncPendingQueue('post-save');
+      }
     }
   }
 }
