@@ -1,7 +1,15 @@
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import type { AuditRun, AuditTemplate, Finding, PlantIncident } from '../types';
-import { PLANT_INCIDENT_CATEGORIES } from '../types/database';
+import type {
+  Asset,
+  AuditLogEntry,
+  AuditRun,
+  AuditTemplate,
+  Finding,
+  MachineMaintenanceNote,
+  PlantIncident,
+} from '../types';
+import { PLANT_INCIDENT_CATEGORIES, formatTemplateRevision } from '../types/database';
 import { CURRENT_OPERATOR } from '../data/mockData';
 import { compressImageDataUrl } from './imageCompressor';
 
@@ -95,7 +103,12 @@ function stampPageNumbers(doc: jsPDF): void {
   }
 }
 
-function drawFormalHeader(doc: jsPDF, reportTitle: string, subtitle: string): void {
+function drawFormalHeader(
+  doc: jsPDF,
+  reportTitle: string,
+  subtitle: string,
+  documentControl?: string
+): void {
   const pageW = doc.internal.pageSize.getWidth();
   // Corporate Navy Banner (#0E2A47)
   doc.setFillColor(14, 42, 71);
@@ -116,7 +129,7 @@ function drawFormalHeader(doc: jsPDF, reportTitle: string, subtitle: string): vo
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8.5);
   doc.setTextColor(226, 232, 240);
-  doc.text(subtitle, 14, 24.5);
+  doc.text(subtitle, 14, 24.5, { maxWidth: pageW - 86 });
 
   const nowStr = new Date().toLocaleString('es-MX', {
     year: 'numeric',
@@ -126,12 +139,19 @@ function drawFormalHeader(doc: jsPDF, reportTitle: string, subtitle: string): vo
     minute: '2-digit',
   });
   doc.setFontSize(8);
-  doc.text(`Emitido: ${nowStr}`, pageW - 14, 12, { align: 'right' });
-  doc.text('Schivo 360', pageW - 14, 18, { align: 'right' });
+  doc.text(`Emitido: ${nowStr}`, pageW - 14, 10.5, { align: 'right' });
+  doc.text('Schivo 360 · ISO 9001 / 13485', pageW - 14, 16.5, { align: 'right' });
+  if (documentControl) {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.5);
+    doc.setTextColor(146, 192, 32);
+    doc.text(documentControl, pageW - 14, 23.5, { align: 'right' });
+  }
 }
 
 /**
- * Generates a formal Audit Report PDF with company header, shift/operator metadata,
+ * Generates a formal Audit Report PDF with company header, ISO document code/revision,
+ * frozen checkpoint snapshot (so edits to live templates never alter historical PDFs),
  * color-coded checkpoint table (Cumple/No Cumple/N/A) and embedded evidence photos.
  */
 export async function exportAuditRunToPdf(
@@ -139,28 +159,36 @@ export async function exportAuditRunToPdf(
   template?: AuditTemplate
 ): Promise<void> {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const docCode = run.documentCode ?? template?.documentCode ?? 'FOR-TPM-01';
+  const docRev = formatTemplateRevision(run.templateVersion ?? template?.version ?? 1);
+  const docControlLabel = `${docCode} · ${docRev}`;
+
   drawFormalHeader(
     doc,
     'Reporte Formal de Auditoría en Piso',
-    `${run.templateName} · Folio ${run.id}`
+    `${run.templateName} · Folio ${run.id}`,
+    docControlLabel
   );
 
   // Metadata Box
   doc.setFillColor(248, 250, 252);
   doc.setDrawColor(203, 213, 225);
-  doc.roundedRect(14, 36, 182, 28, 3, 3, 'FD');
+  doc.roundedRect(14, 36, 182, 32, 3, 3, 'FD');
 
   doc.setFontSize(8.5);
   doc.setTextColor(15, 23, 42);
   doc.setFont('helvetica', 'bold');
-  doc.text(`Activo: ${run.assetCode} — ${run.assetName}`, 18, 43, { maxWidth: 96 });
-  doc.text(`Área: ${run.area}`, 18, 49, { maxWidth: 96 });
-  doc.text(`Operador: ${run.operatorName}`, 18, 55, { maxWidth: 96 });
-  doc.text(`Turno: ${run.shift}`, 18, 61, { maxWidth: 96 });
+  doc.text(`Activo: ${run.assetCode} — ${run.assetName}`, 18, 42.5, { maxWidth: 96 });
+  doc.text(`Área: ${run.area}`, 18, 48.5, { maxWidth: 96 });
+  doc.text(`Operador: ${run.operatorName}`, 18, 54.5, { maxWidth: 96 });
+  doc.text(`Turno: ${run.shift}`, 18, 60.5, { maxWidth: 96 });
+  doc.setTextColor(46, 117, 182);
+  doc.text(`Control Documental: ${docControlLabel}`, 18, 66, { maxWidth: 96 });
 
-  doc.text(`Fecha/Hora: ${run.completedAt}`, 118, 43, { maxWidth: 74 });
-  doc.text(`Duración: ${formatDuration(run.durationSeconds)}`, 118, 49, { maxWidth: 74 });
-  doc.text(`Categoría: ${run.category}`, 118, 55, { maxWidth: 74 });
+  doc.setTextColor(15, 23, 42);
+  doc.text(`Fecha/Hora: ${run.completedAt}`, 118, 42.5, { maxWidth: 74 });
+  doc.text(`Duración: ${formatDuration(run.durationSeconds)}`, 118, 48.5, { maxWidth: 74 });
+  doc.text(`Categoría: ${run.category}`, 118, 54.5, { maxWidth: 74 });
 
   // Compliance Score highlight
   const scoreRgb: [number, number, number] =
@@ -170,15 +198,28 @@ export async function exportAuditRunToPdf(
   doc.text(
     `Cumplimiento: ${run.score}% (${run.cumpleCount} OK / ${run.noCumpleCount} NOK / ${run.naCount} N/A)`,
     118,
-    61,
+    62,
     { maxWidth: 74 }
   );
+
+  // Resolve frozen item metadata from historical snapshot FIRST (ISO 9001/13485), falling back to live template
+  const resolveFrozenItem = (itemId: string, fallbackIdx: number) => {
+    const snap = run.templateSnapshot?.find((i) => i.id === itemId);
+    if (snap) {
+      return { order: snap.order ?? fallbackIdx + 1, title: snap.title };
+    }
+    const live = template?.items.find((i) => i.id === itemId);
+    if (live) {
+      return { order: live.order ?? fallbackIdx + 1, title: live.title };
+    }
+    return { order: fallbackIdx + 1, title: `Punto #${fallbackIdx + 1}` };
+  };
 
   // Build checkpoint table rows (never fabricate CUMPLE rows when no detailed answers exist)
   const rows =
     run.answers.length > 0
       ? run.answers.map((ans, idx) => {
-          const item = template?.items.find((i) => i.id === ans.itemId);
+          const item = resolveFrozenItem(ans.itemId, idx);
           const statusLabel =
             ans.status === 'CUMPLE'
               ? 'CUMPLE'
@@ -186,8 +227,8 @@ export async function exportAuditRunToPdf(
                 ? 'NO CUMPLE'
                 : 'N/A';
           return [
-            String(item?.order ?? idx + 1),
-            item?.title ?? `Punto #${idx + 1}`,
+            String(item.order),
+            item.title,
             statusLabel,
             ans.severity ? (ans.severity === 'Critica' ? 'Crítica' : ans.severity) : '—',
             ans.comment?.trim() || (ans.status === 'CUMPLE' ? 'Dentro de estándar' : '—'),
@@ -196,7 +237,7 @@ export async function exportAuditRunToPdf(
       : [['—', 'Sin respuestas detalladas registradas para este recorrido', '—', '—', '—']];
 
   autoTable(doc, {
-    startY: 69,
+    startY: 73,
     head: [['#', 'Punto Evaluado', 'Resultado', 'Severidad', 'Observaciones / Hallazgo']],
     body: rows,
     theme: 'grid',
@@ -235,9 +276,34 @@ export async function exportAuditRunToPdf(
     },
   });
 
-  // Embed Evidence Photos for NO CUMPLE items
+  // Embed Evidence Photos for NO CUMPLE items (or official Archived Evidence notice)
   const answersWithPhotos = run.answers.filter((a) => a.status === 'NO_CUMPLE' && a.photoDataUrl);
-  if (answersWithPhotos.length > 0) {
+  if (run.evidenceArchived) {
+    const finalY =
+      (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 140;
+    let cursorY = finalY + 10;
+    if (cursorY > 250) {
+      doc.addPage();
+      cursorY = 20;
+    }
+    const refText = run.archiveReference?.trim() || 'Archivo histórico oficial de Gerencia';
+    const msgLines = doc.splitTextToSize(
+      `Evidencia fotográfica resguardada en archivo oficial: ${refText}`,
+      174
+    );
+    const boxH = Math.max(18, 10 + msgLines.length * 4.5);
+    doc.setFillColor(248, 250, 252);
+    doc.setDrawColor(46, 117, 182);
+    doc.roundedRect(14, cursorY, 182, boxH, 2.5, 2.5, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.5);
+    doc.setTextColor(14, 42, 71);
+    doc.text('RESGUARDO DOCUMENTAL DE EVIDENCIAS (ISO / 21 CFR PART 11)', 18, cursorY + 6.5);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.5);
+    doc.setTextColor(30, 41, 59);
+    doc.text(msgLines, 18, cursorY + 12);
+  } else if (answersWithPhotos.length > 0) {
     const finalY =
       (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 140;
     let cursorY = finalY + 10;
@@ -262,11 +328,11 @@ export async function exportAuditRunToPdf(
         cursorY = 20;
       }
 
-      const item = template?.items.find((i) => i.id === ans.itemId);
+      const item = resolveFrozenItem(ans.itemId, 0);
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(9.5);
       const titleLines = doc.splitTextToSize(
-        `${item?.title ?? ans.itemId} (${ans.severity ?? 'Media'})`,
+        `${item.title} (${ans.severity ?? 'Media'})`,
         92
       );
       doc.setFont('helvetica', 'normal');
@@ -310,7 +376,8 @@ export async function exportTicketToPdf(ticket: Finding): Promise<void> {
   drawFormalHeader(
     doc,
     'Tarjeta Roja / Reporte de Cierre de Hallazgo',
-    `Folio ${ticket.id} · ${ticket.assetCode} — ${ticket.assetName}`
+    `Folio ${ticket.id} · ${ticket.assetCode} — ${ticket.assetName}`,
+    'FOR-TRJ-01 · Rev. 01'
   );
 
   autoTable(doc, {
@@ -365,37 +432,57 @@ export async function exportTicketToPdf(ticket: Finding): Promise<void> {
   doc.text('Evidencia Fotográfica: ANTES vs DESPUÉS', 14, photoY);
   photoY += 6;
 
-  const [beforeJpeg, afterJpeg] = await Promise.all([
-    ensureJpegForPdf(ticket.photoDataUrl),
-    ensureJpegForPdf(ticket.afterPhotoDataUrl),
-  ]);
-
-  // Left card: ANTES
-  doc.setDrawColor(239, 68, 68);
-  doc.roundedRect(14, photoY, 88, 68, 2, 2, 'S');
-  doc.setFontSize(9);
-  doc.setTextColor(153, 27, 27);
-  doc.text('ANTES (Hallazgo Reportado)', 18, photoY + 6);
-  if (beforeJpeg) {
-    addContainedJpeg(doc, beforeJpeg, 17, photoY + 9, 82, 55);
-  } else {
+  if (ticket.evidenceArchived) {
+    const refText = ticket.archiveReference?.trim() || 'Archivo histórico oficial de Gerencia';
+    const noticeLines = doc.splitTextToSize(
+      `Evidencia fotográfica resguardada en archivo oficial: ${refText}`,
+      174
+    );
+    const boxH = Math.max(20, 11 + noticeLines.length * 4.5);
+    doc.setFillColor(248, 250, 252);
+    doc.setDrawColor(46, 117, 182);
+    doc.roundedRect(14, photoY, 182, boxH, 2.5, 2.5, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.5);
+    doc.setTextColor(14, 42, 71);
+    doc.text('RESGUARDO DOCUMENTAL DE EVIDENCIAS (ISO / 21 CFR PART 11)', 18, photoY + 6.5);
     doc.setFont('helvetica', 'normal');
-    doc.setTextColor(100, 116, 139);
-    doc.text('Sin foto adjunta', 42, photoY + 38);
-  }
-
-  // Right card: DESPUÉS
-  doc.setDrawColor(16, 185, 129);
-  doc.roundedRect(108, photoY, 88, 68, 2, 2, 'S');
-  doc.setFont('helvetica', 'bold');
-  doc.setTextColor(6, 95, 70);
-  doc.text('DESPUÉS (Acción Correctiva)', 112, photoY + 6);
-  if (afterJpeg) {
-    addContainedJpeg(doc, afterJpeg, 111, photoY + 9, 82, 55);
+    doc.setFontSize(8.5);
+    doc.setTextColor(30, 41, 59);
+    doc.text(noticeLines, 18, photoY + 12.5);
   } else {
-    doc.setFont('helvetica', 'normal');
-    doc.setTextColor(100, 116, 139);
-    doc.text('Pendiente de evidencia de cierre', 124, photoY + 38);
+    const [beforeJpeg, afterJpeg] = await Promise.all([
+      ensureJpegForPdf(ticket.photoDataUrl),
+      ensureJpegForPdf(ticket.afterPhotoDataUrl),
+    ]);
+
+    // Left card: ANTES
+    doc.setDrawColor(239, 68, 68);
+    doc.roundedRect(14, photoY, 88, 68, 2, 2, 'S');
+    doc.setFontSize(9);
+    doc.setTextColor(153, 27, 27);
+    doc.text('ANTES (Hallazgo Reportado)', 18, photoY + 6);
+    if (beforeJpeg) {
+      addContainedJpeg(doc, beforeJpeg, 17, photoY + 9, 82, 55);
+    } else {
+      doc.setFont('helvetica', 'normal');
+      doc.setTextColor(100, 116, 139);
+      doc.text('Sin foto adjunta', 42, photoY + 38);
+    }
+
+    // Right card: DESPUÉS
+    doc.setDrawColor(16, 185, 129);
+    doc.roundedRect(108, photoY, 88, 68, 2, 2, 'S');
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(6, 95, 70);
+    doc.text('DESPUÉS (Acción Correctiva)', 112, photoY + 6);
+    if (afterJpeg) {
+      addContainedJpeg(doc, afterJpeg, 111, photoY + 9, 82, 55);
+    } else {
+      doc.setFont('helvetica', 'normal');
+      doc.setTextColor(100, 116, 139);
+      doc.text('Pendiente de evidencia de cierre', 124, photoY + 38);
+    }
   }
 
   stampPageNumbers(doc);
@@ -410,7 +497,8 @@ export function exportTicketsSummaryToPdf(tickets: Finding[], shiftLabel?: strin
   drawFormalHeader(
     doc,
     'Reporte Consolidado de Hallazgos / Tarjetas Rojas',
-    `Total en reporte: ${tickets.length} ticket(s) · ${shiftLabel ?? CURRENT_OPERATOR.shift}`
+    `Total en reporte: ${tickets.length} ticket(s) · ${shiftLabel ?? CURRENT_OPERATOR.shift}`,
+    'FOR-TRJ-RES · Rev. 01'
   );
 
   autoTable(doc, {
@@ -469,6 +557,8 @@ export function exportTicketsSummaryToPdf(tickets: Finding[], shiftLabel?: strin
 export function exportAuditsToCsv(runs: AuditRun[]): void {
   const headers = [
     'Folio',
+    'Codigo_Documento',
+    'Revision',
     'Codigo_Maquina',
     'Maquina',
     'Area',
@@ -490,6 +580,8 @@ export function exportAuditsToCsv(runs: AuditRun[]): void {
     ...runs.map((r) =>
       [
         r.id,
+        r.documentCode ?? 'FOR-TPM-01',
+        formatTemplateRevision(r.templateVersion),
         r.assetCode,
         r.assetName,
         r.area,
@@ -592,7 +684,8 @@ export function exportSupervisionReportToPdf(
   drawFormalHeader(
     doc,
     `Reporte de Supervisión y Entrega de Turno (${periodLabel})`,
-    `Supervisor: ${supervisorName} · Filtros: ${filterSummary}`
+    `Supervisor: ${supervisorName} · Filtros: ${filterSummary}`,
+    'FOR-SUP-01 · Rev. 01'
   );
 
   const completed = rows.filter((r) => r.tpmState === 'Completado').length;
@@ -794,4 +887,466 @@ export function exportPlantIncidentsToCsv(
     blob,
     `Schivo_Incidencias_Planta_${periodLabel.replace(/\s+/g, '_')}_${new Date().toISOString().slice(0, 10)}.csv`
   );
+}
+
+export interface MachineDossierPdfPayload {
+  asset: Asset;
+  templateName?: string;
+  templateDocumentCode?: string;
+  templateVersion?: number;
+  periodLabel: string;
+  generatedBy: string;
+  kpis: {
+    statusLabel: string;
+    totalFindings: number;
+    criticalFindings: number;
+    openFindings: number;
+    downtimeLabel: string;
+    mttrLabel: string;
+  };
+  recurringAlerts: {
+    faultName: string;
+    count: number;
+    hasCritical: boolean;
+  }[];
+  findings: (Finding & { repairDurationLabel: string; formattedDate: string })[];
+  audits: (AuditRun & { formattedDate: string })[];
+  notes: (MachineMaintenanceNote & { formattedDate: string })[];
+}
+
+/**
+ * Generates a formal Technical Machine Dossier PDF ("Expediente Técnico de Máquina")
+ * with period KPIs, recurrence warnings, chronological fault/root-cause table,
+ * TPM/5S audits, and maintenance notes.
+ */
+export function exportMachineDossierToPdf(payload: MachineDossierPdfPayload): void {
+  const { asset, periodLabel, generatedBy, kpis, recurringAlerts, findings, audits, notes } =
+    payload;
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const pageW = doc.internal.pageSize.getWidth();
+  const docControlBadge = payload.templateDocumentCode
+    ? `${payload.templateDocumentCode} · ${formatTemplateRevision(payload.templateVersion)}`
+    : 'FOR-EXP-01 · Rev. 01';
+
+  drawFormalHeader(
+    doc,
+    'Expediente Técnico por Máquina',
+    `${asset.code} — ${asset.name} (${asset.area}) · ${periodLabel}`,
+    docControlBadge
+  );
+
+  // Machine technical metadata bar
+  doc.setFillColor(248, 250, 252);
+  doc.setDrawColor(203, 213, 225);
+  doc.roundedRect(14, 35, pageW - 28, 22, 2.5, 2.5, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(14, 42, 71);
+  doc.text(`Equipo: ${asset.code} — ${asset.name}`, 18, 41.5, { maxWidth: 92 });
+  doc.text(`Modelo: ${asset.model || 'Equipo CNC'}`, 18, 47.5, { maxWidth: 92 });
+  doc.text(`Departamento / Área: ${asset.department ?? 'Maquinado'} · ${asset.area}`, 18, 53.5, {
+    maxWidth: 92,
+  });
+
+  doc.setFont('helvetica', 'normal');
+  doc.setTextColor(51, 65, 85);
+  doc.text(`Periodo: ${periodLabel}`, 116, 41.5, { maxWidth: 76 });
+  doc.text(
+    `Plantilla TPM: ${payload.templateName || 'Sin plantilla asignada'}`,
+    116,
+    47.5,
+    { maxWidth: 76 }
+  );
+  doc.text(`Emitido por: ${generatedBy}`, 116, 53.5, { maxWidth: 76 });
+
+  // 4 KPI Summary Boxes
+  const kpiY = 61;
+  const cardGap = 3.5;
+  const cardW = (pageW - 28 - cardGap * 3) / 4;
+  const kpiCards: {
+    label: string;
+    value: string;
+    sub: string;
+    accent: [number, number, number];
+  }[] = [
+    {
+      label: 'ESTADO ACTUAL',
+      value: kpis.statusLabel,
+      sub: `Último TPM: ${asset.lastCompliance}%`,
+      accent:
+        asset.status === 'Operativa'
+          ? [16, 185, 129]
+          : asset.status === 'Advertencia'
+            ? [245, 158, 11]
+            : [224, 82, 82],
+    },
+    {
+      label: 'FALLAS / TARJETAS',
+      value: String(kpis.totalFindings),
+      sub: `${kpis.criticalFindings} crít. · ${kpis.openFindings} abiertas`,
+      accent: kpis.criticalFindings > 0 ? [224, 82, 82] : [46, 117, 182],
+    },
+    {
+      label: 'TIEMPO MUERTO',
+      value: kpis.downtimeLabel,
+      sub: 'Paro por fallas críticas',
+      accent: [14, 42, 71],
+    },
+    {
+      label: 'MTTR PROMEDIO',
+      value: kpis.mttrLabel,
+      sub: 'Reacción y cierre',
+      accent: [116, 184, 91],
+    },
+  ];
+
+  kpiCards.forEach((card, idx) => {
+    const x = 14 + idx * (cardW + cardGap);
+    doc.setFillColor(255, 255, 255);
+    doc.setDrawColor(203, 213, 225);
+    doc.roundedRect(x, kpiY, cardW, 20, 2, 2, 'FD');
+    doc.setFillColor(...card.accent);
+    doc.rect(x, kpiY, 2.2, 20, 'F');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.5);
+    doc.setTextColor(100, 116, 139);
+    doc.text(card.label, x + 5, kpiY + 5.5);
+
+    doc.setFontSize(11);
+    doc.setTextColor(...card.accent);
+    doc.text(card.value, x + 5, kpiY + 12.5, { maxWidth: cardW - 7 });
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.5);
+    doc.setTextColor(100, 116, 139);
+    doc.text(card.sub, x + 5, kpiY + 17.5, { maxWidth: cardW - 7 });
+  });
+
+  let cursorY = kpiY + 25;
+
+  // Recurrence Alerts Banner if any
+  if (recurringAlerts.length > 0) {
+    const alertHeight = 8 + recurringAlerts.length * 5.2;
+    doc.setFillColor(254, 242, 242);
+    doc.setDrawColor(224, 82, 82);
+    doc.roundedRect(14, cursorY, pageW - 28, alertHeight, 2, 2, 'FD');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8);
+    doc.setTextColor(185, 28, 28);
+    doc.text('ALERTA DE FALLAS REPETITIVAS (ÚLTIMOS 30 DÍAS)', 18, cursorY + 5.5);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.8);
+    doc.setTextColor(127, 29, 29);
+    recurringAlerts.forEach((alert, idx) => {
+      doc.text(
+        `• ${alert.faultName} se ha repetido ${alert.count} veces este mes${alert.hasCritical ? ' (incluye severidad Crítica)' : ''}.`,
+        18,
+        cursorY + 10.5 + idx * 5,
+        { maxWidth: pageW - 36 }
+      );
+    });
+    cursorY += alertHeight + 5;
+  }
+
+  // Section 1: Chronological Faults / Red Tags & Root Causes
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(14, 42, 71);
+  doc.text(`1. Historial Cronológico de Fallas y Causas Raíz (${findings.length})`, 14, cursorY);
+
+  autoTable(doc, {
+    startY: cursorY + 3,
+    head: [['Fecha', 'Folio / Sev.', 'Falla y Descripción', 'Causa Raíz Documentada', 'Reparación', 'Estatus']],
+    body:
+      findings.length > 0
+        ? findings.map((f) => [
+            f.formattedDate,
+            `${f.id}\n${f.severity === 'Critica' ? 'Crítica' : f.severity}`,
+            `${f.itemTitle}\n${f.description}\nReportó: ${f.reportedBy}${
+              f.evidenceArchived
+                ? `\n[Evidencia fotográfica resguardada en archivo oficial: ${
+                    f.archiveReference || 'Archivo oficial'
+                  }]`
+                : ''
+            }`,
+            f.rootCause?.trim() || 'Pendiente de documentar',
+            f.repairDurationLabel,
+            f.resolvedBy ? `${f.status}\n${f.resolvedBy}` : f.status,
+          ])
+        : [['—', '—', 'Sin fallas ni tarjetas rojas registradas en este periodo.', '—', '—', '—']],
+    theme: 'grid',
+    headStyles: { fillColor: [14, 42, 71], textColor: 255, fontSize: 7.5, fontStyle: 'bold' },
+    styles: { fontSize: 7.3, cellPadding: 2.3, valign: 'top', textColor: [30, 41, 59] },
+    columnStyles: {
+      0: { cellWidth: 23 },
+      1: { cellWidth: 21 },
+      2: { cellWidth: 50 },
+      3: { cellWidth: 46 },
+      4: { cellWidth: 20 },
+      5: { cellWidth: 22 },
+    },
+    didParseCell: (data) => {
+      if (data.section === 'body' && data.column.index === 1) {
+        const text = String(data.cell.raw ?? '');
+        if (text.includes('Crítica')) {
+          data.cell.styles.textColor = [185, 28, 28];
+          data.cell.styles.fontStyle = 'bold';
+        } else if (text.includes('Media')) {
+          data.cell.styles.textColor = [180, 83, 9];
+          data.cell.styles.fontStyle = 'bold';
+        }
+      }
+    },
+  });
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  cursorY = ((doc as any).lastAutoTable?.finalY ?? cursorY + 25) + 8;
+
+  // Section 2: Maintenance Technical Notes (if any)
+  if (notes.length > 0) {
+    if (cursorY > 245) {
+      doc.addPage();
+      cursorY = 20;
+    }
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10);
+    doc.setTextColor(14, 42, 71);
+    doc.text(`2. Notas Técnicas de Mantenimiento (${notes.length})`, 14, cursorY);
+
+    autoTable(doc, {
+      startY: cursorY + 3,
+      head: [['Fecha', 'Tipo', 'Título / Intervención', 'Autor', 'Tiempo']],
+      body: notes.map((n) => [
+        n.formattedDate,
+        n.noteType,
+        `${n.title}\n${n.content}`,
+        n.authorName,
+        n.downtimeMinutes ? `${n.downtimeMinutes} min` : '—',
+      ]),
+      theme: 'grid',
+      headStyles: { fillColor: [46, 117, 182], textColor: 255, fontSize: 7.5, fontStyle: 'bold' },
+      styles: { fontSize: 7.3, cellPadding: 2.3, valign: 'top', textColor: [30, 41, 59] },
+      columnStyles: {
+        0: { cellWidth: 26 },
+        1: { cellWidth: 22 },
+        2: { cellWidth: 84 },
+        3: { cellWidth: 32 },
+        4: { cellWidth: 18 },
+      },
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    cursorY = ((doc as any).lastAutoTable?.finalY ?? cursorY + 25) + 8;
+  }
+
+  // Section 3: TPM / 5S Audits Summary
+  if (cursorY > 245) {
+    doc.addPage();
+    cursorY = 20;
+  }
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(14, 42, 71);
+  doc.text(
+    `${notes.length > 0 ? '3' : '2'}. Auditorías TPM / 5S Realizadas (${audits.length})`,
+    14,
+    cursorY
+  );
+
+  autoTable(doc, {
+    startY: cursorY + 3,
+    head: [['Fecha', 'Turno', 'Operador', 'Plantilla / Doc.', 'Calif.', 'NO CUMPLE']],
+    body:
+      audits.length > 0
+        ? audits.map((r) => [
+            r.formattedDate,
+            r.shift,
+            r.operatorName,
+            `${r.templateName}\n${r.documentCode ?? 'FOR-TPM-01'} · ${formatTemplateRevision(r.templateVersion)}`,
+            `${r.score}%`,
+            r.noCumpleCount > 0 ? `${r.noCumpleCount} punto(s)` : '0',
+          ])
+        : [['—', '—', 'Sin auditorías TPM/5S registradas en este periodo.', '—', '—', '—']],
+    theme: 'grid',
+    headStyles: { fillColor: [14, 42, 71], textColor: 255, fontSize: 7.5, fontStyle: 'bold' },
+    styles: { fontSize: 7.3, cellPadding: 2.2, valign: 'middle', textColor: [30, 41, 59] },
+    columnStyles: {
+      0: { cellWidth: 26 },
+      1: { cellWidth: 32 },
+      2: { cellWidth: 36 },
+      3: { cellWidth: 50 },
+      4: { cellWidth: 16, halign: 'center' },
+      5: { cellWidth: 22, halign: 'center' },
+    },
+  });
+
+  stampPageNumbers(doc);
+  const safeCode = asset.code.replace(/[^a-zA-Z0-9_-]/g, '_');
+  doc.save(`Schivo_Expediente_${safeCode}_${new Date().toISOString().slice(0, 10)}.pdf`);
+}
+
+const AUDIT_ACTION_LABELS: Record<string, string> = {
+  CREATE: 'ALTA',
+  UPDATE: 'EDICIÓN',
+  SOFT_DELETE: 'DESACTIVACIÓN (SOFT DELETE)',
+  STATUS_CHANGE: 'CAMBIO DE ESTADO',
+  ARCHIVE_PURGE_MEDIA: 'DEPURACIÓN ARCHIVO (ARCHIVE)',
+};
+
+const AUDIT_ENTITY_LABELS: Record<string, string> = {
+  user: 'Usuario',
+  machine: 'Máquina / Registro',
+  tpm_template: 'Plantilla TPM',
+  ticket: 'Ticket / Hallazgo',
+  plant_incident: 'Incidencia de Planta',
+  archive: 'Archivo Mensual',
+  electronic_signature: 'Firma Electrónica',
+};
+
+/**
+ * Exports filtered immutable ISO 9001 / ISO 13485 audit logs to UTF-8 BOM CSV.
+ */
+export function exportAuditLogsToCsv(logs: AuditLogEntry[], filterSummary: string): void {
+  const headers = [
+    'ID_Log',
+    'Fecha_Hora_Servidor',
+    'Actor_ID',
+    'Actor_Nombre',
+    'Actor_Rol',
+    'Departamento',
+    'Accion',
+    'Entidad',
+    'Entidad_ID',
+    'Motivo_del_Cambio',
+    'Valor_Anterior_JSON',
+    'Valor_Nuevo_JSON',
+    'Filtros_Aplicados',
+  ];
+
+  const lines = [
+    headers.join(','),
+    ...logs.map((log) =>
+      [
+        log.id,
+        new Date(log.serverTimestamp).toLocaleString('es-MX'),
+        log.actorId,
+        log.actorName,
+        log.actorRole,
+        log.department,
+        AUDIT_ACTION_LABELS[log.actionType] ?? log.actionType,
+        AUDIT_ENTITY_LABELS[log.entityType] ?? log.entityType,
+        log.entityId,
+        log.reason,
+        log.oldValue ? JSON.stringify(log.oldValue) : '',
+        log.newValue ? JSON.stringify(log.newValue) : '',
+        filterSummary,
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    ),
+  ];
+
+  const blob = new Blob(['\uFEFF' + lines.join('\r\n')], {
+    type: 'text/csv;charset=utf-8;',
+  });
+  triggerDownload(
+    blob,
+    `Schivo360_Bitacora_Auditoria_ISO_${new Date().toISOString().slice(0, 10)}.csv`
+  );
+}
+
+/**
+ * Exports filtered immutable ISO 9001 / ISO 13485 audit logs to a formal Landscape PDF.
+ */
+export function exportAuditLogsToPdf(
+  logs: AuditLogEntry[],
+  filterSummary: string,
+  exportedBy: string
+): void {
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+  drawFormalHeader(
+    doc,
+    'Bitácora Inmutable de Auditoría (ISO 9001 / ISO 13485)',
+    `Exportado por: ${exportedBy} · ${filterSummary} · ${logs.length} evento(s)`,
+    'FOR-AUD-ISO-01 · Rev. 01'
+  );
+
+  const summarizeJson = (val: Record<string, unknown> | null): string => {
+    if (!val) return '—';
+    const parts = Object.entries(val)
+      .slice(0, 5)
+      .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`);
+    const text = parts.join(' | ');
+    return text.length > 140 ? `${text.slice(0, 140)}…` : text;
+  };
+
+  autoTable(doc, {
+    startY: 36,
+    head: [
+      [
+        'Fecha / Hora Servidor',
+        'Usuario (Actor)',
+        'Depto.',
+        'Acción',
+        'Entidad / ID',
+        'Motivo del Cambio',
+        'Antes → Después',
+      ],
+    ],
+    body:
+      logs.length > 0
+        ? logs.map((log) => [
+            new Date(log.serverTimestamp).toLocaleString('es-MX', {
+              year: '2-digit',
+              month: '2-digit',
+              day: '2-digit',
+              hour: '2-digit',
+              minute: '2-digit',
+              second: '2-digit',
+            }),
+            `${log.actorName}\n#${log.actorId} (${log.actorRole})`,
+            log.department,
+            AUDIT_ACTION_LABELS[log.actionType] ?? log.actionType,
+            `${AUDIT_ENTITY_LABELS[log.entityType] ?? log.entityType}\n${log.entityId}`,
+            log.reason,
+            `Antes: ${summarizeJson(log.oldValue)}\nDespués: ${summarizeJson(log.newValue)}`,
+          ])
+        : [['—', '—', '—', '—', '—', 'Sin eventos de auditoría para los filtros seleccionados.', '—']],
+    theme: 'grid',
+    headStyles: { fillColor: [14, 42, 71], textColor: 255, fontSize: 7.5, fontStyle: 'bold' },
+    bodyStyles: { fontSize: 7, textColor: [15, 23, 42], valign: 'top', cellPadding: 2 },
+    columnStyles: {
+      0: { cellWidth: 28 },
+      1: { cellWidth: 34 },
+      2: { cellWidth: 22 },
+      3: { cellWidth: 28, fontStyle: 'bold' },
+      4: { cellWidth: 32 },
+      5: { cellWidth: 55 },
+      6: { cellWidth: 70 },
+    },
+    didParseCell: (data) => {
+      if (data.section === 'body' && data.column.index === 3) {
+        const val = String(data.cell.raw ?? '');
+        if (val.includes('SOFT DELETE') || val.includes('DESACTIVACIÓN')) {
+          data.cell.styles.fillColor = [254, 226, 226];
+          data.cell.styles.textColor = [153, 27, 27];
+        } else if (val.includes('EDICIÓN')) {
+          data.cell.styles.fillColor = [219, 234, 254];
+          data.cell.styles.textColor = [30, 64, 175];
+        } else if (val.includes('CAMBIO')) {
+          data.cell.styles.fillColor = [254, 243, 199];
+          data.cell.styles.textColor = [146, 64, 14];
+        } else if (val.includes('ALTA')) {
+          data.cell.styles.fillColor = [209, 250, 229];
+          data.cell.styles.textColor = [6, 95, 70];
+        }
+      }
+    },
+  });
+
+  stampPageNumbers(doc);
+  doc.save(`Schivo360_Bitacora_Auditoria_ISO_${new Date().toISOString().slice(0, 10)}.pdf`);
 }

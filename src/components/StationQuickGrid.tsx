@@ -3,11 +3,13 @@ import { useNavigate } from 'react-router-dom';
 import {
   CheckCircle2,
   ClipboardCheck,
+  History,
   Wrench,
   X,
 } from 'lucide-react';
-import type { Asset, ChecklistCategory, Severity } from '../types';
+import { resolveAssetTemplateId, type Asset, type ChecklistCategory, type Severity } from '../types';
 import { useGemba } from '../context/GembaContext';
+import { useAuth } from '../context/AuthContext';
 import { VoiceInput } from './VoiceInput';
 import { PhotoCapture } from './PhotoCapture';
 
@@ -49,6 +51,7 @@ const MOSAIC_ITEMS: MosaicAction[] = [
 
 export const StationQuickGrid: React.FC<StationQuickGridProps> = ({ asset }) => {
   const navigate = useNavigate();
+  const { canViewMachineHistory } = useAuth();
   const { templates, createQuickTicket } = useGemba();
 
   const [andonAction, setAndonAction] = useState<MosaicAction | null>(null);
@@ -62,8 +65,9 @@ export const StationQuickGrid: React.FC<StationQuickGridProps> = ({ asset }) => 
   const handleTileClick = (item: MosaicAction) => {
     setSuccessBanner(null);
     if (item.mode === 'checklist') {
-      const ownMachineTemplate = asset.defaultTemplateId
-        ? templates.find((t) => t.id === asset.defaultTemplateId)
+      const assignedId = resolveAssetTemplateId(asset);
+      const ownMachineTemplate = assignedId
+        ? templates.find((t) => t.id === assignedId)
         : undefined;
       const generalTemplates = templates.filter((t) => !t.id.startsWith('machine-tpl-'));
 
@@ -156,7 +160,11 @@ export const StationQuickGrid: React.FC<StationQuickGridProps> = ({ asset }) => 
           </div>
         )}
 
-        <div className="grid grid-cols-2 gap-3">
+        <div
+          className={`grid gap-3 ${
+            canViewMachineHistory ? 'grid-cols-1 sm:grid-cols-3' : 'grid-cols-2'
+          }`}
+        >
           {MOSAIC_ITEMS.map((item) => {
             const Icon = item.icon;
             return (
@@ -180,6 +188,26 @@ export const StationQuickGrid: React.FC<StationQuickGridProps> = ({ asset }) => 
               </button>
             );
           })}
+
+          {canViewMachineHistory && (
+            <button
+              type="button"
+              onClick={() => navigate(`/maquina/${asset.id}/historial`)}
+              className="min-h-[104px] p-4 rounded-lg bg-slate-50 hover:bg-slate-100 active:scale-[0.99] text-slate-900 dark:bg-slate-900/70 border border-slate-200/90 dark:border-slate-800 dark:hover:bg-slate-800 dark:text-white transition-all flex flex-col items-center justify-center text-center gap-2 cursor-pointer"
+            >
+              <div className="w-10 h-10 rounded-lg bg-white dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 flex items-center justify-center">
+                <History className="w-5 h-5 text-[#0E2A47] dark:text-[#92C020]" />
+              </div>
+              <div>
+                <p className="text-sm font-semibold leading-tight">
+                  Historial de Máquina
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 hidden sm:block">
+                  Expediente técnico y fallas
+                </p>
+              </div>
+            </button>
+          )}
         </div>
       </div>
 

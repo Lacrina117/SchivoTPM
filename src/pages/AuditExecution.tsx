@@ -9,8 +9,10 @@ import {
   CheckCircle2,
   Clock,
   CloudOff,
+  Eye,
   FileCheck2,
   FileDown,
+  Image as ImageIcon,
   OctagonAlert,
   ShieldAlert,
   X,
@@ -18,9 +20,18 @@ import {
 import { useGemba } from '../context/GembaContext';
 import { useAuth } from '../context/AuthContext';
 import { CURRENT_OPERATOR } from '../data/mockData';
-import type { AnswerStatus, AuditAnswer, AuditRun, Finding, Severity } from '../types';
+import {
+  formatTemplateRevision,
+  resolveAssetTemplateId,
+  type AnswerStatus,
+  type AuditAnswer,
+  type AuditRun,
+  type Finding,
+  type Severity,
+} from '../types';
 import { VoiceInput } from '../components/VoiceInput';
 import { PhotoCapture } from '../components/PhotoCapture';
+import { ReferenceImageModal } from '../components/ReferenceImageModal';
 import { exportAuditRunToPdf } from '../utils/reportExporter';
 
 function formatElapsed(totalSeconds: number): string {
@@ -71,17 +82,21 @@ export const AuditExecution: React.FC = () => {
     return found;
   }, [assets, assetId, isSuperAdmin, user?.department]);
   const template = useMemo(() => {
+    const assetTplId = resolveAssetTemplateId(asset);
     if (templateId) {
       const exact = templates.find((t) => t.id === templateId);
       if (exact) return exact;
     }
-    if (asset?.defaultTemplateId) {
-      const byAssetDefault = templates.find((t) => t.id === asset.defaultTemplateId);
+    if (assetTplId) {
+      const byAssetDefault = templates.find((t) => t.id === assetTplId);
       if (byAssetDefault) return byAssetDefault;
     }
     if (asset) {
       const generalForArea = templates.find(
-        (t) => !t.id.startsWith('machine-tpl-') && t.applicableAreas.includes(asset.area)
+        (t) =>
+          !t.id.startsWith('machine-tpl-') &&
+          (t.department ?? 'Maquinado') === (asset.department ?? 'Maquinado') &&
+          t.applicableAreas.includes(asset.area)
       );
       if (generalForArea) return generalForArea;
     }
@@ -90,6 +105,7 @@ export const AuditExecution: React.FC = () => {
 
   const [currentIndex, setCurrentIndex] = useState(0);
   const [answersMap, setAnswersMap] = useState<Record<string, AuditAnswer>>({});
+  const [showReferenceModal, setShowReferenceModal] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [startedAtLabel, setStartedAtLabel] = useState(() => {
     const now = new Date();
@@ -164,7 +180,13 @@ export const AuditExecution: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [completedSummary]);
 
-  const items = template?.items ?? [];
+  const items = useMemo(
+    () =>
+      [...(template?.items ?? [])].sort(
+        (a, b) => (a.orderIndex ?? a.order) - (b.orderIndex ?? b.order)
+      ),
+    [template]
+  );
   const totalItems = items.length;
   const safeIndex = totalItems > 0 ? Math.min(Math.max(0, currentIndex), totalItems - 1) : 0;
 
@@ -320,6 +342,17 @@ export const AuditExecution: React.FC = () => {
         department: asset.department ?? user?.department ?? 'Maquinado',
         templateId: template.id,
         templateName: template.name,
+        documentCode: template.documentCode ?? 'FOR-TPM-01',
+        templateVersion: template.version ?? 1,
+        templateSnapshot: items.map((it, idx) => ({
+          id: it.id,
+          order: it.order ?? it.orderIndex ?? idx + 1,
+          title: it.title,
+          question: it.question,
+          acceptanceCriteria: it.acceptanceCriteria ?? it.description ?? '',
+          categoryTag: it.categoryTag,
+          criticalSafety: Boolean(it.criticalSafety),
+        })),
         category: template.category,
         operatorName: user?.name ?? CURRENT_OPERATOR.name,
         operatorEmployeeNumber: user?.employeeNumber ?? '1001',
@@ -341,6 +374,15 @@ export const AuditExecution: React.FC = () => {
       }
       setCompletedSummary({ run: savedRun, createdFindings });
       window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (err) {
+      console.error('[Schivo 360 AuditExecution save error]', err);
+      const isQuota =
+        err instanceof Error && /quota|storage|disk/i.test(err.name + ' ' + err.message);
+      setValidationError(
+        isQuota
+          ? 'Memoria local llena en este dispositivo. Libera espacio o intenta finalizar con menos fotos adjuntas; tu borrador sigue guardado.'
+          : 'No se pudo guardar la auditoría en este momento. Tu progreso sigue intacto; presiona Finalizar nuevamente.'
+      );
     } finally {
       setIsSaving(false);
     }
@@ -402,7 +444,8 @@ export const AuditExecution: React.FC = () => {
 
           <div>
             <p className="font-mono text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              TPM Registrado · {run.id}
+              TPM Registrado · {run.id} · {run.documentCode ?? template.documentCode ?? 'FOR-TPM-01'}{' '}
+              ({formatTemplateRevision(run.templateVersion ?? template.version)})
             </p>
             <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight mt-1">
               {asset.code} — {asset.name}
@@ -568,6 +611,9 @@ export const AuditExecution: React.FC = () => {
                   <span className={`w-1.5 h-1.5 rounded-full ${topStripColor}`} />
                   {template.category}
                 </span>
+                <span className="px-2 py-0.5 rounded-md bg-[#0E2A47]/10 dark:bg-[#2E75B6]/20 text-[#0E2A47] dark:text-sky-300 font-mono text-[11px] font-bold">
+                  {template.documentCode ?? 'FOR-TPM-01'} · {formatTemplateRevision(template.version)}
+                </span>
               </div>
               <h1 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white tracking-tight mt-1">
                 {asset.name}
@@ -659,7 +705,9 @@ export const AuditExecution: React.FC = () => {
 
           <div className="space-y-2">
             <h2 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight leading-snug">
-              <span className="font-mono text-slate-400 mr-1.5">{currentItem.order}.</span>
+              <span className="font-mono text-slate-400 mr-1.5">
+                {currentItem.orderIndex ?? currentItem.order}.
+              </span>
               {currentItem.title}
             </h2>
             <p className="text-base text-slate-600 dark:text-slate-300 leading-relaxed">
@@ -667,12 +715,54 @@ export const AuditExecution: React.FC = () => {
             </p>
           </div>
 
+          {/* Reference Image Card (Thumbnail + Prominent "Ver referencia" Button) */}
+          {currentItem.referenceImageUrl && (
+            <div className="rounded-xl bg-[#0E2A47]/[0.04] dark:bg-[#2E75B6]/10 border border-[#0E2A47]/20 dark:border-[#2E75B6]/35 p-3.5 sm:p-4 flex flex-col sm:flex-row items-stretch sm:items-center gap-3.5">
+              <button
+                type="button"
+                onClick={() => setShowReferenceModal(true)}
+                aria-label={`Ampliar imagen de referencia para ${currentItem.title}`}
+                className="group relative w-full sm:w-40 h-32 sm:h-24 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-950 shrink-0 cursor-pointer shadow-xs"
+              >
+                <img
+                  src={currentItem.referenceImageUrl}
+                  alt={`Referencia visual: ${currentItem.title}`}
+                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                />
+                <span className="absolute bottom-1.5 right-1.5 px-2 py-0.5 rounded bg-slate-950/80 text-white text-[10px] font-semibold inline-flex items-center gap-1">
+                  <ImageIcon className="w-3 h-3 text-[#92C020]" />
+                  Referencia
+                </span>
+              </button>
+
+              <div className="flex-1 min-w-0 space-y-2">
+                <div>
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-[#0E2A47] dark:text-sky-400">
+                    Guía Visual Disponible
+                  </p>
+                  <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 line-clamp-2 mt-0.5">
+                    {currentItem.description || currentItem.acceptanceCriteria}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setShowReferenceModal(true)}
+                  className="w-full sm:w-auto min-h-11 px-4 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] active:scale-[0.98] text-white font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer transition-all shadow-xs"
+                >
+                  <Eye className="w-4 h-4 text-[#92C020] dark:text-white" />
+                  <span>Ver referencia</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="rounded-lg bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 p-4 space-y-1">
             <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Criterio de Aceptación (Estándar Técnico / Visual)
+              Criterio de Aceptación / Qué Revisar
             </p>
             <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
-              {currentItem.acceptanceCriteria}
+              {currentItem.description || currentItem.acceptanceCriteria}
             </p>
           </div>
 
@@ -822,6 +912,16 @@ export const AuditExecution: React.FC = () => {
           </button>
         </div>
       )}
+      {/* Full-Screen Reference Image Modal (preserves checklist state & timer) */}
+      <ReferenceImageModal
+        isOpen={showReferenceModal && Boolean(currentItem?.referenceImageUrl)}
+        onClose={() => setShowReferenceModal(false)}
+        imageUrl={currentItem?.referenceImageUrl}
+        title={currentItem?.title ?? ''}
+        instruction={currentItem?.description || currentItem?.acceptanceCriteria}
+        orderNumber={currentItem?.orderIndex ?? currentItem?.order}
+        categoryTag={currentItem?.categoryTag}
+      />
     </div>
   );
 };

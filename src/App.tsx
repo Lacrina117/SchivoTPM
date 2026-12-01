@@ -14,6 +14,8 @@ import { Tickets } from './pages/Tickets';
 import { Admin } from './pages/Admin';
 import { Supervision } from './pages/Supervision';
 import { PlantIncidents } from './pages/PlantIncidents';
+import { LiveBoard } from './pages/LiveBoard';
+import { MachineHistory } from './pages/MachineHistory';
 
 const ProtectedLayout: React.FC = () => {
   const { isAuthenticated } = useAuth();
@@ -47,8 +49,29 @@ const ScanGuard: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   return <>{children}</>;
 };
 
+const LiveBoardGuard: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { isAuthenticated, isSupervisor } = useAuth();
+  if (!isAuthenticated) {
+    return <Navigate to="/login" replace />;
+  }
+  if (!isSupervisor) {
+    return <Navigate to="/" replace />;
+  }
+  return <>{children}</>;
+};
+
+const MachineHistoryGuard: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { canViewMachineHistory } = useAuth();
+  if (!canViewMachineHistory) {
+    return <Navigate to="/" replace />;
+  }
+  return <>{children}</>;
+};
+
 export const App: React.FC = () => {
-  const [showSplash, setShowSplash] = useState(true);
+  const [showSplash, setShowSplash] = useState(
+    () => typeof window === 'undefined' || !window.location.pathname.startsWith('/tablero-en-vivo')
+  );
   const handleSplashFinish = useCallback(() => setShowSplash(false), []);
 
   return (
@@ -60,6 +83,14 @@ export const App: React.FC = () => {
             <BrowserRouter>
               <Routes>
                 <Route path="/login" element={<Login />} />
+                <Route
+                  path="/tablero-en-vivo"
+                  element={
+                    <LiveBoardGuard>
+                      <LiveBoard />
+                    </LiveBoardGuard>
+                  }
+                />
                 <Route element={<ProtectedLayout />}>
                   <Route path="/" element={<Dashboard />} />
                   <Route
@@ -72,6 +103,14 @@ export const App: React.FC = () => {
                   />
                   <Route path="/audit/:assetId" element={<AuditExecution />} />
                   <Route path="/audit/:assetId/:templateId" element={<AuditExecution />} />
+                  <Route
+                    path="/maquina/:assetId/historial"
+                    element={
+                      <MachineHistoryGuard>
+                        <MachineHistory />
+                      </MachineHistoryGuard>
+                    }
+                  />
                   <Route path="/tickets" element={<Tickets />} />
                   <Route path="/findings" element={<Navigate to="/tickets" replace />} />
                   <Route

@@ -87,6 +87,23 @@ html.dark ::-webkit-scrollbar-thumb:hover {
   animation: scanline 2.6s ease-in-out infinite;
 }
 
+/* Tablero en Vivo: suave parpadeo de borde rojo para máquinas en paro / falla crítica */
+@keyframes liveBoardPulseRed {
+  0%,
+  100% {
+    border-color: rgba(244, 63, 94, 0.95);
+    box-shadow: 0 0 0 0 rgba(244, 63, 94, 0.35), 0 12px 32px -12px rgba(225, 29, 72, 0.45);
+  }
+  50% {
+    border-color: rgba(251, 113, 133, 0.4);
+    box-shadow: 0 0 0 6px rgba(244, 63, 94, 0.08), 0 12px 32px -12px rgba(225, 29, 72, 0.2);
+  }
+}
+
+.live-card-critical-pulse {
+  animation: liveBoardPulseRed 2.1s ease-in-out infinite;
+}
+
 /* Schivo 360 startup splash animations */
 @keyframes splashLogoIn {
   0% {
@@ -160,6 +177,9 @@ html.dark ::-webkit-scrollbar-thumb:hover {
   }
   .splash-ring-pulse {
     display: none;
+  }
+  .live-card-critical-pulse {
+    animation: none;
   }
 }
 

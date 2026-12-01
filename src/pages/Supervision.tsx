@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertOctagon,
   AlertTriangle,
+  Archive,
   BarChart3,
   BellRing,
   Building2,
@@ -17,7 +18,9 @@ import {
   FileSpreadsheet,
   Filter,
   HardHat,
+  History,
   KeyRound,
+  Layers,
   Lock,
   RefreshCw,
   Search,
@@ -25,6 +28,7 @@ import {
   ShieldCheck,
   Siren,
   Trash2,
+  Tv,
   UserCheck,
   UserPlus,
   Users,
@@ -45,8 +49,13 @@ import {
 import { useGemba } from '../context/GembaContext';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
+import { ArchiveBackupPanel } from '../components/ArchiveBackupPanel';
+import { AuditLogsPanel } from '../components/AuditLogsPanel';
+import { ChangeReasonModal } from '../components/ChangeReasonModal';
 import { PlantIncidentAlertBanner } from '../components/PlantIncidentAlertBanner';
 import { PlantIncidentsPanel } from '../components/PlantIncidentsPanel';
+import { TpmTemplatesManager } from '../components/TpmTemplatesManager';
+import { departmentToQuerySlug } from './LiveBoard';
 import {
   exportSupervisionReportToCsv,
   exportSupervisionReportToPdf,
@@ -75,7 +84,14 @@ import {
 } from '../types/database';
 
 type PeriodView = 'Hoy' | 'Semanal' | 'Mensual';
-type SupervisionTab = 'cumplimiento' | 'tickets' | 'incidencias' | 'personal';
+type SupervisionTab =
+  | 'cumplimiento'
+  | 'tickets'
+  | 'incidencias'
+  | 'plantillas'
+  | 'personal'
+  | 'auditoria'
+  | 'respaldo';
 
 interface FollowUpLog {
   assetId: string;
@@ -124,9 +140,11 @@ export const Supervision: React.FC = () => {
     profiles,
     assets,
     templates,
+    tpmTemplates,
     auditRuns,
     findings,
     plantIncidents,
+    auditLogs,
     createQuickTicket,
     refreshFromCloud,
     createEmployeeProfile,
@@ -138,8 +156,27 @@ export const Supervision: React.FC = () => {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const initialTabParam = searchParams.get('tab');
   const [activeTab, setActiveTab] = useState<SupervisionTab>(
-    initialTabParam === 'incidencias' && canViewPlantIncidents ? 'incidencias' : 'cumplimiento'
+    initialTabParam === 'incidencias' && canViewPlantIncidents
+      ? 'incidencias'
+      : initialTabParam === 'plantillas'
+        ? 'plantillas'
+        : initialTabParam === 'auditoria' && isSuperAdmin
+          ? 'auditoria'
+          : initialTabParam === 'respaldo' && isSuperAdmin
+            ? 'respaldo'
+            : 'cumplimiento'
   );
+
+  // ISO 9001 / 13485 mandatory ChangeReasonModal states
+  const [confirmEditProfileReasonOpen, setConfirmEditProfileReasonOpen] = useState(false);
+  const [pendingDeleteProfile, setPendingDeleteProfile] = useState<UserProfileRecord | null>(null);
+  const [isDeletingProfile, setIsDeletingProfile] = useState(false);
+
+  useEffect(() => {
+    if ((activeTab === 'auditoria' || activeTab === 'respaldo') && !isSuperAdmin) {
+      setActiveTab('cumplimiento');
+    }
+  }, [activeTab, isSuperAdmin]);
 
   // Department selector: visible & interactive only for super_admin; regular leaders are locked to their own department
   const [selectedDepartment, setSelectedDepartment] = useState<SupervisionDepartmentFilter>(
@@ -230,6 +267,8 @@ export const Supervision: React.FC = () => {
     }
     if (paramTab === 'incidencias' && canViewPlantIncidents) {
       setActiveTab('incidencias');
+    } else if (paramTab === 'plantillas') {
+      setActiveTab('plantillas');
     }
   }, [searchParams, canViewPlantIncidents]);
 
@@ -282,6 +321,14 @@ export const Supervision: React.FC = () => {
     if (selectedDepartment === 'Toda la Planta') return profiles;
     return profiles.filter((p) => (p.department ?? 'Maquinado') === selectedDepartment);
   }, [profiles, selectedDepartment]);
+
+  const deptReusableTemplatesCount = useMemo(() => {
+    return tpmTemplates.filter((tpl) => {
+      if (tpl.id.startsWith('machine-tpl-')) return false;
+      if (selectedDepartment === 'Toda la Planta') return true;
+      return (tpl.department ?? 'Maquinado') === selectedDepartment;
+    }).length;
+  }, [tpmTemplates, selectedDepartment]);
 
   const filteredDeptProfiles = useMemo(() => {
     const q = personnelSearch.trim().toLowerCase();
@@ -699,28 +746,65 @@ export const Supervision: React.FC = () => {
     setEditError(null);
   };
 
-  const handleSaveEditProfile = async (e: React.FormEvent) => {
+  const handleSaveEditProfile = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!editingProfile || !isSuperAdmin) return;
+    setEditError(null);
+    if (!editName.trim()) {
+      setEditError('El nombre completo es obligatorio.');
+      return;
+    }
+    setConfirmEditProfileReasonOpen(true);
+  };
+
+  const executeSaveEditProfile = async (reason: string) => {
     if (!editingProfile || !isSuperAdmin) return;
     setEditError(null);
     setIsSavingEdit(true);
     try {
-      const res = await updateEmployeeProfile({
-        employeeNumber: editingProfile.employeeNumber,
-        name: editName,
-        role: editRole,
-        department: editDept,
-        area: editArea.trim() || '',
-        shift: editShift,
-      });
+      const res = await updateEmployeeProfile(
+        {
+          employeeNumber: editingProfile.employeeNumber,
+          name: editName,
+          role: editRole,
+          department: editDept,
+          area: editArea.trim() || '',
+          shift: editShift,
+        },
+        reason
+      );
       if (!res.ok) {
         setEditError(res.error ?? 'No se pudo actualizar el perfil.');
+        setConfirmEditProfileReasonOpen(false);
         return;
       }
-      setToastMsg(`Usuario #${editingProfile.employeeNumber} actualizado correctamente.`);
+      setToastMsg(
+        `Usuario #${editingProfile.employeeNumber} actualizado y registrado en Bitácora de Auditoría.`
+      );
+      setConfirmEditProfileReasonOpen(false);
       setEditingProfile(null);
     } finally {
       setIsSavingEdit(false);
+    }
+  };
+
+  const executeSoftDeleteProfile = async (reason: string) => {
+    if (!pendingDeleteProfile || isDeletingProfile) return;
+    setIsDeletingProfile(true);
+    try {
+      const res = await deleteEmployeeProfile(pendingDeleteProfile.employeeNumber, reason);
+      if (!res.ok) {
+        setToastMsg(
+          res.error ?? `No se pudo desactivar a #${pendingDeleteProfile.employeeNumber}.`
+        );
+      } else {
+        setToastMsg(
+          `Usuario #${pendingDeleteProfile.employeeNumber} desactivado (Soft Delete) y registrado en Bitácora.`
+        );
+      }
+      setPendingDeleteProfile(null);
+    } finally {
+      setIsDeletingProfile(false);
     }
   };
 
@@ -761,6 +845,14 @@ export const Supervision: React.FC = () => {
 
         {/* Clean Unified Toolbar Actions */}
         <div className="flex flex-wrap items-center gap-2">
+          <Link
+            to={`/tablero-en-vivo?area=${departmentToQuerySlug(selectedDepartment)}`}
+            className="h-9 px-3.5 rounded-lg bg-[#091626] hover:bg-[#0E2A47] dark:bg-[#92C020] dark:hover:bg-[#7FA81A] text-white dark:text-[#091626] font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer transition-colors shadow-xs"
+          >
+            <Tv className="w-3.5 h-3.5 text-[#92C020] dark:text-[#091626]" />
+            <span>Abrir Tablero en Vivo</span>
+          </Link>
+
           {canReportPlantIncidents && (
             <button
               type="button"
@@ -879,6 +971,7 @@ export const Supervision: React.FC = () => {
           <button
             type="button"
             onClick={() => setToastMsg(null)}
+            aria-label="Cerrar aviso"
             className="p-1 rounded hover:bg-emerald-100 dark:hover:bg-emerald-500/20 cursor-pointer"
           >
             <X className="w-4 h-4" />
@@ -887,11 +980,11 @@ export const Supervision: React.FC = () => {
       )}
 
       {/* CLEAN HORIZONTAL UNDERLINE TABS */}
-      <div className="border-b border-slate-200 dark:border-slate-800 flex items-center gap-1 overflow-x-auto">
+      <div className="border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-x-1 gap-y-0.5">
         <button
           type="button"
           onClick={() => setActiveTab('cumplimiento')}
-          className={`relative h-11 px-4 text-xs sm:text-[13.5px] font-semibold inline-flex items-center gap-2 whitespace-nowrap cursor-pointer transition-colors ${
+          className={`relative h-11 px-3 text-xs sm:text-[13px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
             activeTab === 'cumplimiento'
               ? 'text-[#0E2A47] dark:text-white'
               : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
@@ -910,7 +1003,7 @@ export const Supervision: React.FC = () => {
         <button
           type="button"
           onClick={() => setActiveTab('tickets')}
-          className={`relative h-11 px-4 text-xs sm:text-[13.5px] font-semibold inline-flex items-center gap-2 whitespace-nowrap cursor-pointer transition-colors ${
+          className={`relative h-11 px-3 text-xs sm:text-[13px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
             activeTab === 'tickets'
               ? 'text-[#0E2A47] dark:text-white'
               : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
@@ -930,7 +1023,7 @@ export const Supervision: React.FC = () => {
           <button
             type="button"
             onClick={() => setActiveTab('incidencias')}
-            className={`relative h-11 px-4 text-xs sm:text-[13.5px] font-semibold inline-flex items-center gap-2 whitespace-nowrap cursor-pointer transition-colors ${
+            className={`relative h-11 px-3 text-xs sm:text-[13px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
               activeTab === 'incidencias'
                 ? 'text-[#0E2A47] dark:text-white'
                 : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
@@ -941,7 +1034,7 @@ export const Supervision: React.FC = () => {
                 activePlantIncidentsCount > 0 ? 'text-rose-500' : ''
               }`}
             />
-            <span>Incidencias de Planta</span>
+            <span>Incidencias</span>
             {activePlantIncidentsCount > 0 && (
               <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300 font-bold">
                 {activePlantIncidentsCount}
@@ -955,15 +1048,34 @@ export const Supervision: React.FC = () => {
 
         <button
           type="button"
+          onClick={() => setActiveTab('plantillas')}
+          className={`relative h-11 px-3 text-xs sm:text-[13px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+            activeTab === 'plantillas'
+              ? 'text-[#0E2A47] dark:text-white'
+              : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+          }`}
+        >
+          <Layers className="w-4 h-4 shrink-0" />
+          <span>Plantillas TPM</span>
+          <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
+            {deptReusableTemplatesCount}
+          </span>
+          {activeTab === 'plantillas' && (
+            <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[#0E2A47] dark:bg-[#92C020] rounded-full" />
+          )}
+        </button>
+
+        <button
+          type="button"
           onClick={() => setActiveTab('personal')}
-          className={`relative h-11 px-4 text-xs sm:text-[13.5px] font-semibold inline-flex items-center gap-2 whitespace-nowrap cursor-pointer transition-colors ${
+          className={`relative h-11 px-3 text-xs sm:text-[13px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
             activeTab === 'personal'
               ? 'text-[#0E2A47] dark:text-white'
               : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
           }`}
         >
           <Users className="w-4 h-4 shrink-0" />
-          <span>Personal del Área</span>
+          <span>Personal</span>
           <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
             {deptProfiles.length}
           </span>
@@ -971,7 +1083,72 @@ export const Supervision: React.FC = () => {
             <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[#0E2A47] dark:bg-[#92C020] rounded-full" />
           )}
         </button>
+
+        {isSuperAdmin && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('auditoria')}
+            className={`relative h-11 px-3 text-xs sm:text-[13px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+              activeTab === 'auditoria'
+                ? 'text-[#0E2A47] dark:text-white'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+            }`}
+          >
+            <ShieldCheck className="w-4 h-4 shrink-0 text-[#84B819]" />
+            <span>Bitácora de Auditoría</span>
+            <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
+              {auditLogs.length}
+            </span>
+            {activeTab === 'auditoria' && (
+              <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[#0E2A47] dark:bg-[#92C020] rounded-full" />
+            )}
+          </button>
+        )}
+
+        {isSuperAdmin && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('respaldo')}
+            className={`relative h-11 px-3 text-xs sm:text-[13px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+              activeTab === 'respaldo'
+                ? 'text-[#0E2A47] dark:text-white'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+            }`}
+          >
+            <Archive className="w-4 h-4 shrink-0 text-[#2E75B6] dark:text-sky-400" />
+            <span>Respaldo y Archivo</span>
+            {activeTab === 'respaldo' && (
+              <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[#0E2A47] dark:bg-[#92C020] rounded-full" />
+            )}
+          </button>
+        )}
       </div>
+
+      {/* ===================================================================== */}
+      {/* TAB: RESPALDO Y ARCHIVADO MENSUAL (SOLO super_admin · 21 CFR PART 11) */}
+      {/* ===================================================================== */}
+      {activeTab === 'respaldo' && isSuperAdmin && (
+        <ArchiveBackupPanel onNotify={setToastMsg} />
+      )}
+
+      {/* ===================================================================== */}
+      {/* TAB: BITÁCORA DE AUDITORÍA INMUTABLE (SOLO super_admin · ISO 9001/13485) */}
+      {/* ===================================================================== */}
+      {activeTab === 'auditoria' && isSuperAdmin && (
+        <AuditLogsPanel
+          initialDepartment={selectedDepartment === 'Toda la Planta' ? 'ALL' : selectedDepartment}
+        />
+      )}
+
+      {/* ===================================================================== */}
+      {/* TAB: PLANTILLAS TPM REUTILIZABLES (super_admin & supervisor)          */}
+      {/* ===================================================================== */}
+      {activeTab === 'plantillas' && (
+        <TpmTemplatesManager
+          departmentFilter={selectedDepartment}
+          onNotice={setToastMsg}
+        />
+      )}
 
       {/* ===================================================================== */}
       {/* TAB: INCIDENCIAS GENERALES DE PLANTA (Maquinado, Calidad & super_admin) */}
@@ -1107,6 +1284,29 @@ export const Supervision: React.FC = () => {
                           turno (permite entregas tardías al cierre).
                         </p>
                       </div>
+                    </div>
+                  ) : handoverAssets.length === 0 ? (
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-start gap-3">
+                        <div className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center shrink-0 mt-0.5">
+                          <Clock className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                        </div>
+                        <div>
+                          <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                            Sin máquinas registradas en {selectedDepartment}
+                          </p>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                            Da de alta tus estaciones en Administración para comenzar el monitoreo automático de entregas de turno.
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => navigate('/admin')}
+                        className="h-9 px-3.5 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white text-xs font-semibold cursor-pointer transition-colors"
+                      >
+                        Ir a Administración
+                      </button>
                     </div>
                   ) : missedTpmAlerts.length === 0 ? (
                     <div className="flex items-start gap-3">
@@ -1431,17 +1631,24 @@ export const Supervision: React.FC = () => {
                               }`}
                             >
                               <td className="py-3.5 px-4">
-                                <div className="flex items-center gap-2">
-                                  <span className="font-mono text-xs font-extrabold text-[#2E75B6] dark:text-cyan-400">
-                                    {row.assetCode}
-                                  </span>
-                                  <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
-                                    {row.area}
-                                  </span>
-                                </div>
-                                <p className="font-extrabold text-[#0E2A47] dark:text-white">
-                                  {row.assetName}
-                                </p>
+                                <button
+                                  type="button"
+                                  onClick={() => navigate(`/maquina/${row.asset.id}/historial`)}
+                                  title="Abrir Expediente Técnico / Historial de Máquina"
+                                  className="text-left group cursor-pointer"
+                                >
+                                  <div className="flex items-center gap-2">
+                                    <span className="font-mono text-xs font-extrabold text-[#2E75B6] dark:text-cyan-400 group-hover:underline">
+                                      {row.assetCode}
+                                    </span>
+                                    <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                                      {row.area}
+                                    </span>
+                                  </div>
+                                  <p className="font-extrabold text-[#0E2A47] dark:text-white group-hover:text-[#2E75B6] dark:group-hover:text-sky-300 transition-colors">
+                                    {row.assetName}
+                                  </p>
+                                </button>
                               </td>
 
                               <td className="py-3.5 px-4">
@@ -1491,38 +1698,49 @@ export const Supervision: React.FC = () => {
                               </td>
 
                               <td className="py-3.5 px-4 text-right">
-                                {isMissed ? (
+                                <div className="inline-flex items-center justify-end gap-1.5 flex-wrap">
                                   <button
                                     type="button"
-                                    onClick={() => {
-                                      setActiveAlertAsset({
-                                        asset: row.asset,
-                                        shift: row.shift,
-                                        responsibleName: row.responsibleName,
-                                        employeeNumber: row.employeeNumber,
-                                        overdueLabel: row.overdueLabel ?? 'Vencido',
-                                      });
-                                      setFollowUpNote(followUps[row.asset.id]?.action ?? '');
-                                    }}
-                                    className="min-h-10 px-3 rounded-lg bg-[#E05252] hover:bg-[#c43d3d] text-white text-xs font-extrabold cursor-pointer"
+                                    onClick={() => navigate(`/maquina/${row.asset.id}/historial`)}
+                                    className="min-h-9 px-3 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-[#0E2A47] dark:text-sky-300 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
                                   >
-                                    Seguimiento
+                                    <History className="w-3.5 h-3.5" />
+                                    <span>Historial de Máquina</span>
                                   </button>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      navigate(
-                                        row.asset.defaultTemplateId
-                                          ? `/audit/${row.asset.id}/${row.asset.defaultTemplateId}`
-                                          : `/audit/${row.asset.id}`
-                                      )
-                                    }
-                                    className="min-h-10 px-3 rounded-lg bg-[#B0CAD8] hover:bg-[#9AB9CA] text-[#0E2A47] dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 text-xs font-extrabold cursor-pointer"
-                                  >
-                                    Auditar
-                                  </button>
-                                )}
+
+                                  {isMissed ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setActiveAlertAsset({
+                                          asset: row.asset,
+                                          shift: row.shift,
+                                          responsibleName: row.responsibleName,
+                                          employeeNumber: row.employeeNumber,
+                                          overdueLabel: row.overdueLabel ?? 'Vencido',
+                                        });
+                                        setFollowUpNote(followUps[row.asset.id]?.action ?? '');
+                                      }}
+                                      className="min-h-9 px-3 rounded-lg bg-[#E05252] hover:bg-[#c43d3d] text-white text-xs font-extrabold cursor-pointer"
+                                    >
+                                      Seguimiento
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        navigate(
+                                          row.asset.defaultTemplateId
+                                            ? `/audit/${row.asset.id}/${row.asset.defaultTemplateId}`
+                                            : `/audit/${row.asset.id}`
+                                        )
+                                      }
+                                      className="min-h-9 px-3 rounded-lg bg-[#B0CAD8] hover:bg-[#9AB9CA] text-[#0E2A47] dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 text-xs font-extrabold cursor-pointer"
+                                    >
+                                      Auditar
+                                    </button>
+                                  )}
+                                </div>
                               </td>
                             </tr>
                           );
@@ -1769,7 +1987,7 @@ export const Supervision: React.FC = () => {
                     <select
                       value={empDepartment}
                       onChange={(e) => setEmpDepartment(e.target.value as Department)}
-                      className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm font-bold text-[#0E2A47] dark:text-white outline-none focus:border-[#2E75B6]"
+                      className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/80 border border-slate-300 dark:border-slate-700 text-sm font-semibold text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6]"
                     >
                       {DEPARTMENTS.map((d) => (
                         <option key={d} value={d}>
@@ -1828,7 +2046,7 @@ export const Supervision: React.FC = () => {
                     value={empNumber}
                     onChange={(e) => setEmpNumber(e.target.value)}
                     placeholder="Ej. 1045"
-                    className="w-full min-h-12 px-3.5 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-[#2E75B6] text-sm font-mono font-bold text-[#0E2A47] dark:text-white outline-none"
+                    className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/80 border border-slate-300 dark:border-slate-700 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] text-sm font-mono font-semibold text-slate-900 dark:text-white outline-none"
                   />
                 </div>
 
@@ -1842,7 +2060,7 @@ export const Supervision: React.FC = () => {
                     value={empName}
                     onChange={(e) => setEmpName(e.target.value)}
                     placeholder="Ej. Juan Carlos Pérez"
-                    className="w-full min-h-12 px-3.5 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-[#2E75B6] text-sm text-[#0E2A47] dark:text-white outline-none"
+                    className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/80 border border-slate-300 dark:border-slate-700 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] text-sm text-slate-900 dark:text-white outline-none"
                   />
                 </div>
 
@@ -1854,7 +2072,7 @@ export const Supervision: React.FC = () => {
                     <select
                       value={empShift}
                       onChange={(e) => setEmpShift(e.target.value as ShiftName)}
-                      className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none"
+                      className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/80 border border-slate-300 dark:border-slate-700 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] text-sm text-slate-900 dark:text-white outline-none"
                     >
                       <option value="Turno Día">Turno Día</option>
                       <option value="Turno Noche">Turno Noche</option>
@@ -1871,7 +2089,7 @@ export const Supervision: React.FC = () => {
                       <select
                         value={empArea}
                         onChange={(e) => setEmpArea(e.target.value as PlantArea)}
-                        className="w-full min-h-12 px-3 rounded-xl bg-[#ECEFF1] dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-[#0E2A47] dark:text-white outline-none"
+                        className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/80 border border-slate-300 dark:border-slate-700 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] text-sm text-slate-900 dark:text-white outline-none"
                       >
                         {(isSuperAdmin ? empRole : 'maquinista') !== 'maquinista' && (
                           <option value="">Todas las áreas</option>
@@ -2075,23 +2293,8 @@ export const Supervision: React.FC = () => {
 
                             <button
                               type="button"
-                              onClick={async () => {
-                                if (
-                                  window.confirm(
-                                    `¿Eliminar al usuario #${emp.employeeNumber} (${emp.name})?`
-                                  )
-                                ) {
-                                  const res = await deleteEmployeeProfile(emp.employeeNumber);
-                                  if (!res.ok) {
-                                    setToastMsg(
-                                      res.error ?? `No se pudo eliminar a #${emp.employeeNumber}.`
-                                    );
-                                  } else {
-                                    setToastMsg(`Usuario #${emp.employeeNumber} eliminado.`);
-                                  }
-                                }
-                              }}
-                              title="Eliminar usuario"
+                              onClick={() => setPendingDeleteProfile(emp)}
+                              title="Desactivar usuario (Soft Delete)"
                               className="w-8 h-8 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-500/15 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 flex items-center justify-center transition-colors cursor-pointer"
                             >
                               <Trash2 className="w-4 h-4" />
@@ -2439,6 +2642,58 @@ export const Supervision: React.FC = () => {
           </div>
         </div>
       )}
+      {/* ISO 9001 / 13485 Mandatory Change Reason Modal: Edit User / Role */}
+      <ChangeReasonModal
+        isOpen={confirmEditProfileReasonOpen && Boolean(editingProfile)}
+        title="Confirmar Cambio de Perfil / Rol de Usuario"
+        subtitle={
+          editingProfile
+            ? `Se actualizará el perfil de #${editingProfile.employeeNumber} (${editingProfile.name}).`
+            : undefined
+        }
+        badge={
+          editingProfile && editingProfile.role !== editRole
+            ? `Rol: ${getRoleBadgeLabel(editingProfile.role)} → ${getRoleBadgeLabel(editRole)}`
+            : editingProfile
+              ? `Usuario #${editingProfile.employeeNumber}`
+              : undefined
+        }
+        confirmLabel="Guardar Cambio"
+        suggestedReasons={[
+          'Promoción o cambio de puesto / rol autorizado',
+          'Reasignación de departamento o turno operativo',
+          'Corrección de datos de perfil de empleado',
+        ]}
+        isSubmitting={isSavingEdit}
+        onCancel={() => setConfirmEditProfileReasonOpen(false)}
+        onConfirm={(reason) => executeSaveEditProfile(reason)}
+      />
+
+      {/* ISO 9001 / 13485 Mandatory Change Reason Modal: Soft Delete User */}
+      <ChangeReasonModal
+        isOpen={Boolean(pendingDeleteProfile)}
+        title="Desactivar Usuario (Soft Delete)"
+        subtitle={
+          pendingDeleteProfile
+            ? `Se revocará el acceso operativo de #${pendingDeleteProfile.employeeNumber} (${pendingDeleteProfile.name}) preservando todo su historial de auditorías.`
+            : undefined
+        }
+        badge={
+          pendingDeleteProfile
+            ? `#${pendingDeleteProfile.employeeNumber} · ${getRoleBadgeLabel(pendingDeleteProfile.role)}`
+            : undefined
+        }
+        confirmLabel="Desactivar Usuario"
+        variant="danger"
+        suggestedReasons={[
+          'Baja de personal / término de relación laboral',
+          'Transferencia definitiva a otra planta o área',
+          'Cuenta duplicada o inactiva',
+        ]}
+        isSubmitting={isDeletingProfile}
+        onCancel={() => setPendingDeleteProfile(null)}
+        onConfirm={(reason) => executeSoftDeleteProfile(reason)}
+      />
     </div>
   );
 };

@@ -12,7 +12,11 @@ import {
   Eye,
   EyeOff,
   HardHat,
+  History,
+  Image as ImageIcon,
   KeyRound,
+  Layers,
+  Link2,
   ListChecks,
   Lock,
   Plus,
@@ -30,11 +34,14 @@ import {
 import { useGemba } from '../context/GembaContext';
 import { useAuth } from '../context/AuthContext';
 import { QrLabelModal } from '../components/QrLabelModal';
+import { TpmTemplatesManager } from '../components/TpmTemplatesManager';
+import { BatchAssignTemplateModal } from '../components/BatchAssignTemplateModal';
+import { ChangeReasonModal } from '../components/ChangeReasonModal';
 import {
   DEPARTMENTS,
+  resolveAssetTemplateId,
   type Asset,
   type AssetStatus,
-  type AuditTemplate,
   type ChecklistCategory,
   type ChecklistItem,
   type Department,
@@ -57,13 +64,13 @@ export const Admin: React.FC = () => {
     profiles,
     assets: allAssets,
     templates: allTemplates,
+    tpmTemplates: allTpmTemplates,
     refreshFromCloud,
     updateAssetStatus,
     addAsset,
     deleteAsset,
     saveMachineChecklist,
-    saveTemplate,
-    deleteTemplate,
+    assignTemplateToMachines,
     createEmployeeProfile,
     resetEmployeePassword,
     deleteEmployeeProfile,
@@ -92,9 +99,21 @@ export const Admin: React.FC = () => {
     if (isSuperAdmin) return allTemplates;
     const deptAssetIds = new Set(assets.map((a) => `machine-tpl-${a.id}`));
     return allTemplates.filter(
-      (t) => !t.id.startsWith('machine-tpl-') || deptAssetIds.has(t.id)
+      (t) =>
+        (!t.id.startsWith('machine-tpl-') && (t.department ?? 'Maquinado') === lockedDept) ||
+        deptAssetIds.has(t.id)
     );
-  }, [allTemplates, isSuperAdmin, assets]);
+  }, [allTemplates, isSuperAdmin, assets, lockedDept]);
+
+  const deptTpmTemplates = useMemo(() => {
+    if (isSuperAdmin) return allTpmTemplates;
+    return allTpmTemplates.filter((t) => (t.department ?? 'Maquinado') === lockedDept);
+  }, [allTpmTemplates, isSuperAdmin, lockedDept]);
+
+  const reusableTpmTemplates = useMemo(
+    () => deptTpmTemplates.filter((t) => !t.id.startsWith('machine-tpl-')),
+    [deptTpmTemplates]
+  );
 
   const closeQrModal = useCallback(() => {
     setQrModalAsset(null);
@@ -127,9 +146,65 @@ export const Admin: React.FC = () => {
   const [assetDepartment, setAssetDepartment] = useState<Department>(
     isSuperAdmin ? activeDepartment : lockedDept
   );
+  const [assetTemplateId, setAssetTemplateId] = useState<string>('');
   const [assetFormError, setAssetFormError] = useState<string | null>(null);
   const [isSavingAsset, setIsSavingAsset] = useState(false);
   const [isRefreshingProfiles, setIsRefreshingProfiles] = useState(false);
+  const [showBatchAssignModal, setShowBatchAssignModal] = useState(false);
+  const [editTemplateTargetId, setEditTemplateTargetId] = useState<string | null>(null);
+
+  // ISO 9001 / 13485 mandatory ChangeReasonModal action state
+  const [pendingIsoAction, setPendingIsoAction] = useState<
+    | { type: 'delete_user'; emp: UserProfileRecord }
+    | { type: 'delete_asset'; asset: Asset }
+    | { type: 'status_asset'; asset: Asset; nextStatus: AssetStatus }
+    | null
+  >(null);
+  const [isExecutingIsoAction, setIsExecutingIsoAction] = useState(false);
+
+  const handleConfirmIsoAction = async (reason: string) => {
+    if (!pendingIsoAction || isExecutingIsoAction) return;
+    setIsExecutingIsoAction(true);
+    try {
+      if (pendingIsoAction.type === 'delete_user') {
+        const { emp } = pendingIsoAction;
+        const res = await deleteEmployeeProfile(emp.employeeNumber, reason);
+        if (!res.ok) {
+          setGlobalNotice(res.error ?? `No se pudo desactivar a #${emp.employeeNumber}.`);
+        } else {
+          setGlobalNotice(
+            `Usuario #${emp.employeeNumber} desactivado (Soft Delete) y registrado en Bitácora.`
+          );
+        }
+      } else if (pendingIsoAction.type === 'delete_asset') {
+        const { asset } = pendingIsoAction;
+        if (configuringAsset?.id === asset.id) {
+          setConfiguringAsset(null);
+        }
+        const res = await deleteAsset(asset.id, reason);
+        if (!res.ok) {
+          setGlobalNotice(res.error ?? `No se pudo desactivar la máquina ${asset.code}.`);
+        } else {
+          setGlobalNotice(
+            `Máquina ${asset.code} desactivada (Soft Delete) y registrada en Bitácora.`
+          );
+        }
+      } else if (pendingIsoAction.type === 'status_asset') {
+        const { asset, nextStatus } = pendingIsoAction;
+        const res = await updateAssetStatus(asset.id, nextStatus, reason);
+        if (!res.ok) {
+          setGlobalNotice(res.error ?? `No se pudo cambiar el estatus de ${asset.code}.`);
+        } else {
+          setGlobalNotice(
+            `Estatus de ${asset.code} cambiado a ${nextStatus} y registrado en Bitácora.`
+          );
+        }
+      }
+      setPendingIsoAction(null);
+    } finally {
+      setIsExecutingIsoAction(false);
+    }
+  };
 
   // --- PER-MACHINE TPM / 5S STEP BUILDER STATE ---
   const [configuringAsset, setConfiguringAsset] = useState<Asset | null>(null);
@@ -144,15 +219,12 @@ export const Admin: React.FC = () => {
   const [adminQrError, setAdminQrError] = useState<string | null>(null);
   const adminScannerRef = useRef<Html5Qrcode | null>(null);
 
-  // --- GENERAL TEMPLATE EDITOR STATE ---
-  const [editingTemplate, setEditingTemplate] = useState<AuditTemplate | null>(null);
-  const [isSavingTemplate, setIsSavingTemplate] = useState(false);
-
   const openMachineStepEditor = useCallback(
     (asset: Asset) => {
+      const assignedId = resolveAssetTemplateId(asset);
       const existingTpl =
         templates.find((t) => t.id === `machine-tpl-${asset.id}`) ??
-        templates.find((t) => t.id === asset.defaultTemplateId);
+        templates.find((t) => t.id === assignedId);
 
       setConfiguringAsset(asset);
       setMachineItemsDraft(
@@ -346,14 +418,19 @@ export const Admin: React.FC = () => {
     setAssetFormError(null);
     setIsSavingAsset(true);
     try {
+      const targetDept = isSuperAdmin ? assetDepartment : lockedDept;
+      const chosenTpl = reusableTpmTemplates.find(
+        (t) => t.id === assetTemplateId && t.department === targetDept
+      );
       const res = await addAsset({
         code: cleanCode,
         name: assetName,
         model: assetModel || 'Equipo CNC',
         area: assetArea,
-        department: isSuperAdmin ? assetDepartment : lockedDept,
+        department: targetDept,
         operator: 'Por asignar',
-        defaultTemplateId: '',
+        templateId: chosenTpl?.id,
+        defaultTemplateId: chosenTpl?.id ?? '',
       });
 
       if (!res.ok || !res.asset) {
@@ -365,12 +442,19 @@ export const Admin: React.FC = () => {
       setAssetCode('');
       setAssetName('');
       setAssetModel('');
+      setAssetTemplateId('');
       setShowNewAssetForm(false);
-      // Open its per-machine TPM/5S step configurator immediately!
-      openMachineStepEditor(created);
-      setGlobalNotice(
-        `Máquina ${created.code} (${created.name}) creada. Ahora agrega los puntos de TPM / 5S a revisar.`
-      );
+
+      if (chosenTpl) {
+        setGlobalNotice(
+          `Máquina ${created.code} (${created.name}) creada y vinculada a "${chosenTpl.name}" (${chosenTpl.items.length} puntos).`
+        );
+      } else {
+        openMachineStepEditor(created);
+        setGlobalNotice(
+          `Máquina ${created.code} (${created.name}) creada. Ahora asigna una Plantilla TPM o agrega sus puntos.`
+        );
+      }
     } finally {
       setIsSavingAsset(false);
     }
@@ -447,30 +531,6 @@ export const Admin: React.FC = () => {
     }
   };
 
-  // --- HANDLERS: GENERAL TEMPLATES ---
-  const startNewTemplate = () => {
-    setGlobalNotice(null);
-    setEditingTemplate({
-      id: `tpl-${Date.now()}`,
-      name: 'Nuevo Checklist General',
-      category: 'TPM',
-      estimatedMinutes: 5,
-      frequency: 'Diario',
-      applicableAreas: ['GROB 350', 'Nakamura-Tome'],
-      items: [
-        {
-          id: `item-${Date.now()}-1`,
-          order: 1,
-          title: 'Verificación Inicial de Seguridad',
-          question: '¿El equipo y sus guardas están libres de obstrucciones y en condición segura?',
-          acceptanceCriteria: 'Guardas cerradas, paro de emergencia operativo y área despejada.',
-          categoryTag: 'Seguridad',
-          criticalSafety: true,
-        },
-      ],
-    });
-  };
-
   const visibleProfiles = isSuperAdmin
     ? profiles
     : profiles.filter((p) => (p.department ?? 'Maquinado') === lockedDept);
@@ -509,6 +569,7 @@ export const Admin: React.FC = () => {
           <button
             type="button"
             onClick={() => setGlobalNotice(null)}
+            aria-label="Cerrar aviso"
             className="p-1 rounded hover:bg-emerald-100 dark:hover:bg-emerald-500/20 cursor-pointer"
           >
             <X className="w-4 h-4" />
@@ -567,9 +628,9 @@ export const Admin: React.FC = () => {
           }`}
         >
           <ClipboardList className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 hidden min-[380px]:inline-block" />
-          <span>Plantillas</span>
+          <span>Plantillas TPM</span>
           <span className="font-mono text-[10.5px] sm:text-[11px] px-1 sm:px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
-            {templates.length}
+            {reusableTpmTemplates.length}
           </span>
           {activeTab === 'templates' && (
             <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[#0E2A47] dark:bg-[#92C020] rounded-full" />
@@ -929,23 +990,8 @@ export const Admin: React.FC = () => {
                             </button>
                             <button
                               type="button"
-                              onClick={async () => {
-                                if (
-                                  window.confirm(
-                                    `¿Eliminar al usuario #${emp.employeeNumber} (${emp.name})?`
-                                  )
-                                ) {
-                                  const res = await deleteEmployeeProfile(emp.employeeNumber);
-                                  if (!res.ok) {
-                                    setGlobalNotice(
-                                      res.error ?? `No se pudo eliminar a #${emp.employeeNumber}.`
-                                    );
-                                  } else {
-                                    setGlobalNotice(`Usuario #${emp.employeeNumber} eliminado.`);
-                                  }
-                                }
-                              }}
-                              title="Eliminar usuario"
+                              onClick={() => setPendingIsoAction({ type: 'delete_user', emp })}
+                              title="Desactivar usuario (Soft Delete)"
                               className="w-8 h-8 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-500/15 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
                             >
                               <Trash2 className="w-4 h-4" />
@@ -1037,6 +1083,17 @@ export const Admin: React.FC = () => {
               Registra tus equipos o escanea su QR para definir sus puntos exactos de TPM / 5S e imprimir etiquetas.
             </p>
             <div className="flex flex-wrap gap-2">
+              {assets.length > 0 && reusableTpmTemplates.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowBatchAssignModal(true)}
+                  className="h-9 px-3.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-500/15 dark:hover:bg-emerald-500/25 border border-emerald-200 dark:border-emerald-500/30 text-emerald-800 dark:text-emerald-300 font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Link2 className="w-4 h-4" />
+                  <span>Asignar Plantilla en Lote</span>
+                </button>
+              )}
+
               {assets.length > 0 && (
                 <button
                   type="button"
@@ -1145,7 +1202,10 @@ export const Admin: React.FC = () => {
                     </label>
                     <select
                       value={assetDepartment}
-                      onChange={(e) => setAssetDepartment(e.target.value as Department)}
+                      onChange={(e) => {
+                        setAssetDepartment(e.target.value as Department);
+                        setAssetTemplateId('');
+                      }}
                       className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6]"
                     >
                       {DEPARTMENTS.map((dept) => (
@@ -1156,6 +1216,30 @@ export const Admin: React.FC = () => {
                     </select>
                   </div>
                 )}
+
+                <div className="space-y-1 sm:col-span-2 lg:col-span-2">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5 text-[#0E2A47] dark:text-sky-400" />
+                    Asignar Plantilla TPM (Opcional)
+                  </label>
+                  <select
+                    value={assetTemplateId}
+                    onChange={(e) => setAssetTemplateId(e.target.value)}
+                    className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6]"
+                  >
+                    <option value="">Sin plantilla (configurar puntos propios)</option>
+                    {reusableTpmTemplates
+                      .filter(
+                        (t) =>
+                          t.department === (isSuperAdmin ? assetDepartment : lockedDept)
+                      )
+                      .map((tpl) => (
+                        <option key={tpl.id} value={tpl.id}>
+                          {tpl.name} ({tpl.items.length} puntos)
+                        </option>
+                      ))}
+                  </select>
+                </div>
               </div>
 
               {assetFormError && (
@@ -1174,7 +1258,9 @@ export const Admin: React.FC = () => {
                   <span>
                     {isSavingAsset
                       ? 'Guardando máquina...'
-                      : 'Guardar y Configurar Puntos TPM / 5S'}
+                      : assetTemplateId
+                        ? 'Guardar Máquina con Plantilla Asignada'
+                        : 'Guardar y Configurar Puntos TPM / 5S'}
                   </span>
                 </button>
               </div>
@@ -1361,11 +1447,26 @@ export const Admin: React.FC = () => {
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {assets.map((asset) => {
+                const assignedTplId = resolveAssetTemplateId(asset);
                 const machineTpl =
-                  templates.find((t) => t.id === asset.defaultTemplateId) ??
+                  templates.find((t) => t.id === assignedTplId) ??
                   templates.find(
-                    (t) => !t.id.startsWith('machine-tpl-') && t.applicableAreas.includes(asset.area)
+                    (t) =>
+                      !t.id.startsWith('machine-tpl-') &&
+                      (t.department ?? 'Maquinado') === (asset.department ?? 'Maquinado') &&
+                      t.applicableAreas.includes(asset.area)
                   );
+                const isLinkedToSharedTpl = Boolean(
+                  assignedTplId &&
+                    !assignedTplId.startsWith('machine-tpl-') &&
+                    reusableTpmTemplates.some((t) => t.id === assignedTplId)
+                );
+                const deptOptions = reusableTpmTemplates.filter(
+                  (t) => t.department === (asset.department ?? 'Maquinado')
+                );
+                const refPhotosCount = machineTpl
+                  ? machineTpl.items.filter((pt) => Boolean(pt.referenceImageUrl)).length
+                  : 0;
                 const dotColor =
                   asset.status === 'Operativa'
                     ? 'bg-emerald-500'
@@ -1409,26 +1510,8 @@ export const Admin: React.FC = () => {
                         </button>
                         <button
                           type="button"
-                          onClick={async () => {
-                            if (
-                              window.confirm(
-                                `¿Eliminar la máquina ${asset.code} (${asset.name}) y sus puntos TPM configurados?`
-                              )
-                            ) {
-                              if (configuringAsset?.id === asset.id) {
-                                setConfiguringAsset(null);
-                              }
-                              const res = await deleteAsset(asset.id);
-                              if (!res.ok) {
-                                setGlobalNotice(
-                                  res.error ?? `No se pudo eliminar la máquina ${asset.code}.`
-                                );
-                              } else {
-                                setGlobalNotice(`Máquina ${asset.code} eliminada.`);
-                              }
-                            }
-                          }}
-                          title="Eliminar máquina"
+                          onClick={() => setPendingIsoAction({ type: 'delete_asset', asset })}
+                          title="Desactivar máquina (Soft Delete)"
                           className="w-8 h-8 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-500/15 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 flex items-center justify-center cursor-pointer transition-colors"
                         >
                           <Trash2 className="w-4 h-4" />
@@ -1436,11 +1519,65 @@ export const Admin: React.FC = () => {
                       </div>
                     </div>
 
+                    {/* Inline Centralized TPM Template Selector */}
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Layers className="w-3.5 h-3.5 text-[#0E2A47] dark:text-sky-400" />
+                          Asignar Plantilla TPM
+                        </span>
+                        {isLinkedToSharedTpl && (
+                          <span className="text-[10.5px] font-semibold text-emerald-700 dark:text-emerald-400">
+                            Centralizada
+                          </span>
+                        )}
+                      </label>
+                      <select
+                        value={isLinkedToSharedTpl ? assignedTplId : ''}
+                        onChange={async (e) => {
+                          const nextTplId = e.target.value;
+                          if (!nextTplId) {
+                            await assignTemplateToMachines(null, [], [asset.id]);
+                            setGlobalNotice(
+                              `Plantilla desvinculada de ${asset.code} (${asset.name}).`
+                            );
+                            return;
+                          }
+                          const chosen = deptOptions.find((t) => t.id === nextTplId);
+                          await assignTemplateToMachines(nextTplId, [asset.id]);
+                          setGlobalNotice(
+                            `Máquina ${asset.code} (${asset.name}) vinculada a "${chosen?.name ?? nextTplId}".`
+                          );
+                        }}
+                        aria-label={`Plantilla TPM asignada a ${asset.code}`}
+                        className="w-full h-9 px-2.5 rounded-lg bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 focus:border-[#0E2A47] dark:focus:border-[#2E75B6] text-xs font-semibold text-slate-800 dark:text-slate-200 outline-none cursor-pointer"
+                      >
+                        <option value="">
+                          {assignedTplId.startsWith('machine-tpl-')
+                            ? 'Checklist propio de esta máquina (cambiar a plantilla...)'
+                            : '— Seleccionar plantilla TPM —'}
+                        </option>
+                        {deptOptions.map((tpl) => (
+                          <option key={tpl.id} value={tpl.id}>
+                            {tpl.name} ({tpl.items.length} pts)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
                     {machineTpl && (
                       <div className="rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 p-3 space-y-1.5">
-                        <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
-                          Puntos TPM / 5S asignados ({machineTpl.items.length})
-                        </p>
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                            {machineTpl.name} ({machineTpl.items.length} pts)
+                          </p>
+                          {refPhotosCount > 0 && (
+                            <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[#0E2A47] dark:text-sky-400">
+                              <ImageIcon className="w-3 h-3" />
+                              {refPhotosCount} foto(s) ref.
+                            </span>
+                          )}
+                        </div>
                         <div className="flex flex-wrap gap-1.5">
                           {machineTpl.items.slice(0, 4).map((pt) => (
                             <span
@@ -1460,20 +1597,36 @@ export const Admin: React.FC = () => {
                     )}
 
                     <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-100 dark:border-slate-800/80">
-                      <button
-                        type="button"
-                        onClick={() => openMachineStepEditor(asset)}
-                        className="h-9 flex-1 px-3 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-                      >
-                        <ListChecks className="w-3.5 h-3.5" />
-                        <span>Configurar Puntos TPM</span>
-                      </button>
+                      {isLinkedToSharedTpl ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditTemplateTargetId(assignedTplId);
+                            setActiveTab('templates');
+                          }}
+                          className="min-h-9 min-w-[148px] py-1.5 flex-1 px-3 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                        >
+                          <Edit3 className="w-3.5 h-3.5 shrink-0" />
+                          <span>Editar Plantilla</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => openMachineStepEditor(asset)}
+                          className="min-h-9 min-w-[148px] py-1.5 flex-1 px-3 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                        >
+                          <ListChecks className="w-3.5 h-3.5 shrink-0" />
+                          <span>Configurar Puntos</span>
+                        </button>
+                      )}
 
                       <select
                         value={asset.status}
-                        onChange={(e) =>
-                          void updateAssetStatus(asset.id, e.target.value as AssetStatus)
-                        }
+                        onChange={(e) => {
+                          const nextStatus = e.target.value as AssetStatus;
+                          if (nextStatus === asset.status) return;
+                          setPendingIsoAction({ type: 'status_asset', asset, nextStatus });
+                        }}
                         aria-label={`Estatus de ${asset.code}`}
                         className="h-9 px-2.5 rounded-lg bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 outline-none cursor-pointer"
                       >
@@ -1484,10 +1637,20 @@ export const Admin: React.FC = () => {
 
                       <button
                         type="button"
+                        onClick={() => navigate(`/maquina/${asset.id}/historial`)}
+                        title="Ver Expediente Técnico / Historial de Máquina"
+                        className="h-9 px-3 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-[#0E2A47] dark:text-sky-300 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+                      >
+                        <History className="w-3.5 h-3.5" />
+                        <span>Historial</span>
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={() =>
                           navigate(
-                            asset.defaultTemplateId
-                              ? `/audit/${asset.id}/${asset.defaultTemplateId}`
+                            assignedTplId
+                              ? `/audit/${asset.id}/${assignedTplId}`
                               : `/audit/${asset.id}`
                           )
                         }
@@ -1506,263 +1669,14 @@ export const Admin: React.FC = () => {
       )}
 
       {/* ===================================================================== */}
-      {/* TAB 3: GENERAL TEMPLATES                                              */}
+      {/* TAB 3: REUSABLE TPM TEMPLATES MANAGER (WITH REFERENCE IMAGES)         */}
       {/* ===================================================================== */}
       {activeTab === 'templates' && (
-        <div className="space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-              Administra plantillas generales o edita las plantillas específicas por máquina.
-            </p>
-            {!editingTemplate && (
-              <button
-                type="button"
-                onClick={startNewTemplate}
-                className="h-9 px-4 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-              >
-                <Plus className="w-4 h-4" />
-                <span>Nueva Plantilla General</span>
-              </button>
-            )}
-          </div>
-
-          {editingTemplate ? (
-            <div className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-5 space-y-4">
-              <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
-                <h2 className="text-base font-bold text-slate-900 dark:text-white tracking-tight">
-                  Editar Plantilla
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => setEditingTemplate(null)}
-                  className="h-8 px-3 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
-                >
-                  Cancelar
-                </button>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                <input
-                  type="text"
-                  value={editingTemplate.name}
-                  onChange={(e) =>
-                    setEditingTemplate({ ...editingTemplate, name: e.target.value })
-                  }
-                  placeholder="Nombre de la plantilla"
-                  className="sm:col-span-2 h-10 px-3 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6]"
-                />
-                <select
-                  value={editingTemplate.category}
-                  onChange={(e) =>
-                    setEditingTemplate({
-                      ...editingTemplate,
-                      category: e.target.value as ChecklistCategory,
-                    })
-                  }
-                  className="h-10 px-3 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none"
-                >
-                  {CATEGORIES.map((cat) => (
-                    <option key={cat} value={cat}>
-                      {cat}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="space-y-2">
-                {editingTemplate.items.map((item, idx) => (
-                  <div
-                    key={item.id}
-                    className="rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 p-3 space-y-2"
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono text-xs font-semibold text-slate-400 w-6">
-                        {idx + 1}.
-                      </span>
-                      <input
-                        type="text"
-                        value={item.title}
-                        onChange={(e) =>
-                          setEditingTemplate({
-                            ...editingTemplate,
-                            items: editingTemplate.items.map((it) =>
-                              it.id === item.id
-                                ? {
-                                    ...it,
-                                    title: e.target.value,
-                                    question: `¿Se revisó "${e.target.value}" y cumple con el estándar establecido?`,
-                                  }
-                                : it
-                            ),
-                          })
-                        }
-                        placeholder="Título del punto"
-                        className="flex-1 h-9 px-3 rounded-lg bg-white dark:bg-[#0F1928] border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none"
-                      />
-                      <button
-                        type="button"
-                        disabled={editingTemplate.items.length <= 1}
-                        onClick={() =>
-                          setEditingTemplate({
-                            ...editingTemplate,
-                            items: editingTemplate.items
-                              .filter((it) => it.id !== item.id)
-                              .map((it, i) => ({ ...it, order: i + 1 })),
-                          })
-                        }
-                        title="Eliminar punto"
-                        className="w-8 h-8 rounded-md hover:bg-rose-50 dark:hover:bg-rose-500/15 text-slate-400 hover:text-rose-600 disabled:opacity-35 flex items-center justify-center shrink-0 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                    <input
-                      type="text"
-                      value={item.acceptanceCriteria}
-                      onChange={(e) =>
-                        setEditingTemplate({
-                          ...editingTemplate,
-                          items: editingTemplate.items.map((it) =>
-                            it.id === item.id ? { ...it, acceptanceCriteria: e.target.value } : it
-                          ),
-                        })
-                      }
-                      placeholder="Criterio de aceptación"
-                      className="w-full h-9 px-3 rounded-lg bg-white dark:bg-[#0F1928] border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 outline-none"
-                    />
-                  </div>
-                ))}
-              </div>
-              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setEditingTemplate({
-                      ...editingTemplate,
-                      items: [
-                        ...editingTemplate.items,
-                        {
-                          id: `item-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-                          order: editingTemplate.items.length + 1,
-                          title: 'Nuevo punto de revisión',
-                          question: '¿Cumple con el estándar?',
-                          acceptanceCriteria: 'Dentro de especificación.',
-                          categoryTag: editingTemplate.category,
-                        },
-                      ],
-                    })
-                  }
-                  className="h-9 px-3.5 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer"
-                >
-                  + Agregar Punto
-                </button>
-                <button
-                  type="button"
-                  disabled={
-                    isSavingTemplate ||
-                    !editingTemplate.name.trim() ||
-                    editingTemplate.items.length === 0 ||
-                    editingTemplate.items.some((it) => !it.title.trim())
-                  }
-                  onClick={async () => {
-                    if (
-                      isSavingTemplate ||
-                      !editingTemplate.name.trim() ||
-                      editingTemplate.items.length === 0 ||
-                      editingTemplate.items.some((it) => !it.title.trim())
-                    ) {
-                      return;
-                    }
-                    setIsSavingTemplate(true);
-                    try {
-                      const res = await saveTemplate({
-                        ...editingTemplate,
-                        name: editingTemplate.name.trim(),
-                        items: editingTemplate.items.map((it) => ({
-                          ...it,
-                          title: it.title.trim(),
-                          question:
-                            it.question.trim() || `¿Se revisó "${it.title.trim()}" y cumple?`,
-                        })),
-                      });
-                      if (!res.ok) {
-                        setGlobalNotice(res.error ?? 'No se pudo guardar la plantilla.');
-                        return;
-                      }
-                      setGlobalNotice(`Plantilla "${editingTemplate.name.trim()}" actualizada.`);
-                      setEditingTemplate(null);
-                    } finally {
-                      setIsSavingTemplate(false);
-                    }
-                  }}
-                  className="h-9 px-4 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer transition-colors"
-                >
-                  {isSavingTemplate ? 'Guardando...' : 'Guardar Cambios'}
-                </button>
-              </div>
-            </div>
-          ) : templates.length === 0 ? (
-            <div className="rounded-xl bg-white dark:bg-[#0F1928] border border-dashed border-slate-200 dark:border-slate-800 p-10 text-center space-y-2">
-              <ClipboardList className="w-8 h-8 text-slate-400 mx-auto stroke-[1.75]" />
-              <p className="text-sm font-semibold text-slate-900 dark:text-white">
-                Sin plantillas creadas todavía
-              </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Crea una plantilla general o configura puntos directamente desde cada máquina.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-2.5">
-              {templates.map((tpl) => (
-                <div
-                  key={tpl.id}
-                  className="rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                >
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold">
-                        {tpl.category}
-                      </span>
-                      <span className="text-xs text-slate-500 dark:text-slate-400">
-                        {tpl.items.length} puntos · {tpl.frequency}
-                      </span>
-                    </div>
-                    <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white mt-1">
-                      {tpl.name}
-                    </h3>
-                  </div>
-
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setEditingTemplate(JSON.parse(JSON.stringify(tpl)) as AuditTemplate)
-                      }
-                      className="h-9 px-3.5 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
-                    >
-                      <Edit3 className="w-3.5 h-3.5" />
-                      <span>Editar</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        if (window.confirm(`¿Eliminar la plantilla "${tpl.name}"?`)) {
-                          const res = await deleteTemplate(tpl.id);
-                          if (!res.ok) {
-                            setGlobalNotice(res.error ?? 'No se pudo eliminar la plantilla.');
-                          } else {
-                            setGlobalNotice(`Plantilla "${tpl.name}" eliminada.`);
-                          }
-                        }
-                      }}
-                      className="w-9 h-9 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-500/15 text-slate-400 hover:text-rose-600 flex items-center justify-center cursor-pointer transition-colors"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        <TpmTemplatesManager
+          onNotice={setGlobalNotice}
+          initialEditTemplateId={editTemplateTargetId}
+          onClearInitialEdit={() => setEditTemplateTargetId(null)}
+        />
       )}
 
       {/* Admin QR Scanner Modal */}
@@ -1805,10 +1719,76 @@ export const Admin: React.FC = () => {
         </div>
       )}
 
+      <BatchAssignTemplateModal
+        isOpen={showBatchAssignModal}
+        onClose={() => setShowBatchAssignModal(false)}
+        template={null}
+        templates={deptTpmTemplates}
+        assets={assets}
+        onApplied={(msg) => setGlobalNotice(msg)}
+      />
+
       <QrLabelModal
         asset={qrModalAsset}
         batchAssets={qrBatchAssets}
         onClose={closeQrModal}
+      />
+
+      <ChangeReasonModal
+        isOpen={Boolean(pendingIsoAction)}
+        title={
+          pendingIsoAction?.type === 'delete_user'
+            ? 'Desactivar Usuario (Soft Delete)'
+            : pendingIsoAction?.type === 'delete_asset'
+              ? 'Desactivar Máquina (Soft Delete)'
+              : 'Cambiar Estatus de Máquina'
+        }
+        subtitle={
+          pendingIsoAction?.type === 'delete_user'
+            ? `Se desactivará el acceso de #${pendingIsoAction.emp.employeeNumber} (${pendingIsoAction.emp.name}) preservando todo su historial.`
+            : pendingIsoAction?.type === 'delete_asset'
+              ? `Se ocultará el equipo ${pendingIsoAction.asset.code} (${pendingIsoAction.asset.name}) de la operación diaria sin borrar su historial ni expediente.`
+              : pendingIsoAction?.type === 'status_asset'
+                ? `Cambio manual de estatus en ${pendingIsoAction.asset.code} (${pendingIsoAction.asset.name}).`
+                : undefined
+        }
+        badge={
+          pendingIsoAction?.type === 'status_asset'
+            ? `${pendingIsoAction.asset.status} → ${pendingIsoAction.nextStatus}`
+            : pendingIsoAction?.type === 'delete_asset'
+              ? pendingIsoAction.asset.code
+              : pendingIsoAction?.type === 'delete_user'
+                ? `#${pendingIsoAction.emp.employeeNumber}`
+                : undefined
+        }
+        confirmLabel={
+          pendingIsoAction?.type === 'status_asset'
+            ? 'Actualizar Estatus'
+            : 'Confirmar Desactivación'
+        }
+        variant={pendingIsoAction?.type === 'status_asset' ? 'primary' : 'danger'}
+        suggestedReasons={
+          pendingIsoAction?.type === 'delete_user'
+            ? [
+                'Baja de personal / término de relación laboral',
+                'Transferencia a otro departamento o planta',
+                'Cuenta duplicada o inactiva',
+              ]
+            : pendingIsoAction?.type === 'delete_asset'
+              ? [
+                  'Equipo retirado de línea / fuera de servicio definitivo',
+                  'Reubicación o reemplazo de maquinaria',
+                  'Registro duplicado en catálogo',
+                ]
+              : [
+                  'Liberación de equipo tras mantenimiento correctivo',
+                  'Paro preventivo por inspección de ingeniería / calidad',
+                  'Ajuste de estado operativo verificado en piso',
+                ]
+        }
+        isSubmitting={isExecutingIsoAction}
+        onCancel={() => setPendingIsoAction(null)}
+        onConfirm={(reason) => handleConfirmIsoAction(reason)}
       />
     </div>
   );

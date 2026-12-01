@@ -1,10 +1,15 @@
-import { offlineDb } from './offlineDb';
+import { offlineDb, putTpmTemplateInDb } from './offlineDb';
 import { isSupabaseConfigured, supabaseService } from './supabase';
 
 export interface SyncStatusSnapshot {
   pendingAuditsCount: number;
   pendingTicketsCount: number;
   pendingPlantIncidentsCount: number;
+  pendingTpmTemplatesCount: number;
+  pendingAssetLinksCount: number;
+  pendingMachineNotesCount: number;
+  pendingAuditLogsCount: number;
+  pendingElectronicSignaturesCount: number;
   totalPendingCount: number;
   isSyncing: boolean;
   lastSyncedAt: string;
@@ -75,17 +80,43 @@ class OfflineSyncService {
   }
 
   async getSnapshot(): Promise<SyncStatusSnapshot> {
-    const [pendingAuditsCount, pendingTicketsCount, pendingPlantIncidentsCount] =
-      await Promise.all([
-        offlineDb.pendingAudits.count(),
-        offlineDb.pendingTickets.count(),
-        offlineDb.pendingPlantIncidents.count(),
-      ]);
+    const [
+      pendingAuditsCount,
+      pendingTicketsCount,
+      pendingPlantIncidentsCount,
+      pendingTpmTemplatesCount,
+      pendingAssetLinksCount,
+      pendingMachineNotesCount,
+      pendingAuditLogsCount,
+      pendingElectronicSignaturesCount,
+    ] = await Promise.all([
+      offlineDb.pendingAudits.count(),
+      offlineDb.pendingTickets.count(),
+      offlineDb.pendingPlantIncidents.count(),
+      offlineDb.pendingTpmTemplates.count(),
+      offlineDb.pendingAssetLinks.count(),
+      offlineDb.pendingMachineNotes.count(),
+      offlineDb.pendingAuditLogs.count(),
+      offlineDb.pendingElectronicSignatures.count(),
+    ]);
     return {
       pendingAuditsCount,
       pendingTicketsCount,
       pendingPlantIncidentsCount,
-      totalPendingCount: pendingAuditsCount + pendingTicketsCount + pendingPlantIncidentsCount,
+      pendingTpmTemplatesCount,
+      pendingAssetLinksCount,
+      pendingMachineNotesCount,
+      pendingAuditLogsCount,
+      pendingElectronicSignaturesCount,
+      totalPendingCount:
+        pendingAuditsCount +
+        pendingTicketsCount +
+        pendingPlantIncidentsCount +
+        pendingTpmTemplatesCount +
+        pendingAssetLinksCount +
+        pendingMachineNotesCount +
+        pendingAuditLogsCount +
+        pendingElectronicSignaturesCount,
       isSyncing: this.isSyncing,
       lastSyncedAt: this.lastSyncedAt,
       lastSyncSummary: this.lastSyncSummary,
@@ -99,10 +130,8 @@ class OfflineSyncService {
   }
 
   /**
-   * Drains pendingAudits and pendingTickets from IndexedDB when online.
-   * When VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY are configured, uploads compressed
-   * evidence photos to the `audit-evidence` Storage bucket and upserts records to Supabase.
-   * Otherwise performs clean local fallback synchronization without breaking.
+   * Drains pendingTpmTemplates, pendingAssetLinks, pendingAudits, pendingTickets, and
+   * pendingPlantIncidents from IndexedDB when online.
    */
   async syncPendingQueue(
     trigger: 'manual' | 'auto-online' | 'reconnected' | 'post-save' = 'manual'
@@ -112,20 +141,40 @@ class OfflineSyncService {
       return 0;
     }
     if (this.isSyncing) {
-      // Queue a follow-up drain so edits saved while a previous upload is in-flight are never dropped
       this.resyncRequested = true;
       await this.emitStatus();
       return 0;
     }
 
-    const [queuedAudits, queuedTickets, queuedPlantIncidents] = await Promise.all([
+    const [
+      queuedTemplates,
+      queuedAssetLinks,
+      queuedAudits,
+      queuedTickets,
+      queuedPlantIncidents,
+      queuedMachineNotes,
+      queuedAuditLogs,
+      queuedElectronicSignatures,
+    ] = await Promise.all([
+      offlineDb.pendingTpmTemplates.toArray(),
+      offlineDb.pendingAssetLinks.toArray(),
       offlineDb.pendingAudits.toArray(),
       offlineDb.pendingTickets.toArray(),
       offlineDb.pendingPlantIncidents.toArray(),
+      offlineDb.pendingMachineNotes.toArray(),
+      offlineDb.pendingAuditLogs.toArray(),
+      offlineDb.pendingElectronicSignatures.toArray(),
     ]);
 
     const total =
-      queuedAudits.length + queuedTickets.length + queuedPlantIncidents.length;
+      queuedTemplates.length +
+      queuedAssetLinks.length +
+      queuedAudits.length +
+      queuedTickets.length +
+      queuedPlantIncidents.length +
+      queuedMachineNotes.length +
+      queuedAuditLogs.length +
+      queuedElectronicSignatures.length;
     if (total === 0) {
       await this.emitStatus();
       return 0;
@@ -138,34 +187,205 @@ class OfflineSyncService {
     try {
       if (!isSupabaseConfigured) {
         await new Promise((resolve) =>
-          window.setTimeout(resolve, trigger === 'post-save' ? 300 : 550)
+          window.setTimeout(resolve, trigger === 'post-save' ? 250 : 500)
         );
       }
 
+      // 1. Sync TPM templates FIRST so foreign keys on `assets.template_id` are valid
+      const templateResults = await Promise.all(
+        queuedTemplates.map(async (rec) => {
+          try {
+            if (rec.action === 'delete') {
+              const res = await supabaseService.softDeleteTpmTemplateRemote(
+                rec.id,
+                rec.payload?.deletedBy || 'Supervisor',
+                rec.payload?.deletionReason || 'Desactivación de plantilla TPM',
+                rec.payload?.deletedAt || new Date().toISOString()
+              );
+              return {
+                id: rec.id,
+                queuedAt: rec.createdAt,
+                action: rec.action,
+                template: rec.payload,
+                ok: res.ok,
+              };
+            }
+            if (!rec.payload) {
+              return {
+                id: rec.id,
+                queuedAt: rec.createdAt,
+                action: rec.action,
+                template: undefined,
+                ok: true,
+              };
+            }
+            const { template, result } = await supabaseService.syncTpmTemplate(rec.payload);
+            return {
+              id: rec.id,
+              queuedAt: rec.createdAt,
+              action: rec.action,
+              template,
+              ok: result.ok,
+            };
+          } catch (err) {
+            console.warn('[Schivo 360 syncTpmTemplate isolated error]', rec.id, err);
+            return {
+              id: rec.id,
+              queuedAt: rec.createdAt,
+              action: rec.action,
+              template: rec.payload,
+              ok: false,
+            };
+          }
+        })
+      );
+
+      for (const item of templateResults.filter((r) => r.ok)) {
+        const currentPending = await offlineDb.pendingTpmTemplates.get(item.id);
+        if (!currentPending || currentPending.createdAt === item.queuedAt) {
+          if (item.template) {
+            await putTpmTemplateInDb(item.template);
+          }
+          await offlineDb.pendingTpmTemplates.delete(item.id);
+        } else {
+          needsResyncAfter = true;
+        }
+      }
+
+      // 2. Sync queued machine-template link updates
+      const assetLinkResults = await Promise.all(
+        queuedAssetLinks.map(async (rec) => {
+          try {
+            const res = await supabaseService.syncAsset(rec.payload);
+            return { id: rec.id, queuedAt: rec.createdAt, ok: res.ok };
+          } catch (err) {
+            console.warn('[Schivo 360 syncAsset isolated error]', rec.id, err);
+            return { id: rec.id, queuedAt: rec.createdAt, ok: false };
+          }
+        })
+      );
+
+      for (const item of assetLinkResults.filter((r) => r.ok)) {
+        const currentPending = await offlineDb.pendingAssetLinks.get(item.id);
+        if (!currentPending || currentPending.createdAt === item.queuedAt) {
+          await offlineDb.pendingAssetLinks.delete(item.id);
+        } else {
+          needsResyncAfter = true;
+        }
+      }
+
+      // 3. Sync audits, tickets, and plant incidents in parallel (isolated per-item so one bad record never blocks the rest)
       const auditResults = await Promise.all(
         queuedAudits.map(async (rec) => {
-          const { run, result } = await supabaseService.syncAuditRun(rec.payload);
-          return { id: rec.id, queuedAt: rec.createdAt, run, ok: result.ok };
+          try {
+            const { run, result } = await supabaseService.syncAuditRun(rec.payload);
+            return { id: rec.id, queuedAt: rec.createdAt, run, ok: result.ok };
+          } catch (err) {
+            console.warn('[Schivo 360 syncAuditRun isolated error]', rec.id, err);
+            return { id: rec.id, queuedAt: rec.createdAt, run: rec.payload, ok: false };
+          }
         })
       );
 
       const ticketResults = await Promise.all(
         queuedTickets.map(async (rec) => {
-          const { ticket, result } = await supabaseService.syncTicket(rec.payload);
-          return { id: rec.id, queuedAt: rec.createdAt, ticket, ok: result.ok };
+          try {
+            const { ticket, result } = await supabaseService.syncTicket(rec.payload);
+            return { id: rec.id, queuedAt: rec.createdAt, ticket, ok: result.ok };
+          } catch (err) {
+            console.warn('[Schivo 360 syncTicket isolated error]', rec.id, err);
+            return { id: rec.id, queuedAt: rec.createdAt, ticket: rec.payload, ok: false };
+          }
         })
       );
 
       const plantIncidentResults = await Promise.all(
         queuedPlantIncidents.map(async (rec) => {
-          const { incident, result } = await supabaseService.syncPlantIncident(rec.payload);
-          return { id: rec.id, queuedAt: rec.createdAt, incident, ok: result.ok };
+          try {
+            const { incident, result } = await supabaseService.syncPlantIncident(rec.payload);
+            return { id: rec.id, queuedAt: rec.createdAt, incident, ok: result.ok };
+          } catch (err) {
+            console.warn('[Schivo 360 syncPlantIncident isolated error]', rec.id, err);
+            return { id: rec.id, queuedAt: rec.createdAt, incident: rec.payload, ok: false };
+          }
+        })
+      );
+
+      const machineNoteResults = await Promise.all(
+        queuedMachineNotes.map(async (rec) => {
+          try {
+            if (rec.action === 'delete') {
+              const res = await supabaseService.deleteMachineNoteRemote(rec.id);
+              return {
+                id: rec.id,
+                queuedAt: rec.createdAt,
+                action: rec.action,
+                note: undefined,
+                ok: res.ok,
+              };
+            }
+            if (!rec.payload) {
+              return {
+                id: rec.id,
+                queuedAt: rec.createdAt,
+                action: rec.action,
+                note: undefined,
+                ok: true,
+              };
+            }
+            const { note, result } = await supabaseService.syncMachineNote(rec.payload);
+            return {
+              id: rec.id,
+              queuedAt: rec.createdAt,
+              action: rec.action,
+              note,
+              ok: result.ok,
+            };
+          } catch (err) {
+            console.warn('[Schivo 360 syncMachineNote isolated error]', rec.id, err);
+            return {
+              id: rec.id,
+              queuedAt: rec.createdAt,
+              action: rec.action,
+              note: rec.payload,
+              ok: false,
+            };
+          }
+        })
+      );
+
+      const auditLogResults = await Promise.all(
+        queuedAuditLogs.map(async (rec) => {
+          try {
+            const { entry, result } = await supabaseService.insertAuditLog(rec.payload);
+            return { id: rec.id, queuedAt: rec.createdAt, entry, ok: result.ok };
+          } catch (err) {
+            console.warn('[Schivo 360 insertAuditLog isolated error]', rec.id, err);
+            return { id: rec.id, queuedAt: rec.createdAt, entry: rec.payload, ok: false };
+          }
+        })
+      );
+
+      const esigResults = await Promise.all(
+        queuedElectronicSignatures.map(async (rec) => {
+          try {
+            const { sig, result } = await supabaseService.insertElectronicSignature(rec.payload);
+            return { id: rec.id, queuedAt: rec.createdAt, sig, ok: result.ok };
+          } catch (err) {
+            console.warn('[Schivo 360 insertElectronicSignature isolated error]', rec.id, err);
+            return { id: rec.id, queuedAt: rec.createdAt, sig: rec.payload, ok: false };
+          }
         })
       );
 
       const succeededAudits = auditResults.filter((a) => a.ok);
       const succeededTickets = ticketResults.filter((t) => t.ok);
       const succeededIncidents = plantIncidentResults.filter((p) => p.ok);
+      const succeededTemplates = templateResults.filter((t) => t.ok);
+      const succeededAssetLinks = assetLinkResults.filter((a) => a.ok);
+      const succeededMachineNotes = machineNoteResults.filter((n) => n.ok);
+      const succeededAuditLogs = auditLogResults.filter((l) => l.ok);
+      const succeededEsigs = esigResults.filter((s) => s.ok);
 
       await offlineDb.transaction(
         'rw',
@@ -173,9 +393,15 @@ class OfflineSyncService {
           offlineDb.pendingAudits,
           offlineDb.pendingTickets,
           offlineDb.pendingPlantIncidents,
+          offlineDb.pendingMachineNotes,
+          offlineDb.pendingAuditLogs,
+          offlineDb.pendingElectronicSignatures,
           offlineDb.auditHistory,
           offlineDb.tickets,
           offlineDb.plantIncidents,
+          offlineDb.machineNotes,
+          offlineDb.auditLogs,
+          offlineDb.electronicSignatures,
         ],
         async () => {
           for (const item of succeededAudits) {
@@ -194,7 +420,6 @@ class OfflineSyncService {
               await offlineDb.tickets.put({ ...item.ticket, synced: true });
               await offlineDb.pendingTickets.delete(item.id);
             } else {
-              // A newer edit arrived while this upload was in-flight; keep newer local state & re-sync
               needsResyncAfter = true;
             }
           }
@@ -204,6 +429,40 @@ class OfflineSyncService {
             if (!currentPending || currentPending.createdAt === item.queuedAt) {
               await offlineDb.plantIncidents.put({ ...item.incident, synced: true });
               await offlineDb.pendingPlantIncidents.delete(item.id);
+            } else {
+              needsResyncAfter = true;
+            }
+          }
+
+          for (const item of succeededMachineNotes) {
+            const currentPending = await offlineDb.pendingMachineNotes.get(item.id);
+            if (!currentPending || currentPending.createdAt === item.queuedAt) {
+              if (item.action === 'upsert' && item.note) {
+                await offlineDb.machineNotes.put({ ...item.note, synced: true });
+              } else if (item.action === 'delete') {
+                await offlineDb.machineNotes.delete(item.id);
+              }
+              await offlineDb.pendingMachineNotes.delete(item.id);
+            } else {
+              needsResyncAfter = true;
+            }
+          }
+
+          for (const item of succeededAuditLogs) {
+            const currentPending = await offlineDb.pendingAuditLogs.get(item.id);
+            if (!currentPending || currentPending.createdAt === item.queuedAt) {
+              await offlineDb.auditLogs.put({ ...item.entry, synced: true });
+              await offlineDb.pendingAuditLogs.delete(item.id);
+            } else {
+              needsResyncAfter = true;
+            }
+          }
+
+          for (const item of succeededEsigs) {
+            const currentPending = await offlineDb.pendingElectronicSignatures.get(item.id);
+            if (!currentPending || currentPending.createdAt === item.queuedAt) {
+              await offlineDb.electronicSignatures.put({ ...item.sig, synced: true });
+              await offlineDb.pendingElectronicSignatures.delete(item.id);
             } else {
               needsResyncAfter = true;
             }
@@ -228,7 +487,14 @@ class OfflineSyncService {
       }
 
       const syncedCount =
-        succeededAudits.length + succeededTickets.length + succeededIncidents.length;
+        succeededTemplates.length +
+        succeededAssetLinks.length +
+        succeededAudits.length +
+        succeededTickets.length +
+        succeededIncidents.length +
+        succeededMachineNotes.length +
+        succeededAuditLogs.length +
+        succeededEsigs.length;
       const failedCount = total - syncedCount;
 
       if (syncedCount > 0) {
@@ -237,7 +503,7 @@ class OfflineSyncService {
       this.lastSyncSummary =
         failedCount > 0
           ? `${syncedCount} sincronizado(s), ${failedCount} pendiente(s) por reintentar`
-          : `${succeededAudits.length} auditoría(s), ${succeededTickets.length} ticket(s) y ${succeededIncidents.length} incidencia(s) sincronizados (${
+          : `${syncedCount} registro(s) sincronizados (${
               isSupabaseConfigured ? 'Supabase' : 'Local'
             })`;
       return syncedCount;

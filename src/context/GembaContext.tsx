@@ -2,26 +2,38 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import type {
   Asset,
   AssetStatus,
+  AuditActionType,
+  AuditEntityType,
+  AuditLogEntry,
   AuditRun,
   AuditTemplate,
+  AuditTemplateSnapshotItem,
   ChecklistItem,
   ChemicalStockStatus,
   Department,
+  ElectronicSignatureEntry,
   Finding,
   FindingStatus,
+  MachineMaintenanceNote,
+  MaintenanceNoteType,
   PlantArea,
   PlantIncident,
   PlantIncidentStatus,
   PlantIncidentType,
   ShiftName,
+  TpmTemplate,
   UserRole,
   WeeklyCompliancePoint,
 } from '../types';
 import {
   PLANT_INCIDENT_CATEGORIES,
+  auditTemplateToTpmTemplate,
   canUserReportPlantIncidents,
+  canUserViewMachineHistory,
   canUserViewPlantIncidents,
   getChemicalIncidentImpact,
+  resolveAssetTemplateId,
+  tpmTemplateToAuditTemplate,
 } from '../types/database';
 import {
   AUDIT_TEMPLATES,
@@ -29,15 +41,30 @@ import {
   INITIAL_ASSETS,
   INITIAL_AUDIT_RUNS,
   INITIAL_FINDINGS,
+  INITIAL_TPM_TEMPLATES,
 } from '../data/mockData';
 import { PLANT_OFFICIAL_NAME, type UserProfileRecord } from '../data/mockUsers';
 import {
   ensureDatabaseSeeded,
+  loadAllTpmTemplatesFromDb,
   offlineDb,
+  putTpmTemplateInDb,
   resetOfflineDatabase,
 } from '../lib/offlineDb';
 import { syncService, type SyncStatusSnapshot } from '../lib/syncService';
-import { computeOfflineVerifier, isSupabaseConfigured, supabaseService } from '../lib/supabase';
+import {
+  computeOfflineVerifier,
+  extractEvidenceStoragePath,
+  isSupabaseConfigured,
+  supabaseService,
+} from '../lib/supabase';
+import {
+  formatPeriodKey,
+  formatPeriodLabel,
+  getRecordIsoDate,
+  isDateInClosedPeriod,
+  isPeriodClosed,
+} from '../utils/archiveExporter';
 import { getCurrentShiftBounds, getShiftHoursLabel } from '../utils/shiftHandoverCheck';
 import { useAuth } from './AuthContext';
 
@@ -90,15 +117,27 @@ export interface ResolvePlantIncidentPayload {
   resolvedBy?: string;
 }
 
+export interface CreateMachineNotePayload {
+  assetId: string;
+  noteType: MaintenanceNoteType;
+  title: string;
+  content: string;
+  downtimeMinutes?: number;
+}
+
 interface GembaContextValue {
   isReady: boolean;
   isSupabaseEnabled: boolean;
   profiles: UserProfileRecord[];
   assets: Asset[];
   templates: AuditTemplate[];
+  tpmTemplates: TpmTemplate[];
   findings: Finding[];
   auditRuns: AuditRun[];
   plantIncidents: PlantIncident[];
+  machineNotes: MachineMaintenanceNote[];
+  auditLogs: AuditLogEntry[];
+  electronicSignatures: ElectronicSignatureEntry[];
   weeklyData: WeeklyCompliancePoint[];
   isOnline: boolean;
   isBrowserOnline: boolean;
@@ -116,47 +155,122 @@ interface GembaContextValue {
     savedRun: AuditRun;
     createdFindings: Finding[];
   }>;
-  deleteAuditRun: (runId: string) => Promise<{ ok: boolean; error?: string }>;
-  clearAuditHistory: (department?: Department) => Promise<{ ok: boolean; error?: string }>;
+  deleteAuditRun: (runId: string, reason?: string) => Promise<{ ok: boolean; error?: string }>;
+  clearAuditHistory: (
+    department?: Department,
+    reason?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   createQuickTicket: (payload: QuickTicketPayload) => Promise<Finding | null>;
   updateFindingStatus: (
     findingId: string,
     status: FindingStatus,
-    assignedTo?: string
+    assignedTo?: string,
+    reason?: string
   ) => Promise<void>;
   resolveFinding: (
     findingId: string,
-    payload: ResolveTicketPayload
+    payload: ResolveTicketPayload,
+    reason?: string
   ) => Promise<{ assetRestoredToOperational: boolean }>;
+  cancelFinding: (findingId: string, reason: string) => Promise<{ ok: boolean; error?: string }>;
   createPlantIncident: (
     payload: CreatePlantIncidentPayload
   ) => Promise<{ ok: boolean; error?: string; incident?: PlantIncident }>;
   updatePlantIncidentStatus: (
     incidentId: string,
-    status: Extract<PlantIncidentStatus, 'Activo' | 'En Atención'>
+    status: Extract<PlantIncidentStatus, 'Activo' | 'En Atención'>,
+    reason?: string
   ) => Promise<{ ok: boolean; error?: string }>;
   resolvePlantIncident: (
     incidentId: string,
     payload?: ResolvePlantIncidentPayload
   ) => Promise<{ ok: boolean; error?: string; incident?: PlantIncident }>;
-  updateAssetStatus: (assetId: string, status: AssetStatus) => Promise<{ ok: boolean; error?: string }>;
+  addMachineNote: (
+    payload: CreateMachineNotePayload
+  ) => Promise<{ ok: boolean; error?: string; note?: MachineMaintenanceNote }>;
+  deleteMachineNote: (noteId: string) => Promise<{ ok: boolean; error?: string }>;
+  updateAssetStatus: (
+    assetId: string,
+    status: AssetStatus,
+    reason?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   addAsset: (
     input: Pick<Asset, 'code' | 'name' | 'model' | 'area' | 'operator' | 'defaultTemplateId'> & {
       department?: Department;
+      templateId?: string;
     }
   ) => Promise<{ ok: boolean; error?: string; asset?: Asset }>;
-  deleteAsset: (assetId: string) => Promise<{ ok: boolean; error?: string }>;
+  deleteAsset: (assetId: string, reason?: string) => Promise<{ ok: boolean; error?: string }>;
   saveMachineChecklist: (assetId: string, items: ChecklistItem[], checklistTitle?: string) => Promise<AuditTemplate | null>;
-  saveTemplate: (template: AuditTemplate) => Promise<{ ok: boolean; error?: string }>;
-  deleteTemplate: (templateId: string) => Promise<{ ok: boolean; error?: string }>;
+  saveTemplate: (template: AuditTemplate, changeReason?: string) => Promise<{ ok: boolean; error?: string }>;
+  deleteTemplate: (templateId: string, reason?: string) => Promise<{ ok: boolean; error?: string }>;
+  saveTpmTemplate: (
+    template: TpmTemplate,
+    changeReason?: string
+  ) => Promise<{ ok: boolean; error?: string; template?: TpmTemplate }>;
+  duplicateTpmTemplate: (
+    templateId: string,
+    newName?: string
+  ) => Promise<{ ok: boolean; error?: string; template?: TpmTemplate }>;
+  deleteTpmTemplate: (templateId: string, reason?: string) => Promise<{ ok: boolean; error?: string }>;
+  assignTemplateToMachines: (
+    templateId: string | null,
+    assignAssetIds: string[],
+    unlinkAssetIds?: string[]
+  ) => Promise<{ ok: boolean; error?: string; updatedCount: number }>;
   createEmployeeProfile: (payload: CreateEmployeePayload) => Promise<{ ok: boolean; error?: string; profile?: UserProfileRecord }>;
-  updateEmployeeProfile: (payload: UpdateEmployeePayload) => Promise<{ ok: boolean; error?: string; profile?: UserProfileRecord }>;
+  updateEmployeeProfile: (
+    payload: UpdateEmployeePayload,
+    reason?: string
+  ) => Promise<{ ok: boolean; error?: string; profile?: UserProfileRecord }>;
   resetEmployeePassword: (employeeNumber: string, newPassword: string) => Promise<{ ok: boolean; error?: string }>;
-  deleteEmployeeProfile: (employeeNumber: string) => Promise<{ ok: boolean; error?: string }>;
+  deleteEmployeeProfile: (
+    employeeNumber: string,
+    reason?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  purgeArchivedPeriodMedia: (params: {
+    year: number;
+    month: number;
+    archiveReference: string;
+    password: string;
+  }) => Promise<{
+    ok: boolean;
+    error?: string;
+    purgedPhotosCount?: number;
+    updatedRecordsCount?: number;
+    protectedOpenTicketsCount?: number;
+    signatureId?: string;
+  }>;
   resetDemoData: () => Promise<void>;
 }
 
 const GembaContext = createContext<GembaContextValue | null>(null);
+
+const DELETED_SAMPLE_TPLS_KEY = 'schivo_deleted_sample_tpls_v1';
+
+function getDeletedSampleTemplateIds(): Set<string> {
+  try {
+    const raw = localStorage.getItem(DELETED_SAMPLE_TPLS_KEY);
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) return new Set(arr.map(String));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return new Set();
+}
+
+function markSampleTemplateDeleted(templateId: string): void {
+  if (!INITIAL_TPM_TEMPLATES.some((t) => t.id === templateId)) return;
+  try {
+    const set = getDeletedSampleTemplateIds();
+    set.add(templateId);
+    localStorage.setItem(DELETED_SAMPLE_TPLS_KEY, JSON.stringify(Array.from(set)));
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function formatNowTime(): string {
   const now = new Date();
@@ -173,6 +287,34 @@ function generateShortId(prefix: string, extra = ''): string {
 
 function makeQueueRevision(): string {
   return `${new Date().toISOString()}#${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function sanitizeForAuditLog(obj: unknown): Record<string, unknown> | null {
+  if (!obj || typeof obj !== 'object') return null;
+  const scrub = (val: unknown, depth = 0): unknown => {
+    if (depth > 4) return '[...]';
+    if (typeof val === 'string') {
+      if (val.startsWith('data:image/')) return '[imagen comprimida]';
+      return val.length > 500 ? `${val.slice(0, 500)}…` : val;
+    }
+    if (Array.isArray(val)) {
+      return val.slice(0, 30).map((item) => scrub(item, depth + 1));
+    }
+    if (val && typeof val === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        if (k === 'password' || k === 'password_hash' || k === 'offlineVerifier' || k === 'sessionToken') {
+          continue;
+        }
+        if (v !== undefined) {
+          out[k] = scrub(v, depth + 1);
+        }
+      }
+      return out;
+    }
+    return val;
+  };
+  return scrub(obj) as Record<string, unknown>;
 }
 
 function getAuditRunSortTime(run: AuditRun): number {
@@ -210,10 +352,14 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const prevWasSyncingRef = useRef(false);
   const [profiles, setProfiles] = useState<UserProfileRecord[]>([]);
   const [assets, setAssets] = useState<Asset[]>(INITIAL_ASSETS);
+  const [tpmTemplates, setTpmTemplates] = useState<TpmTemplate[]>(INITIAL_TPM_TEMPLATES);
   const [templates, setTemplates] = useState<AuditTemplate[]>(AUDIT_TEMPLATES);
   const [findings, setFindings] = useState<Finding[]>(INITIAL_FINDINGS);
   const [auditRuns, setAuditRuns] = useState<AuditRun[]>(INITIAL_AUDIT_RUNS);
   const [plantIncidents, setPlantIncidents] = useState<PlantIncident[]>([]);
+  const [machineNotes, setMachineNotes] = useState<MachineMaintenanceNote[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [electronicSignatures, setElectronicSignatures] = useState<ElectronicSignatureEntry[]>([]);
   const [simulatedOffline, setSimulatedOffline] = useState<boolean>(false);
   const [browserOnline, setBrowserOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true
@@ -222,6 +368,11 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     pendingAuditsCount: 0,
     pendingTicketsCount: 0,
     pendingPlantIncidentsCount: 0,
+    pendingTpmTemplatesCount: 0,
+    pendingAssetLinksCount: 0,
+    pendingMachineNotesCount: 0,
+    pendingAuditLogsCount: 0,
+    pendingElectronicSignaturesCount: 0,
     totalPendingCount: 0,
     isSyncing: false,
     lastSyncedAt: 'Hace un momento',
@@ -231,46 +382,140 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const isOnline = browserOnline && !simulatedOffline;
 
+  const appendAuditLog = useCallback(
+    async (params: {
+      actionType: AuditActionType;
+      entityType: AuditEntityType;
+      entityId: string;
+      department?: Department;
+      oldValue: unknown;
+      newValue: unknown;
+      reason: string;
+    }) => {
+      const nowIso = new Date().toISOString();
+      const entry: AuditLogEntry = {
+        id: generateShortId('LOG'),
+        serverTimestamp: nowIso,
+        actorId: user?.employeeNumber ?? 'SYSTEM',
+        actorName: user?.name ?? 'Sistema',
+        actorRole: user?.role ?? 'supervisor',
+        department: params.department ?? user?.department ?? activeDepartment ?? 'Maquinado',
+        actionType: params.actionType,
+        entityType: params.entityType,
+        entityId: params.entityId,
+        oldValue: sanitizeForAuditLog(params.oldValue),
+        newValue: sanitizeForAuditLog(params.newValue),
+        reason: params.reason.trim() || 'Registro operativo estándar',
+        synced: false,
+      };
+      await offlineDb.transaction('rw', [offlineDb.auditLogs, offlineDb.pendingAuditLogs], async () => {
+        await offlineDb.auditLogs.put(entry);
+        await offlineDb.pendingAuditLogs.put({
+          id: entry.id,
+          createdAt: makeQueueRevision(),
+          payload: entry,
+        });
+      });
+      return entry;
+    },
+    [user, activeDepartment]
+  );
+
   const refreshFromDb = useCallback(async () => {
     const seq = ++refreshSeqRef.current;
-    const [dbProfiles, dbAssets, dbTemplates, dbFindings, dbRuns, dbPlantIncidents] =
-      await Promise.all([
-        offlineDb.profiles.toArray(),
-        offlineDb.assets.toArray(),
-        offlineDb.templates.toArray(),
-        offlineDb.tickets.toArray(),
-        offlineDb.auditHistory.toArray(),
-        offlineDb.plantIncidents.toArray(),
-      ]);
+    const [
+      dbProfiles,
+      dbAssets,
+      dbTpmTemplates,
+      dbFindings,
+      dbRuns,
+      dbPlantIncidents,
+      dbMachineNotes,
+      dbAuditLogs,
+      dbElectronicSignatures,
+    ] = await Promise.all([
+      offlineDb.profiles.toArray(),
+      offlineDb.assets.toArray(),
+      loadAllTpmTemplatesFromDb(),
+      offlineDb.tickets.toArray(),
+      offlineDb.auditHistory.toArray(),
+      offlineDb.plantIncidents.toArray(),
+      offlineDb.machineNotes.toArray(),
+      offlineDb.auditLogs.toArray(),
+      offlineDb.electronicSignatures.toArray(),
+    ]);
 
     // Ignore out-of-order stale reads if a newer refresh already started
     if (seq !== refreshSeqRef.current) return;
 
-    const normalizedFindings = dbFindings.map((f) =>
-      (f.status as string) === 'Cerrado' ? { ...f, status: 'Resuelto' as FindingStatus } : f
+    // Filter out soft-deleted (isActive === false) records from active daily operations
+    const activeProfiles = dbProfiles.filter(
+      (p) => p.active !== false && p.isActive !== false
     );
+    const activeAssets = dbAssets
+      .filter((a) => a.isActive !== false)
+      .map((a) => {
+        const resolvedTpl = resolveAssetTemplateId(a);
+        return {
+          ...a,
+          templateId: resolvedTpl || undefined,
+          defaultTemplateId: resolvedTpl,
+        };
+      });
+    const activeTpmTemplates = dbTpmTemplates.filter((t) => t.isActive !== false);
+    const activeFindings = dbFindings
+      .filter((f) => f.isActive !== false)
+      .map((f) =>
+        (f.status as string) === 'Cerrado' ? { ...f, status: 'Resuelto' as FindingStatus } : f
+      );
+    const activeRuns = dbRuns.filter((r) => r.isActive !== false);
+    const activePlantIncidents = dbPlantIncidents.filter((i) => i.isActive !== false);
 
     setProfiles(
-      [...dbProfiles].sort((a, b) => a.employeeNumber.localeCompare(b.employeeNumber, 'es', { numeric: true }))
+      [...activeProfiles].sort((a, b) =>
+        a.employeeNumber.localeCompare(b.employeeNumber, 'es', { numeric: true })
+      )
     );
-    setAssets(dbAssets);
-    setTemplates(dbTemplates);
+    setAssets(activeAssets);
+    setTpmTemplates(activeTpmTemplates);
+    setTemplates(activeTpmTemplates.map(tpmTemplateToAuditTemplate));
     setFindings(
-      [...normalizedFindings].sort((a, b) => {
+      [...activeFindings].sort((a, b) => {
         const diff = getFindingSortTime(b) - getFindingSortTime(a);
         return diff !== 0 ? diff : b.id.localeCompare(a.id);
       })
     );
     setAuditRuns(
-      [...dbRuns].sort((a, b) => {
+      [...activeRuns].sort((a, b) => {
         const diff = getAuditRunSortTime(b) - getAuditRunSortTime(a);
         return diff !== 0 ? diff : b.id.localeCompare(a.id);
       })
     );
     setPlantIncidents(
-      [...dbPlantIncidents].sort((a, b) => {
+      [...activePlantIncidents].sort((a, b) => {
         const diff = getPlantIncidentSortTime(b) - getPlantIncidentSortTime(a);
         return diff !== 0 ? diff : b.id.localeCompare(a.id);
+      })
+    );
+    setMachineNotes(
+      [...dbMachineNotes].sort((a, b) => {
+        const ta = Date.parse(a.createdAtIso || '') || 0;
+        const tb = Date.parse(b.createdAtIso || '') || 0;
+        return tb !== ta ? tb - ta : b.id.localeCompare(a.id);
+      })
+    );
+    setAuditLogs(
+      [...dbAuditLogs].sort((a, b) => {
+        const ta = Date.parse(a.serverTimestamp || '') || 0;
+        const tb = Date.parse(b.serverTimestamp || '') || 0;
+        return tb !== ta ? tb - ta : b.id.localeCompare(a.id);
+      })
+    );
+    setElectronicSignatures(
+      [...dbElectronicSignatures].sort((a, b) => {
+        const ta = Date.parse(a.signedAt || '') || 0;
+        const tb = Date.parse(b.signedAt || '') || 0;
+        return tb !== ta ? tb - ta : b.id.localeCompare(a.id);
       })
     );
   }, []);
@@ -281,13 +526,35 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return;
     }
 
-    // Drain any queued offline records FIRST so local plant records are never clobbered by stale cloud state
-    const [pendingA, pendingT, pendingP] = await Promise.all([
+    const [
+      pendingA,
+      pendingT,
+      pendingP,
+      pendingTpl,
+      pendingLinks,
+      pendingNotes,
+      pendingLogs,
+      pendingEsigs,
+    ] = await Promise.all([
       offlineDb.pendingAudits.count(),
       offlineDb.pendingTickets.count(),
       offlineDb.pendingPlantIncidents.count(),
+      offlineDb.pendingTpmTemplates.count(),
+      offlineDb.pendingAssetLinks.count(),
+      offlineDb.pendingMachineNotes.count(),
+      offlineDb.pendingAuditLogs.count(),
+      offlineDb.pendingElectronicSignatures.count(),
     ]);
-    if (pendingA > 0 || pendingT > 0 || pendingP > 0) {
+    if (
+      pendingA > 0 ||
+      pendingT > 0 ||
+      pendingP > 0 ||
+      pendingTpl > 0 ||
+      pendingLinks > 0 ||
+      pendingNotes > 0 ||
+      pendingLogs > 0 ||
+      pendingEsigs > 0
+    ) {
       await syncService.syncPendingQueue('auto-online');
     }
 
@@ -300,17 +567,25 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         offlineDb.profiles,
         offlineDb.assets,
         offlineDb.templates,
+        offlineDb.tpmTemplates,
+        offlineDb.tpmTemplateItems,
         offlineDb.auditHistory,
         offlineDb.tickets,
         offlineDb.plantIncidents,
+        offlineDb.machineNotes,
+        offlineDb.auditLogs,
+        offlineDb.electronicSignatures,
         offlineDb.pendingAudits,
         offlineDb.pendingTickets,
         offlineDb.pendingPlantIncidents,
+        offlineDb.pendingTpmTemplates,
+        offlineDb.pendingAssetLinks,
+        offlineDb.pendingMachineNotes,
+        offlineDb.pendingAuditLogs,
+        offlineDb.pendingElectronicSignatures,
       ],
       async () => {
         if (cloud.profiles && cloud.profiles.length > 0) {
-          // Preserve salted SHA-256 offlineVerifier per device so tablets can still log in offline
-          // without ever storing plaintext passwords in IndexedDB.
           const existingLocal = await offlineDb.profiles.toArray();
           const verifierByEmp = new Map<string, string>();
           for (const lp of existingLocal) {
@@ -326,27 +601,97 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           await offlineDb.profiles.bulkPut(mergedProfiles);
         }
         if (cloud.assets) {
+          const pendingLinksList = await offlineDb.pendingAssetLinks.toArray();
+          const pendingByAssetId = new Map(pendingLinksList.map((p) => [p.id, p.payload]));
+          const mergedAssets = cloud.assets.map((ca) => pendingByAssetId.get(ca.id) ?? ca);
           await offlineDb.assets.clear();
-          if (cloud.assets.length > 0) {
-            await offlineDb.assets.bulkPut(cloud.assets);
+          if (mergedAssets.length > 0) {
+            await offlineDb.assets.bulkPut(mergedAssets);
           }
         }
-        if (cloud.templates) {
+        if (cloud.tpmTemplates) {
+          const pendingTplList = await offlineDb.pendingTpmTemplates.toArray();
+          const pendingByTplId = new Map(pendingTplList.map((p) => [p.id, p]));
+          const deletedSamples = getDeletedSampleTemplateIds();
+          const cloudHasRefTemplates = cloud.tpmTemplates.some((t) =>
+            t.items.some((it) => Boolean(it.referenceImageUrl))
+          );
+
+          const finalMap = new Map<string, TpmTemplate>();
+          for (const ct of cloud.tpmTemplates) {
+            finalMap.set(ct.id, ct);
+          }
+
+          // Keep preloaded sample TPM template(s) for Maquinado available locally for immediate testing
+          // unless explicitly deleted or superseded by cloud templates with reference photos.
+          if (!cloudHasRefTemplates) {
+            for (const sample of INITIAL_TPM_TEMPLATES) {
+              if (!finalMap.has(sample.id) && !deletedSamples.has(sample.id)) {
+                finalMap.set(sample.id, sample);
+              }
+            }
+          }
+
+          // Re-apply any unsynced local template edits/soft-deletes
+          for (const [tid, pending] of pendingByTplId.entries()) {
+            if (pending.action === 'delete') {
+              if (pending.payload) {
+                finalMap.set(tid, { ...pending.payload, isActive: false });
+              } else {
+                const existing = finalMap.get(tid);
+                if (existing) {
+                  finalMap.set(tid, { ...existing, isActive: false });
+                } else {
+                  finalMap.delete(tid);
+                }
+              }
+            } else if (pending.payload) {
+              finalMap.set(tid, pending.payload);
+            }
+          }
+
+          await offlineDb.tpmTemplates.clear();
+          await offlineDb.tpmTemplateItems.clear();
           await offlineDb.templates.clear();
-          if (cloud.templates.length > 0) {
-            await offlineDb.templates.bulkPut(cloud.templates);
+
+          const finalTemplates = Array.from(finalMap.values());
+          if (finalTemplates.length > 0) {
+            const headers = finalTemplates.map(({ items: _items, ...hdr }) => hdr);
+            const flatItems = finalTemplates.flatMap((t) =>
+              t.items.map((it, idx) => ({ ...it, templateId: t.id, orderIndex: idx + 1 }))
+            );
+            await offlineDb.tpmTemplates.bulkPut(headers);
+            if (flatItems.length > 0) {
+              await offlineDb.tpmTemplateItems.bulkPut(flatItems);
+            }
+            await offlineDb.templates.bulkPut(finalTemplates.map(tpmTemplateToAuditTemplate));
           }
         }
         if (cloud.auditRuns) {
           const pendingRunIds = new Set(
             (await offlineDb.pendingAudits.toArray()).map((p) => p.id)
           );
-          const localPendingRuns = (await offlineDb.auditHistory.toArray()).filter((r) =>
-            pendingRunIds.has(r.id)
-          );
+          const existingLocalRuns = await offlineDb.auditHistory.toArray();
+          const localById = new Map(existingLocalRuns.map((r) => [r.id, r]));
+          const localPendingRuns = existingLocalRuns.filter((r) => pendingRunIds.has(r.id));
+          // Preserve local evidenceArchived metadata if cloud schema has not yet migrated archive columns
+          const mergedCloudRuns = cloud.auditRuns.map((cr) => {
+            const local = localById.get(cr.id);
+            if (!cr.evidenceArchived && local?.evidenceArchived) {
+              return {
+                ...cr,
+                evidenceArchived: true,
+                archiveReference: local.archiveReference,
+                archivedAt: local.archivedAt,
+                archivedBy: local.archivedBy,
+                answers: (cr.answers ?? []).map((ans) => ({ ...ans, photoDataUrl: undefined })),
+              };
+            }
+            return cr;
+          });
           await offlineDb.auditHistory.clear();
-          if (cloud.auditRuns.length > 0) {
-            await offlineDb.auditHistory.bulkPut(cloud.auditRuns);
+          if (mergedCloudRuns.length > 0) {
+            await offlineDb.auditHistory.bulkPut(mergedCloudRuns);
           }
           if (localPendingRuns.length > 0) {
             await offlineDb.auditHistory.bulkPut(localPendingRuns);
@@ -356,12 +701,29 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           const pendingTicketIds = new Set(
             (await offlineDb.pendingTickets.toArray()).map((p) => p.id)
           );
-          const localPendingTickets = (await offlineDb.tickets.toArray()).filter((t) =>
+          const existingLocalTickets = await offlineDb.tickets.toArray();
+          const localById = new Map(existingLocalTickets.map((t) => [t.id, t]));
+          const localPendingTickets = existingLocalTickets.filter((t) =>
             pendingTicketIds.has(t.id)
           );
+          const mergedCloudTickets = cloud.tickets.map((ct) => {
+            const local = localById.get(ct.id);
+            if (!ct.evidenceArchived && local?.evidenceArchived) {
+              return {
+                ...ct,
+                photoDataUrl: undefined,
+                afterPhotoDataUrl: undefined,
+                evidenceArchived: true,
+                archiveReference: local.archiveReference,
+                archivedAt: local.archivedAt,
+                archivedBy: local.archivedBy,
+              };
+            }
+            return ct;
+          });
           await offlineDb.tickets.clear();
-          if (cloud.tickets.length > 0) {
-            await offlineDb.tickets.bulkPut(cloud.tickets);
+          if (mergedCloudTickets.length > 0) {
+            await offlineDb.tickets.bulkPut(mergedCloudTickets);
           }
           if (localPendingTickets.length > 0) {
             await offlineDb.tickets.bulkPut(localPendingTickets);
@@ -371,15 +733,95 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           const pendingIncidentIds = new Set(
             (await offlineDb.pendingPlantIncidents.toArray()).map((p) => p.id)
           );
-          const localPendingIncidents = (await offlineDb.plantIncidents.toArray()).filter((i) =>
+          const existingLocalIncidents = await offlineDb.plantIncidents.toArray();
+          const localById = new Map(existingLocalIncidents.map((i) => [i.id, i]));
+          const localPendingIncidents = existingLocalIncidents.filter((i) =>
             pendingIncidentIds.has(i.id)
           );
+          const mergedCloudIncidents = cloud.plantIncidents.map((ci) => {
+            const local = localById.get(ci.id);
+            if (!ci.evidenceArchived && local?.evidenceArchived) {
+              return {
+                ...ci,
+                photoDataUrl: undefined,
+                evidenceArchived: true,
+                archiveReference: local.archiveReference,
+                archivedAt: local.archivedAt,
+                archivedBy: local.archivedBy,
+              };
+            }
+            return ci;
+          });
           await offlineDb.plantIncidents.clear();
-          if (cloud.plantIncidents.length > 0) {
-            await offlineDb.plantIncidents.bulkPut(cloud.plantIncidents);
+          if (mergedCloudIncidents.length > 0) {
+            await offlineDb.plantIncidents.bulkPut(mergedCloudIncidents);
           }
           if (localPendingIncidents.length > 0) {
             await offlineDb.plantIncidents.bulkPut(localPendingIncidents);
+          }
+        }
+        if (cloud.machineNotes) {
+          const pendingNotesList = await offlineDb.pendingMachineNotes.toArray();
+          const pendingByNoteId = new Map(pendingNotesList.map((p) => [p.id, p]));
+          const finalNoteMap = new Map(cloud.machineNotes.map((n) => [n.id, n]));
+          for (const [nid, pending] of pendingByNoteId.entries()) {
+            if (pending.action === 'delete') {
+              finalNoteMap.delete(nid);
+            } else if (pending.payload) {
+              finalNoteMap.set(nid, pending.payload);
+            }
+          }
+          await offlineDb.machineNotes.clear();
+          const finalNotes = Array.from(finalNoteMap.values());
+          if (finalNotes.length > 0) {
+            await offlineDb.machineNotes.bulkPut(finalNotes);
+          }
+        }
+        if (cloud.auditLogs) {
+          // Authoritative cloud sync: keep all cloud logs + any unsynced/pending local logs
+          const pendingLogsList = await offlineDb.pendingAuditLogs.toArray();
+          const localLogs = await offlineDb.auditLogs.toArray();
+          const mergedLogsMap = new Map<string, AuditLogEntry>();
+          for (const cl of cloud.auditLogs) {
+            mergedLogsMap.set(cl.id, cl);
+          }
+          for (const pl of pendingLogsList) {
+            if (!mergedLogsMap.has(pl.id)) {
+              mergedLogsMap.set(pl.id, pl.payload);
+            }
+          }
+          for (const ll of localLogs) {
+            if (ll.synced === false && !mergedLogsMap.has(ll.id)) {
+              mergedLogsMap.set(ll.id, ll);
+            }
+          }
+          await offlineDb.auditLogs.clear();
+          const finalLogs = Array.from(mergedLogsMap.values());
+          if (finalLogs.length > 0) {
+            await offlineDb.auditLogs.bulkPut(finalLogs);
+          }
+        }
+        if (cloud.electronicSignatures) {
+          const pendingEsigsList = await offlineDb.pendingElectronicSignatures.toArray();
+          const localEsigs = await offlineDb.electronicSignatures.toArray();
+          const mergedEsigMap = new Map<string, ElectronicSignatureEntry>();
+          for (const cs of cloud.electronicSignatures) {
+            mergedEsigMap.set(cs.id, cs);
+          }
+          for (const ps of pendingEsigsList) {
+            if (!mergedEsigMap.has(ps.id)) {
+              mergedEsigMap.set(ps.id, ps.payload);
+            }
+          }
+          for (const ls of localEsigs) {
+            if (ls.synced === false && !mergedEsigMap.has(ls.id)) {
+              mergedEsigMap.set(ls.id, ls);
+            }
+          }
+          await offlineDb.electronicSignatures.clear();
+          const finalEsigs = Array.from(mergedEsigMap.values());
+          if (finalEsigs.length > 0) {
+            await offlineDb.electronicSignatures.bulkPut(finalEsigs);
           }
         }
       }
@@ -456,7 +898,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   useEffect(() => {
     if (!user || profiles.length === 0) return;
     const latest = profiles.find((p) => p.employeeNumber === user.employeeNumber);
-    if (!latest || latest.active === false) {
+    if (!latest || latest.active === false || latest.isActive === false) {
       if (cloudProfilesSyncedRef.current) {
         logout();
       }
@@ -483,15 +925,40 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const runId = generateShortId('AUD');
     const nowLabel = formatNowTime();
     const nowIso = new Date().toISOString();
+
+    const template = templates.find((t) => t.id === runInput.templateId);
+    const tpmTemplate = tpmTemplates.find((t) => t.id === runInput.templateId);
+
+    // ISO 9001 / ISO 13485 Historical Freezing: snapshot evaluated questions & document revision
+    const frozenDocumentCode =
+      runInput.documentCode ?? tpmTemplate?.documentCode ?? template?.documentCode ?? 'FOR-TPM-01';
+    const frozenTemplateVersion =
+      runInput.templateVersion ?? tpmTemplate?.version ?? template?.version ?? 1;
+    const frozenSnapshot: AuditTemplateSnapshotItem[] =
+      runInput.templateSnapshot && runInput.templateSnapshot.length > 0
+        ? runInput.templateSnapshot
+        : (template?.items ?? []).map((item, idx) => ({
+            id: item.id,
+            order: item.order ?? item.orderIndex ?? idx + 1,
+            title: item.title,
+            question: item.question,
+            acceptanceCriteria: item.acceptanceCriteria ?? item.description ?? '',
+            categoryTag: item.categoryTag,
+            criticalSafety: Boolean(item.criticalSafety),
+          }));
+
     const savedRun: AuditRun = {
       ...runInput,
       id: runId,
       department: runInput.department ?? activeDepartment ?? 'Maquinado',
       createdAtIso: nowIso,
+      documentCode: frozenDocumentCode,
+      templateVersion: frozenTemplateVersion,
+      templateSnapshot: frozenSnapshot,
+      isActive: true,
       synced: false,
     };
 
-    const template = templates.find((t) => t.id === runInput.templateId);
     const createdFindings: Finding[] = [];
 
     let hasCritical = false;
@@ -523,6 +990,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           createdAt: nowLabel,
           createdAtIso: nowIso,
           assignedTo: sev === 'Critica' ? 'Mantenimiento Urgente' : 'Pendiente asignar',
+          isActive: true,
           synced: false,
         });
       }
@@ -561,13 +1029,16 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
         const existingAsset = await offlineDb.assets.get(runInput.assetId);
         if (existingAsset) {
-          // Respect existing unresolved tickets so a clean checklist never clears an active Red-Tag fault
+          // Respect existing unresolved active tickets so a clean checklist never clears an active Red-Tag fault
           const assetTickets = await offlineDb.tickets
             .where('assetId')
             .equals(runInput.assetId)
             .toArray();
           const openTickets = assetTickets.filter(
-            (t) => t.status !== 'Resuelto' && (t.status as string) !== 'Cerrado'
+            (t) =>
+              t.isActive !== false &&
+              t.status !== 'Resuelto' &&
+              (t.status as string) !== 'Cerrado'
           );
           const hasAnyOpenCritical = hasCritical || openTickets.some((t) => t.severity === 'Critica');
           const hasAnyOpenNonCritical =
@@ -602,30 +1073,44 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return { savedRun, createdFindings };
   };
 
-  const deleteAuditRun: GembaContextValue['deleteAuditRun'] = async (runId) => {
+  const deleteAuditRun: GembaContextValue['deleteAuditRun'] = async (runId, reason) => {
     if (!isSuperAdmin) {
-      return { ok: false, error: 'Solo el Admin Principal puede eliminar auditorías del historial.' };
+      return { ok: false, error: 'Solo el Admin Principal puede archivar auditorías del historial.' };
     }
     if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
       return {
         ok: false,
-        error: 'Se requiere conexión a internet para eliminar auditorías del historial en la nube.',
+        error: 'Se requiere conexión a internet para archivar auditorías en la nube.',
       };
     }
 
     const existingRun = await offlineDb.auditHistory.get(runId);
+    if (!existingRun) {
+      return { ok: false, error: 'Auditoría no encontrada.' };
+    }
+    const nowIso = new Date().toISOString();
+    const deletedBy = user ? `${user.name} (#${user.employeeNumber})` : 'Admin Principal';
+    const deletionReason = reason?.trim() || 'Registro archivado por Admin Principal (Soft Delete)';
+    const softDeletedRun: AuditRun = {
+      ...existingRun,
+      isActive: false,
+      deletedAt: nowIso,
+      deletedBy,
+      deletionReason,
+    };
     let updatedAsset: Asset | null = null;
 
     await offlineDb.transaction(
       'rw',
       [offlineDb.auditHistory, offlineDb.pendingAudits, offlineDb.assets],
       async () => {
-        await offlineDb.auditHistory.delete(runId);
+        // Soft Delete — zero physical deletion
+        await offlineDb.auditHistory.put(softDeletedRun);
         await offlineDb.pendingAudits.delete(runId);
 
-        if (existingRun?.assetId) {
+        if (existingRun.assetId) {
           const remainingForAsset = (await offlineDb.auditHistory.toArray())
-            .filter((r) => r.assetId === existingRun.assetId)
+            .filter((r) => r.assetId === existingRun.assetId && r.isActive !== false)
             .sort((a, b) => getAuditRunSortTime(b) - getAuditRunSortTime(a));
           const asset = await offlineDb.assets.get(existingRun.assetId);
           if (asset) {
@@ -648,7 +1133,12 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     );
 
     if (syncService.isEffectivelyOnline()) {
-      const res = await supabaseService.deleteAuditRunRemote(runId);
+      const res = await supabaseService.softDeleteAuditRunRemote(
+        runId,
+        deletedBy,
+        deletionReason,
+        nowIso
+      );
       if (!res.ok) {
         await refreshFromCloud();
         return { ok: false, error: res.error };
@@ -658,67 +1148,101 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     }
 
+    await appendAuditLog({
+      actionType: 'SOFT_DELETE',
+      entityType: 'machine',
+      entityId: runId,
+      department: existingRun.department ?? 'Maquinado',
+      oldValue: {
+        auditRunId: existingRun.id,
+        assetCode: existingRun.assetCode,
+        assetName: existingRun.assetName,
+        score: existingRun.score,
+        isActive: true,
+      },
+      newValue: {
+        auditRunId: existingRun.id,
+        isActive: false,
+        deletedAt: nowIso,
+        deletedBy,
+      },
+      reason: deletionReason,
+    });
+
     await refreshFromDb();
     await syncService.emitStatus();
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
+    }
     return { ok: true };
   };
 
-  const clearAuditHistory: GembaContextValue['clearAuditHistory'] = async (department) => {
+  const clearAuditHistory: GembaContextValue['clearAuditHistory'] = async (department, reason) => {
     if (!isSuperAdmin) {
-      return { ok: false, error: 'Solo el Admin Principal puede limpiar el historial de auditorías.' };
+      return { ok: false, error: 'Solo el Admin Principal puede archivar el historial de auditorías.' };
     }
     if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
       return {
         ok: false,
-        error: 'Se requiere conexión a internet para limpiar el historial en la nube.',
+        error: 'Se requiere conexión a internet para archivar el historial en la nube.',
       };
     }
 
+    const nowIso = new Date().toISOString();
+    const deletedBy = user ? `${user.name} (#${user.employeeNumber})` : 'Admin Principal';
+    const deletionReason =
+      reason?.trim() ||
+      (department
+        ? `Archivo masivo del historial del departamento ${department} (Soft Delete)`
+        : 'Archivo masivo del historial global (Soft Delete)');
+
     const resetAssets: Asset[] = [];
+    let archivedCount = 0;
+
     await offlineDb.transaction(
       'rw',
       [offlineDb.auditHistory, offlineDb.pendingAudits, offlineDb.assets],
       async () => {
-        if (department) {
-          const runsToDelete = (await offlineDb.auditHistory.toArray()).filter(
-            (r) => (r.department ?? 'Maquinado') === department
-          );
-          const idsToDelete = runsToDelete.map((r) => r.id);
-          if (idsToDelete.length > 0) {
-            await offlineDb.auditHistory.bulkDelete(idsToDelete);
-            await offlineDb.pendingAudits.bulkDelete(idsToDelete);
-          }
-          const deptAssets = (await offlineDb.assets.toArray()).filter(
-            (a) => (a.department ?? 'Maquinado') === department
-          );
-          for (const a of deptAssets) {
-            const updated: Asset = {
-              ...a,
-              lastAuditAt: 'Sin recorrido',
-              lastCompliance: 100,
-            };
-            await offlineDb.assets.put(updated);
-            resetAssets.push(updated);
-          }
-        } else {
-          await offlineDb.auditHistory.clear();
-          await offlineDb.pendingAudits.clear();
-          const allAssets = await offlineDb.assets.toArray();
-          for (const a of allAssets) {
-            const updated: Asset = {
-              ...a,
-              lastAuditAt: 'Sin recorrido',
-              lastCompliance: 100,
-            };
-            await offlineDb.assets.put(updated);
-            resetAssets.push(updated);
-          }
+        const allRuns = await offlineDb.auditHistory.toArray();
+        const runsToArchive = allRuns.filter(
+          (r) => r.isActive !== false && (!department || (r.department ?? 'Maquinado') === department)
+        );
+        archivedCount = runsToArchive.length;
+        for (const r of runsToArchive) {
+          await offlineDb.auditHistory.put({
+            ...r,
+            isActive: false,
+            deletedAt: nowIso,
+            deletedBy,
+            deletionReason,
+          });
+          await offlineDb.pendingAudits.delete(r.id);
+        }
+
+        const allAssets = await offlineDb.assets.toArray();
+        const targetAssets = allAssets.filter(
+          (a) => a.isActive !== false && (!department || (a.department ?? 'Maquinado') === department)
+        );
+        for (const a of targetAssets) {
+          const updated: Asset = {
+            ...a,
+            lastAuditAt: 'Sin recorrido',
+            lastCompliance: 100,
+          };
+          await offlineDb.assets.put(updated);
+          resetAssets.push(updated);
         }
       }
     );
 
     if (syncService.isEffectivelyOnline()) {
-      const res = await supabaseService.clearAllAuditRunsRemote(department);
+      const res = await supabaseService.softClearAllAuditRunsRemote(
+        deletedBy,
+        deletionReason,
+        nowIso,
+        department
+      );
       if (!res.ok) {
         await refreshFromCloud();
         return { ok: false, error: res.error };
@@ -726,8 +1250,22 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       await Promise.all(resetAssets.map((a) => supabaseService.syncAsset(a)));
     }
 
+    await appendAuditLog({
+      actionType: 'SOFT_DELETE',
+      entityType: 'machine',
+      entityId: department ? `HISTORIAL-${department}` : 'HISTORIAL-GLOBAL',
+      department: department ?? 'Maquinado',
+      oldValue: { activeAuditRuns: archivedCount, scope: department ?? 'Global' },
+      newValue: { activeAuditRuns: 0, archivedCount, deletedAt: nowIso, deletedBy },
+      reason: deletionReason,
+    });
+
     await refreshFromDb();
     await syncService.emitStatus();
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
+    }
     return { ok: true };
   };
 
@@ -755,6 +1293,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       createdAtIso: nowIso,
       assignedTo:
         payload.severity === 'Critica' ? 'Mantenimiento Urgente' : 'Equipo de Soporte',
+      isActive: true,
       synced: false,
     };
 
@@ -779,6 +1318,22 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     );
 
+    await appendAuditLog({
+      actionType: 'CREATE',
+      entityType: 'ticket',
+      entityId: ticket.id,
+      department: ticket.department ?? 'Maquinado',
+      oldValue: null,
+      newValue: {
+        id: ticket.id,
+        assetCode: ticket.assetCode,
+        itemTitle: ticket.itemTitle,
+        severity: ticket.severity,
+        status: ticket.status,
+      },
+      reason: `Ticket creado (${ticket.severity}): ${ticket.itemTitle}`,
+    });
+
     await refreshFromDb();
     await syncService.emitStatus();
 
@@ -790,10 +1345,11 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return ticket;
   };
 
-  const updateFindingStatus = async (
-    findingId: string,
-    status: FindingStatus,
-    assignedTo?: string
+  const updateFindingStatus: GembaContextValue['updateFindingStatus'] = async (
+    findingId,
+    status,
+    assignedTo,
+    reason
   ) => {
     const existing = await offlineDb.tickets.get(findingId);
     if (!existing) return;
@@ -825,6 +1381,22 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       });
     });
 
+    await appendAuditLog({
+      actionType: 'STATUS_CHANGE',
+      entityType: 'ticket',
+      entityId: updated.id,
+      department: updated.department ?? 'Maquinado',
+      oldValue: {
+        status: existing.status,
+        assignedTo: existing.assignedTo,
+      },
+      newValue: {
+        status: updated.status,
+        assignedTo: updated.assignedTo,
+      },
+      reason: reason?.trim() || `Cambio de estado de ticket a ${status}`,
+    });
+
     await refreshFromDb();
     await syncService.emitStatus();
 
@@ -834,16 +1406,20 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   };
 
-  const resolveFinding: GembaContextValue['resolveFinding'] = async (findingId, payload) => {
+  const resolveFinding: GembaContextValue['resolveFinding'] = async (findingId, payload, reason) => {
     const existing = await offlineDb.tickets.get(findingId);
     if (!existing) return { assetRestoredToOperational: false };
 
     const nowLabel = formatNowTime();
+    const resolvedAtIso = new Date().toISOString();
     let responseMinutes = existing.responseMinutes;
-    if (responseMinutes === undefined && existing.createdAtIso) {
+    if (existing.createdAtIso) {
       const startMs = Date.parse(existing.createdAtIso);
       if (!Number.isNaN(startMs)) {
-        responseMinutes = Math.max(1, Math.round((Date.now() - startMs) / 60000));
+        const totalMins = Math.max(1, Math.round((Date.now() - startMs) / 60000));
+        if (responseMinutes === undefined) {
+          responseMinutes = totalMins;
+        }
       }
     }
 
@@ -853,6 +1429,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       rootCause: payload.rootCause.trim(),
       afterPhotoDataUrl: payload.afterPhotoDataUrl,
       resolvedAt: nowLabel,
+      resolvedAtIso,
       resolvedBy:
         payload.resolvedBy ??
         (user ? `${user.name} (#${user.employeeNumber})` : 'Mantenimiento'),
@@ -886,6 +1463,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
         const otherOpenTickets = assetTickets.filter(
           (t) =>
+            t.isActive !== false &&
             t.id !== resolvedTicket.id &&
             t.status !== 'Resuelto' &&
             (t.status as string) !== 'Cerrado'
@@ -909,6 +1487,23 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     );
 
+    await appendAuditLog({
+      actionType: 'STATUS_CHANGE',
+      entityType: 'ticket',
+      entityId: resolvedTicket.id,
+      department: resolvedTicket.department ?? 'Maquinado',
+      oldValue: {
+        status: existing.status,
+        rootCause: existing.rootCause ?? null,
+      },
+      newValue: {
+        status: resolvedTicket.status,
+        rootCause: resolvedTicket.rootCause,
+        resolvedBy: resolvedTicket.resolvedBy,
+      },
+      reason: reason?.trim() || `Ticket resuelto. Causa raíz: ${resolvedTicket.rootCause}`,
+    });
+
     await refreshFromDb();
     await syncService.emitStatus();
 
@@ -918,6 +1513,101 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     return { assetRestoredToOperational };
+  };
+
+  const cancelFinding: GembaContextValue['cancelFinding'] = async (findingId, reason) => {
+    const cleanReason = reason.trim();
+    if (cleanReason.length < 5) {
+      return { ok: false, error: 'Debes indicar el motivo de cancelación (mín. 5 caracteres).' };
+    }
+    const existing = await offlineDb.tickets.get(findingId);
+    if (!existing) {
+      return { ok: false, error: 'Ticket no encontrado.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const deletedBy = user ? `${user.name} (#${user.employeeNumber})` : 'Supervisor';
+    const cancelledTicket: Finding = {
+      ...existing,
+      isActive: false,
+      deletedAt: nowIso,
+      deletedBy,
+      deletionReason: cleanReason,
+      synced: false,
+    };
+
+    await offlineDb.transaction(
+      'rw',
+      [offlineDb.tickets, offlineDb.pendingTickets, offlineDb.assets],
+      async () => {
+        // Soft Delete — zero physical delete
+        await offlineDb.tickets.put(cancelledTicket);
+        await offlineDb.pendingTickets.put({
+          id: cancelledTicket.id,
+          assetId: cancelledTicket.assetId,
+          severity: cancelledTicket.severity,
+          createdAt: makeQueueRevision(),
+          payload: cancelledTicket,
+        });
+
+        const assetTickets = await offlineDb.tickets
+          .where('assetId')
+          .equals(cancelledTicket.assetId)
+          .toArray();
+        const otherOpenTickets = assetTickets.filter(
+          (t) =>
+            t.isActive !== false &&
+            t.id !== cancelledTicket.id &&
+            t.status !== 'Resuelto' &&
+            (t.status as string) !== 'Cerrado'
+        );
+        const hasOtherOpenCritical = otherOpenTickets.some((t) => t.severity === 'Critica');
+        const hasOtherOpenNonCritical = otherOpenTickets.some((t) => t.severity !== 'Critica');
+
+        const asset = await offlineDb.assets.get(cancelledTicket.assetId);
+        if (
+          asset &&
+          !hasOtherOpenCritical &&
+          (asset.status !== 'Con Falla' || cancelledTicket.severity === 'Critica')
+        ) {
+          const nextStatus: AssetStatus = hasOtherOpenNonCritical ? 'Advertencia' : 'Operativa';
+          if (asset.status !== nextStatus) {
+            await offlineDb.assets.put({ ...asset, status: nextStatus });
+          }
+        }
+      }
+    );
+
+    await appendAuditLog({
+      actionType: 'SOFT_DELETE',
+      entityType: 'ticket',
+      entityId: cancelledTicket.id,
+      department: cancelledTicket.department ?? 'Maquinado',
+      oldValue: {
+        id: existing.id,
+        assetCode: existing.assetCode,
+        itemTitle: existing.itemTitle,
+        status: existing.status,
+        isActive: true,
+      },
+      newValue: {
+        id: cancelledTicket.id,
+        isActive: false,
+        deletedAt: nowIso,
+        deletedBy,
+      },
+      reason: cleanReason,
+    });
+
+    await refreshFromDb();
+    await syncService.emitStatus();
+
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
+    }
+
+    return { ok: true };
   };
 
   // =========================================================================
@@ -986,6 +1676,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       photoDataUrl: payload.photoDataUrl,
       createdAt: nowLabel,
       createdAtIso: nowIso,
+      isActive: true,
       synced: false,
     };
 
@@ -1004,6 +1695,22 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     );
 
+    await appendAuditLog({
+      actionType: 'CREATE',
+      entityType: 'plant_incident',
+      entityId: incident.id,
+      department: incident.department,
+      oldValue: null,
+      newValue: {
+        id: incident.id,
+        type: incident.type,
+        title: incident.title,
+        severity: incident.severity,
+        status: incident.status,
+      },
+      reason: payload.notes?.trim() || `Incidencia general de planta reportada: ${incident.title}`,
+    });
+
     await refreshFromDb();
     await syncService.emitStatus();
 
@@ -1018,7 +1725,8 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const updatePlantIncidentStatus: GembaContextValue['updatePlantIncidentStatus'] = async (
     incidentId,
-    status
+    status,
+    reason
   ) => {
     if (!canUserViewPlantIncidents(user) || !user) {
       return { ok: false, error: 'Sin permisos para actualizar incidencias de planta.' };
@@ -1057,6 +1765,16 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         });
       }
     );
+
+    await appendAuditLog({
+      actionType: 'STATUS_CHANGE',
+      entityType: 'plant_incident',
+      entityId: updated.id,
+      department: updated.department,
+      oldValue: { status: existing.status, attendedBy: existing.attendedBy ?? null },
+      newValue: { status: updated.status, attendedBy: updated.attendedBy ?? null },
+      reason: reason?.trim() || `Cambio de estado de incidencia de planta a ${status}`,
+    });
 
     await refreshFromDb();
     await syncService.emitStatus();
@@ -1118,6 +1836,22 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     );
 
+    await appendAuditLog({
+      actionType: 'STATUS_CHANGE',
+      entityType: 'plant_incident',
+      entityId: resolvedIncident.id,
+      department: resolvedIncident.department,
+      oldValue: { status: existing.status },
+      newValue: {
+        status: resolvedIncident.status,
+        resolvedBy: resolvedIncident.resolvedBy,
+        durationMinutes,
+      },
+      reason:
+        payload?.resolutionNotes?.trim() ||
+        `Incidencia de planta resuelta (${durationMinutes} min).`,
+    });
+
     await refreshFromDb();
     await syncService.emitStatus();
 
@@ -1130,7 +1864,104 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return { ok: true, incident: latest };
   };
 
-  const updateAssetStatus: GembaContextValue['updateAssetStatus'] = async (assetId, status) => {
+  // =========================================================================
+  // NOTAS TÉCNICAS DE MANTENIMIENTO POR MÁQUINA (Expediente Técnico)
+  // =========================================================================
+
+  const addMachineNote: GembaContextValue['addMachineNote'] = async (payload) => {
+    if (!canUserViewMachineHistory(user) || !user) {
+      return { ok: false, error: 'Sin permisos para registrar notas técnicas en el expediente.' };
+    }
+    const asset = await offlineDb.assets.get(payload.assetId);
+    if (!asset) {
+      return { ok: false, error: 'Máquina no encontrada.' };
+    }
+    const cleanTitle = payload.title.trim();
+    const cleanContent = payload.content.trim();
+    if (!cleanTitle || cleanContent.length < 4) {
+      return { ok: false, error: 'Ingresa un título y descripción técnica (mín. 4 caracteres).' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const note: MachineMaintenanceNote = {
+      id: generateShortId('MNT'),
+      assetId: asset.id,
+      assetCode: asset.code,
+      assetName: asset.name,
+      department: asset.department ?? user.department ?? 'Maquinado',
+      noteType: payload.noteType,
+      title: cleanTitle,
+      content: cleanContent,
+      downtimeMinutes:
+        payload.downtimeMinutes !== undefined && payload.downtimeMinutes > 0
+          ? Math.round(payload.downtimeMinutes)
+          : undefined,
+      authorName: `${user.name} (#${user.employeeNumber})`,
+      authorEmployeeNumber: user.employeeNumber,
+      createdAt: formatNowTime(),
+      createdAtIso: nowIso,
+      synced: false,
+    };
+
+    await offlineDb.transaction(
+      'rw',
+      [offlineDb.machineNotes, offlineDb.pendingMachineNotes],
+      async () => {
+        await offlineDb.machineNotes.put(note);
+        await offlineDb.pendingMachineNotes.put({
+          id: note.id,
+          action: 'upsert',
+          createdAt: makeQueueRevision(),
+          payload: note,
+        });
+      }
+    );
+
+    await refreshFromDb();
+    await syncService.emitStatus();
+
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
+    }
+
+    const latest = (await offlineDb.machineNotes.get(note.id)) ?? note;
+    return { ok: true, note: latest };
+  };
+
+  const deleteMachineNote: GembaContextValue['deleteMachineNote'] = async (noteId) => {
+    if (!canUserViewMachineHistory(user) || !user) {
+      return { ok: false, error: 'Sin permisos para eliminar notas técnicas.' };
+    }
+    await offlineDb.transaction(
+      'rw',
+      [offlineDb.machineNotes, offlineDb.pendingMachineNotes],
+      async () => {
+        await offlineDb.machineNotes.delete(noteId);
+        await offlineDb.pendingMachineNotes.put({
+          id: noteId,
+          action: 'delete',
+          createdAt: makeQueueRevision(),
+        });
+      }
+    );
+
+    await refreshFromDb();
+    await syncService.emitStatus();
+
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
+    }
+
+    return { ok: true };
+  };
+
+  const updateAssetStatus: GembaContextValue['updateAssetStatus'] = async (
+    assetId,
+    status,
+    reason
+  ) => {
     const previous = await offlineDb.assets.get(assetId);
     if (!previous) return { ok: false, error: 'Máquina no encontrada.' };
     if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
@@ -1150,7 +1981,23 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return { ok: false, error: res.error ?? 'Error al actualizar estado en Supabase.' };
       }
     }
+
+    await appendAuditLog({
+      actionType: 'STATUS_CHANGE',
+      entityType: 'machine',
+      entityId: updated.id,
+      department: updated.department ?? 'Maquinado',
+      oldValue: { code: previous.code, name: previous.name, status: previous.status },
+      newValue: { code: updated.code, name: updated.name, status: updated.status },
+      reason: reason?.trim() || `Cambio de estado de máquina (${previous.status} → ${status})`,
+    });
+
     await refreshFromDb();
+    await syncService.emitStatus();
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
+    }
     return { ok: true };
   };
 
@@ -1171,15 +2018,18 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const existingAssets = await offlineDb.assets.toArray();
     const collision = existingAssets.find(
-      (a) => a.id === id || a.code.trim().toUpperCase() === normalizedCode
+      (a) =>
+        a.isActive !== false &&
+        (a.id === id || a.code.trim().toUpperCase() === normalizedCode)
     );
     if (collision) {
       return {
         ok: false,
-        error: `Ya existe una máquina con código o identificador similar (${collision.code}).`,
+        error: `Ya existe una máquina activa con código o identificador similar (${collision.code}).`,
       };
     }
 
+    const resolvedTemplateId = (input.templateId || input.defaultTemplateId || '').trim();
     const newAsset: Asset = {
       id,
       code: normalizedCode,
@@ -1190,11 +2040,21 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       status: 'Operativa',
       lastAuditAt: 'Sin recorrido',
       lastCompliance: 100,
-      defaultTemplateId: input.defaultTemplateId || `machine-tpl-${id}`,
+      templateId: resolvedTemplateId || undefined,
+      defaultTemplateId: resolvedTemplateId || `machine-tpl-${id}`,
       operator: input.operator.trim() || 'Por asignar',
+      isActive: true,
     };
     await offlineDb.assets.put(newAsset);
     if (syncService.isEffectivelyOnline()) {
+      if (resolvedTemplateId) {
+        const localTpl = (await loadAllTpmTemplatesFromDb()).find(
+          (t) => t.id === resolvedTemplateId
+        );
+        if (localTpl) {
+          await supabaseService.syncTpmTemplate(localTpl);
+        }
+      }
       const res = await supabaseService.syncAsset(newAsset);
       if (!res.ok) {
         await offlineDb.assets.delete(newAsset.id);
@@ -1202,41 +2062,122 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return { ok: false, error: res.error ?? 'Error al guardar la máquina en Supabase.' };
       }
     }
+
+    await appendAuditLog({
+      actionType: 'CREATE',
+      entityType: 'machine',
+      entityId: newAsset.id,
+      department: newAsset.department ?? 'Maquinado',
+      oldValue: null,
+      newValue: {
+        id: newAsset.id,
+        code: newAsset.code,
+        name: newAsset.name,
+        area: newAsset.area,
+        templateId: newAsset.templateId ?? null,
+      },
+      reason: `Alta de equipo en catálogo (${newAsset.code} - ${newAsset.name})`,
+    });
+
     await refreshFromDb();
+    await syncService.emitStatus();
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
+    }
     return { ok: true, asset: newAsset };
   };
 
-  const deleteAsset: GembaContextValue['deleteAsset'] = async (assetId) => {
+  const deleteAsset: GembaContextValue['deleteAsset'] = async (assetId, reason) => {
     if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
       return {
         ok: false,
-        error: 'Se requiere conexión a internet para eliminar máquinas.',
+        error: 'Se requiere conexión a internet para desactivar máquinas.',
       };
     }
 
     const dedicatedTplId = `machine-tpl-${assetId}`;
     const prevAsset = await offlineDb.assets.get(assetId);
-    const prevTpl = await offlineDb.templates.get(dedicatedTplId);
+    if (!prevAsset) {
+      return { ok: false, error: 'Máquina no encontrada.' };
+    }
+    const allTpls = await loadAllTpmTemplatesFromDb();
+    const prevDedicatedTpl = allTpls.find((t) => t.id === dedicatedTplId);
 
-    await offlineDb.transaction('rw', [offlineDb.assets, offlineDb.templates], async () => {
-      await offlineDb.assets.delete(assetId);
-      await offlineDb.templates.delete(dedicatedTplId);
-    });
+    const nowIso = new Date().toISOString();
+    const deletedBy = user ? `${user.name} (#${user.employeeNumber})` : 'Supervisor';
+    const deletionReason = reason?.trim() || 'Equipo desactivado de operación (Soft Delete)';
+
+    const softDeletedAsset: Asset = {
+      ...prevAsset,
+      isActive: false,
+      deletedAt: nowIso,
+      deletedBy,
+      deletionReason,
+    };
+
+    // Soft Delete — zero physical DELETE on assets or dedicated templates
+    await offlineDb.assets.put(softDeletedAsset);
+    if (prevDedicatedTpl) {
+      await putTpmTemplateInDb({
+        ...prevDedicatedTpl,
+        isActive: false,
+        deletedAt: nowIso,
+        deletedBy,
+        deletionReason,
+      });
+    }
+
     if (syncService.isEffectivelyOnline()) {
       const [assetRes] = await Promise.all([
-        supabaseService.deleteAssetRemote(assetId),
-        supabaseService.deleteTemplateRemote(dedicatedTplId),
+        supabaseService.softDeleteAssetRemote(assetId, deletedBy, deletionReason, nowIso),
+        prevDedicatedTpl
+          ? supabaseService.softDeleteTpmTemplateRemote(
+              dedicatedTplId,
+              deletedBy,
+              deletionReason,
+              nowIso
+            )
+          : Promise.resolve({ ok: true }),
       ]);
       if (!assetRes.ok) {
-        await offlineDb.transaction('rw', [offlineDb.assets, offlineDb.templates], async () => {
-          if (prevAsset) await offlineDb.assets.put(prevAsset);
-          if (prevTpl) await offlineDb.templates.put(prevTpl);
-        });
+        await offlineDb.assets.put(prevAsset);
+        if (prevDedicatedTpl) {
+          await putTpmTemplateInDb(prevDedicatedTpl);
+        }
         await refreshFromDb();
-        return { ok: false, error: assetRes.error ?? 'Error al eliminar máquina en Supabase.' };
+        return { ok: false, error: assetRes.error ?? 'Error al desactivar máquina en Supabase.' };
       }
     }
+
+    await appendAuditLog({
+      actionType: 'SOFT_DELETE',
+      entityType: 'machine',
+      entityId: assetId,
+      department: prevAsset.department ?? 'Maquinado',
+      oldValue: {
+        id: prevAsset.id,
+        code: prevAsset.code,
+        name: prevAsset.name,
+        status: prevAsset.status,
+        isActive: true,
+      },
+      newValue: {
+        id: prevAsset.id,
+        code: prevAsset.code,
+        isActive: false,
+        deletedAt: nowIso,
+        deletedBy,
+      },
+      reason: deletionReason,
+    });
+
     await refreshFromDb();
+    await syncService.emitStatus();
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
+    }
     return { ok: true };
   };
 
@@ -1254,111 +2195,427 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!asset) return null;
 
     const templateId = `machine-tpl-${asset.id}`;
-    const prevTpl = await offlineDb.templates.get(templateId);
-    const machineTemplate: AuditTemplate = {
+    const existingAll = await loadAllTpmTemplatesFromDb();
+    const existingTpl = existingAll.find((t) => t.id === templateId && t.isActive !== false);
+    const nextVersion = existingTpl ? (existingTpl.version ?? 1) + 1 : 1;
+    const nowIso = new Date().toISOString();
+    const machineTpmTemplate: TpmTemplate = {
       id: templateId,
       name: checklistTitle?.trim() || `TPM / 5S — ${asset.name} (${asset.code})`,
+      description: `Checklist dedicado para ${asset.name} (${asset.code}).`,
+      department: asset.department ?? activeDepartment ?? 'Maquinado',
       category: 'TPM',
+      documentCode: existingTpl?.documentCode ?? `FOR-TPM-${asset.code}`,
+      version: nextVersion,
+      updatedReason: existingTpl ? 'Actualización de checklist dedicado por máquina' : 'Creación inicial',
+      isActive: true,
       estimatedMinutes: Math.max(2, Math.ceil(items.length * 0.7)),
       frequency: 'Cada Turno',
       applicableAreas: [asset.area],
+      createdBy: existingTpl?.createdBy ?? (user ? `${user.name} (#${user.employeeNumber})` : undefined),
+      createdAt: existingTpl?.createdAt ?? nowIso,
+      updatedAt: nowIso,
       items: items.map((it, idx) => ({
-        ...it,
-        order: idx + 1,
+        id: it.id,
+        templateId,
+        orderIndex: idx + 1,
+        title: it.title,
+        description: it.description?.trim() || it.acceptanceCriteria?.trim() || '',
+        question: it.question,
+        categoryTag: it.categoryTag || 'TPM',
+        criticalSafety: Boolean(it.criticalSafety),
+        referenceImageUrl: it.referenceImageUrl,
+        updatedAt: nowIso,
       })),
     };
 
     const updatedAsset: Asset = {
       ...asset,
+      templateId,
       defaultTemplateId: templateId,
     };
 
-    await offlineDb.transaction('rw', [offlineDb.templates, offlineDb.assets], async () => {
-      await offlineDb.templates.put(machineTemplate);
-      await offlineDb.assets.put(updatedAsset);
+    await putTpmTemplateInDb(machineTpmTemplate);
+    await offlineDb.transaction(
+      'rw',
+      [offlineDb.assets, offlineDb.pendingTpmTemplates, offlineDb.pendingAssetLinks],
+      async () => {
+        const rev = makeQueueRevision();
+        await offlineDb.assets.put(updatedAsset);
+        await offlineDb.pendingTpmTemplates.put({
+          id: machineTpmTemplate.id,
+          action: 'upsert',
+          createdAt: rev,
+          payload: machineTpmTemplate,
+        });
+        await offlineDb.pendingAssetLinks.put({
+          id: updatedAsset.id,
+          createdAt: rev,
+          payload: updatedAsset,
+        });
+      }
+    );
+
+    await appendAuditLog({
+      actionType: existingTpl ? 'UPDATE' : 'CREATE',
+      entityType: 'tpm_template',
+      entityId: machineTpmTemplate.id,
+      department: machineTpmTemplate.department,
+      oldValue: existingTpl
+        ? {
+            name: existingTpl.name,
+            documentCode: existingTpl.documentCode,
+            version: existingTpl.version ?? 1,
+            itemsCount: existingTpl.items.length,
+          }
+        : null,
+      newValue: {
+        name: machineTpmTemplate.name,
+        documentCode: machineTpmTemplate.documentCode,
+        version: machineTpmTemplate.version,
+        itemsCount: machineTpmTemplate.items.length,
+      },
+      reason: machineTpmTemplate.updatedReason || 'Checklist por máquina actualizado',
     });
 
+    await refreshFromDb();
+    await syncService.emitStatus();
+
     if (syncService.isEffectivelyOnline()) {
-      const [tplRes, assetRes] = await Promise.all([
-        supabaseService.syncTemplate(machineTemplate),
-        supabaseService.syncAsset(updatedAsset),
-      ]);
-      if (!tplRes.ok || !assetRes.ok) {
-        await offlineDb.transaction('rw', [offlineDb.templates, offlineDb.assets], async () => {
-          if (prevTpl) await offlineDb.templates.put(prevTpl);
-          else await offlineDb.templates.delete(templateId);
-          await offlineDb.assets.put(asset);
-        });
-        await refreshFromDb();
-        return null;
-      }
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
     }
 
-    await refreshFromDb();
-    return machineTemplate;
+    return tpmTemplateToAuditTemplate(machineTpmTemplate);
   };
 
-  const saveTemplate: GembaContextValue['saveTemplate'] = async (template) => {
-    if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
-      return { ok: false, error: 'Se requiere conexión a internet para guardar plantillas.' };
+  const saveTpmTemplate: GembaContextValue['saveTpmTemplate'] = async (template, changeReason) => {
+    const cleanName = template.name.trim();
+    if (!cleanName) {
+      return { ok: false, error: 'El nombre de la plantilla es obligatorio.' };
     }
-    const prevTpl = await offlineDb.templates.get(template.id);
-    const normalized: AuditTemplate = {
+    if (!template.items || template.items.length === 0) {
+      return { ok: false, error: 'Agrega al menos un punto de revisión a la plantilla.' };
+    }
+    if (template.items.some((it) => !it.title.trim())) {
+      return { ok: false, error: 'Todos los puntos deben tener un título o pregunta.' };
+    }
+
+    const existingAll = await loadAllTpmTemplatesFromDb();
+    const existing = existingAll.find((t) => t.id === template.id && t.isActive !== false);
+    const isEdit = Boolean(existing);
+
+    const nowIso = new Date().toISOString();
+    const lockedDept = !isSuperAdmin && user?.department ? user.department : template.department;
+    const prevVersion = existing?.version ?? 1;
+    const nextVersion = isEdit ? prevVersion + 1 : template.version && template.version >= 1 ? template.version : 1;
+    const normalizedDocCode =
+      template.documentCode?.trim().toUpperCase() ||
+      existing?.documentCode ||
+      'FOR-TPM-01';
+    const cleanReason =
+      changeReason?.trim() ||
+      (isEdit ? 'Actualización de puntos/estándar en plantilla TPM' : 'Creación inicial de plantilla TPM');
+
+    const normalized: TpmTemplate = {
       ...template,
+      name: cleanName,
+      description: template.description?.trim() || undefined,
+      department: lockedDept || 'Maquinado',
+      category: template.category || 'TPM',
+      documentCode: normalizedDocCode,
+      version: nextVersion,
+      updatedReason: cleanReason,
+      isActive: true,
+      deletedAt: undefined,
+      deletedBy: undefined,
+      deletionReason: undefined,
+      frequency: template.frequency?.trim() || 'Cada Turno',
+      estimatedMinutes:
+        template.estimatedMinutes > 0
+          ? template.estimatedMinutes
+          : Math.max(2, Math.ceil(template.items.length * 0.8)),
+      applicableAreas: Array.isArray(template.applicableAreas) ? template.applicableAreas : [],
+      createdBy:
+        existing?.createdBy ??
+        template.createdBy ??
+        (user ? `${user.name} (#${user.employeeNumber})` : undefined),
+      createdAt: existing?.createdAt ?? template.createdAt ?? nowIso,
+      updatedAt: nowIso,
       items: template.items.map((item, idx) => ({
         ...item,
-        order: idx + 1,
+        id: item.id || `tpm-item-${Date.now()}-${idx}`,
+        templateId: template.id,
+        orderIndex: idx + 1,
+        title: item.title.trim(),
+        description: item.description?.trim() || '',
+        question:
+          item.question?.trim() ||
+          `¿Se verificó "${item.title.trim()}" y cumple con el estándar establecido?`,
+        categoryTag: item.categoryTag || template.category || 'TPM',
+        criticalSafety: Boolean(item.criticalSafety),
+        referenceImageUrl: item.referenceImageUrl || undefined,
+        updatedAt: nowIso,
       })),
     };
-    await offlineDb.templates.put(normalized);
-    if (syncService.isEffectivelyOnline()) {
-      const res = await supabaseService.syncTemplate(normalized);
-      if (!res.ok) {
-        if (prevTpl) await offlineDb.templates.put(prevTpl);
-        else await offlineDb.templates.delete(normalized.id);
-        await refreshFromDb();
-        return { ok: false, error: res.error ?? 'Error al guardar plantilla en Supabase.' };
-      }
-    }
+
+    await putTpmTemplateInDb(normalized);
+    await offlineDb.pendingTpmTemplates.put({
+      id: normalized.id,
+      action: 'upsert',
+      createdAt: makeQueueRevision(),
+      payload: normalized,
+    });
+
+    await appendAuditLog({
+      actionType: isEdit ? 'UPDATE' : 'CREATE',
+      entityType: 'tpm_template',
+      entityId: normalized.id,
+      department: normalized.department,
+      oldValue: existing
+        ? {
+            name: existing.name,
+            documentCode: existing.documentCode ?? 'FOR-TPM-01',
+            version: prevVersion,
+            items: existing.items.map((it) => ({
+              orderIndex: it.orderIndex,
+              title: it.title,
+              criticalSafety: it.criticalSafety,
+              hasReferenceImage: Boolean(it.referenceImageUrl),
+            })),
+          }
+        : null,
+      newValue: {
+        name: normalized.name,
+        documentCode: normalized.documentCode,
+        version: normalized.version,
+        items: normalized.items.map((it) => ({
+          orderIndex: it.orderIndex,
+          title: it.title,
+          criticalSafety: it.criticalSafety,
+          hasReferenceImage: Boolean(it.referenceImageUrl),
+        })),
+      },
+      reason: cleanReason,
+    });
+
     await refreshFromDb();
+    await syncService.emitStatus();
+
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
+    }
+
+    const latestHeaders = await loadAllTpmTemplatesFromDb();
+    const saved = latestHeaders.find((t) => t.id === normalized.id) ?? normalized;
+    return { ok: true, template: saved };
+  };
+
+  const duplicateTpmTemplate: GembaContextValue['duplicateTpmTemplate'] = async (
+    templateId,
+    newName
+  ) => {
+    const allTpls = await loadAllTpmTemplatesFromDb();
+    const source = allTpls.find((t) => t.id === templateId);
+    if (!source) {
+      return { ok: false, error: 'Plantilla origen no encontrada.' };
+    }
+    const nowIso = new Date().toISOString();
+    const newId = `tpl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const cloned: TpmTemplate = {
+      ...source,
+      id: newId,
+      name: newName?.trim() || `${source.name} (Copia)`,
+      department: !isSuperAdmin && user?.department ? user.department : source.department,
+      documentCode: `${source.documentCode ?? 'FOR-TPM-01'}-C`,
+      version: 1,
+      updatedReason: `Duplicada desde ${source.name}`,
+      isActive: true,
+      deletedAt: undefined,
+      deletedBy: undefined,
+      deletionReason: undefined,
+      createdBy: user ? `${user.name} (#${user.employeeNumber})` : source.createdBy,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      items: source.items.map((it, idx) => ({
+        ...it,
+        id: `${newId}-item-${idx + 1}-${Math.random().toString(36).slice(2, 5)}`,
+        templateId: newId,
+        orderIndex: idx + 1,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      })),
+    };
+    return saveTpmTemplate(cloned, `Duplicada desde "${source.name}" (${source.documentCode ?? 'FOR-TPM-01'})`);
+  };
+
+  const deleteTpmTemplate: GembaContextValue['deleteTpmTemplate'] = async (templateId, reason) => {
+    markSampleTemplateDeleted(templateId);
+    const allTpls = await loadAllTpmTemplatesFromDb();
+    const existing = allTpls.find((t) => t.id === templateId);
+    if (!existing) {
+      return { ok: false, error: 'Plantilla no encontrada.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const deletedBy = user ? `${user.name} (#${user.employeeNumber})` : 'Supervisor';
+    const deletionReason = reason?.trim() || 'Plantilla TPM desactivada (Soft Delete)';
+
+    const softDeletedTpl: TpmTemplate = {
+      ...existing,
+      isActive: false,
+      deletedAt: nowIso,
+      deletedBy,
+      deletionReason,
+      updatedAt: nowIso,
+    };
+
+    const rev = makeQueueRevision();
+
+    // Soft Delete — keep template & items intact in Dexie with isActive = false
+    await putTpmTemplateInDb(softDeletedTpl);
+    await offlineDb.transaction(
+      'rw',
+      [offlineDb.assets, offlineDb.pendingTpmTemplates, offlineDb.pendingAssetLinks],
+      async () => {
+        await offlineDb.pendingTpmTemplates.put({
+          id: templateId,
+          action: 'delete',
+          createdAt: rev,
+          payload: softDeletedTpl,
+        });
+        const allAssets = await offlineDb.assets.toArray();
+        for (const a of allAssets) {
+          if (a.templateId === templateId || a.defaultTemplateId === templateId) {
+            const updated: Asset = { ...a, templateId: undefined, defaultTemplateId: '' };
+            await offlineDb.assets.put(updated);
+            await offlineDb.pendingAssetLinks.put({
+              id: updated.id,
+              createdAt: rev,
+              payload: updated,
+            });
+          }
+        }
+      }
+    );
+
+    await appendAuditLog({
+      actionType: 'SOFT_DELETE',
+      entityType: 'tpm_template',
+      entityId: templateId,
+      department: existing.department,
+      oldValue: {
+        id: existing.id,
+        name: existing.name,
+        documentCode: existing.documentCode ?? 'FOR-TPM-01',
+        version: existing.version ?? 1,
+        isActive: true,
+      },
+      newValue: {
+        id: existing.id,
+        name: existing.name,
+        isActive: false,
+        deletedAt: nowIso,
+        deletedBy,
+      },
+      reason: deletionReason,
+    });
+
+    await refreshFromDb();
+    await syncService.emitStatus();
+
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
+    }
+
     return { ok: true };
   };
 
-  const deleteTemplate: GembaContextValue['deleteTemplate'] = async (templateId) => {
-    if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
-      return { ok: false, error: 'Se requiere conexión a internet para eliminar plantillas.' };
+  const assignTemplateToMachines: GembaContextValue['assignTemplateToMachines'] = async (
+    templateId,
+    assignAssetIds,
+    unlinkAssetIds = []
+  ) => {
+    const assignSet = new Set(assignAssetIds);
+    const unlinkSet = new Set(unlinkAssetIds.filter((id) => !assignSet.has(id)));
+    if (assignSet.size === 0 && unlinkSet.size === 0) {
+      return { ok: true, updatedCount: 0 };
     }
-    const prevTpl = await offlineDb.templates.get(templateId);
-    const affectedAssets: Asset[] = [];
-    const prevAssets: Asset[] = [];
-    await offlineDb.transaction('rw', [offlineDb.templates, offlineDb.assets], async () => {
-      await offlineDb.templates.delete(templateId);
-      const allAssets = await offlineDb.assets.toArray();
-      for (const a of allAssets) {
-        if (a.defaultTemplateId === templateId) {
-          prevAssets.push(a);
-          const updated = { ...a, defaultTemplateId: '' };
-          await offlineDb.assets.put(updated);
-          affectedAssets.push(updated);
+
+    const normalizedTemplateId = templateId?.trim() || '';
+    const rev = makeQueueRevision();
+    let updatedCount = 0;
+
+    // Ensure the assigned template itself is also synced to Supabase before machine FK links
+    const localTemplateToSync = normalizedTemplateId
+      ? (await loadAllTpmTemplatesFromDb()).find((t) => t.id === normalizedTemplateId)
+      : undefined;
+
+    await offlineDb.transaction(
+      'rw',
+      [offlineDb.assets, offlineDb.pendingAssetLinks, offlineDb.pendingTpmTemplates],
+      async () => {
+        if (localTemplateToSync && assignSet.size > 0) {
+          await offlineDb.pendingTpmTemplates.put({
+            id: localTemplateToSync.id,
+            action: 'upsert',
+            createdAt: rev,
+            payload: localTemplateToSync,
+          });
+        }
+        const allAssets = await offlineDb.assets.toArray();
+        for (const asset of allAssets) {
+          if (assignSet.has(asset.id)) {
+            const updated: Asset = {
+              ...asset,
+              templateId: normalizedTemplateId || undefined,
+              defaultTemplateId: normalizedTemplateId,
+            };
+            await offlineDb.assets.put(updated);
+            await offlineDb.pendingAssetLinks.put({
+              id: updated.id,
+              createdAt: rev,
+              payload: updated,
+            });
+            updatedCount += 1;
+          } else if (unlinkSet.has(asset.id)) {
+            const updated: Asset = {
+              ...asset,
+              templateId: undefined,
+              defaultTemplateId: '',
+            };
+            await offlineDb.assets.put(updated);
+            await offlineDb.pendingAssetLinks.put({
+              id: updated.id,
+              createdAt: rev,
+              payload: updated,
+            });
+            updatedCount += 1;
+          }
         }
       }
-    });
-    if (syncService.isEffectivelyOnline()) {
-      const [delRes] = await Promise.all([
-        supabaseService.deleteTemplateRemote(templateId),
-        ...affectedAssets.map((a) => supabaseService.syncAsset(a)),
-      ]);
-      if (!delRes.ok) {
-        await offlineDb.transaction('rw', [offlineDb.templates, offlineDb.assets], async () => {
-          if (prevTpl) await offlineDb.templates.put(prevTpl);
-          for (const a of prevAssets) await offlineDb.assets.put(a);
-        });
-        await refreshFromDb();
-        return { ok: false, error: delRes.error ?? 'Error al eliminar plantilla en Supabase.' };
-      }
-    }
+    );
+
     await refreshFromDb();
-    return { ok: true };
+    await syncService.emitStatus();
+
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
+    }
+
+    return { ok: true, updatedCount };
+  };
+
+  const saveTemplate: GembaContextValue['saveTemplate'] = async (template, changeReason) => {
+    const res = await saveTpmTemplate(auditTemplateToTpmTemplate(template), changeReason);
+    return { ok: res.ok, error: res.error };
+  };
+
+  const deleteTemplate: GembaContextValue['deleteTemplate'] = async (templateId, reason) => {
+    return deleteTpmTemplate(templateId, reason);
   };
 
   const createEmployeeProfile: GembaContextValue['createEmployeeProfile'] = async (payload) => {
@@ -1378,8 +2635,8 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     const existing = await offlineDb.profiles.get(cleanEmp);
-    if (existing) {
-      return { ok: false, error: `Ya existe un empleado registrado con el número #${cleanEmp}.` };
+    if (existing && existing.active !== false && existing.isActive !== false) {
+      return { ok: false, error: `Ya existe un empleado activo con el número #${cleanEmp}.` };
     }
 
     const offlineVerifier = await computeOfflineVerifier(cleanEmp, cleanPwd);
@@ -1403,13 +2660,15 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       offlineVerifier,
       ...(isSupabaseConfigured ? {} : { password: cleanPwd }),
       active: true,
+      isActive: true,
     };
 
     await offlineDb.profiles.put(record);
     if (syncService.isEffectivelyOnline()) {
       const syncRes = await supabaseService.upsertProfile(record, user?.sessionToken, cleanPwd);
       if (!syncRes.ok) {
-        await offlineDb.profiles.delete(cleanEmp);
+        if (existing) await offlineDb.profiles.put(existing);
+        else await offlineDb.profiles.delete(cleanEmp);
         await refreshFromDb();
         return {
           ok: false,
@@ -1417,11 +2676,36 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         };
       }
     }
+
+    await appendAuditLog({
+      actionType: 'CREATE',
+      entityType: 'user',
+      entityId: cleanEmp,
+      department: record.department,
+      oldValue: null,
+      newValue: {
+        employeeNumber: record.employeeNumber,
+        name: record.name,
+        role: record.role,
+        department: record.department,
+        shift: record.shift,
+      },
+      reason: `Alta de usuario #${record.employeeNumber} (${record.name}) con rol ${record.role}`,
+    });
+
     await refreshFromDb();
+    await syncService.emitStatus();
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
+    }
     return { ok: true, profile: record };
   };
 
-  const updateEmployeeProfile: GembaContextValue['updateEmployeeProfile'] = async (payload) => {
+  const updateEmployeeProfile: GembaContextValue['updateEmployeeProfile'] = async (
+    payload,
+    reason
+  ) => {
     if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
       return { ok: false, error: 'Se requiere conexión a internet para editar personal.' };
     }
@@ -1453,6 +2737,8 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           : payload.role === 'maquinista'
             ? `Operador de ${payload.department}`
             : `Supervisor / Líder de ${payload.department}`),
+      active: true,
+      isActive: true,
     };
 
     await offlineDb.profiles.put(updated);
@@ -1467,7 +2753,37 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         };
       }
     }
+
+    await appendAuditLog({
+      actionType: 'UPDATE',
+      entityType: 'user',
+      entityId: updated.employeeNumber,
+      department: updated.department,
+      oldValue: {
+        name: existing.name,
+        role: existing.role,
+        department: existing.department,
+        shift: existing.shift,
+        area: existing.area ?? null,
+      },
+      newValue: {
+        name: updated.name,
+        role: updated.role,
+        department: updated.department,
+        shift: updated.shift,
+        area: updated.area ?? null,
+      },
+      reason:
+        reason?.trim() ||
+        `Actualización de perfil/rol de usuario #${updated.employeeNumber} (${existing.role} → ${updated.role})`,
+    });
+
     await refreshFromDb();
+    await syncService.emitStatus();
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
+    }
     return { ok: true, profile: updated };
   };
 
@@ -1512,28 +2828,394 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     }
 
+    await appendAuditLog({
+      actionType: 'UPDATE',
+      entityType: 'user',
+      entityId: employeeNumber,
+      department: existing.department,
+      oldValue: { employeeNumber, name: existing.name, passwordStatus: 'anterior' },
+      newValue: { employeeNumber, name: existing.name, passwordStatus: 'restablecida' },
+      reason: `Restablecimiento de contraseña de acceso para #${employeeNumber} (${existing.name})`,
+    });
+
     await refreshFromDb();
+    await syncService.emitStatus();
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
+    }
     return { ok: true };
   };
 
   const deleteEmployeeProfile: GembaContextValue['deleteEmployeeProfile'] = async (
-    employeeNumber
+    employeeNumber,
+    reason
   ) => {
     if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
-      return { ok: false, error: 'Se requiere conexión a internet para eliminar usuarios.' };
+      return { ok: false, error: 'Se requiere conexión a internet para desactivar usuarios.' };
     }
     const existing = await offlineDb.profiles.get(employeeNumber);
-    await offlineDb.profiles.delete(employeeNumber);
+    if (!existing) {
+      return { ok: false, error: `No se encontró el usuario #${employeeNumber}.` };
+    }
+
+    const nowIso = new Date().toISOString();
+    const deletedBy = user ? `${user.name} (#${user.employeeNumber})` : 'Admin Principal';
+    const deletionReason = reason?.trim() || 'Usuario desactivado de operación (Soft Delete)';
+
+    const softDeletedProfile: UserProfileRecord = {
+      ...existing,
+      active: false,
+      isActive: false,
+      deletedAt: nowIso,
+      deletedBy,
+      deletionReason,
+    };
+
+    // Soft Delete — zero physical DELETE on profiles
+    await offlineDb.profiles.put(softDeletedProfile);
     if (syncService.isEffectivelyOnline()) {
-      const res = await supabaseService.deleteProfileRemote(employeeNumber, user?.sessionToken);
+      const res = await supabaseService.deleteProfileRemote(
+        employeeNumber,
+        user?.sessionToken,
+        deletionReason
+      );
       if (!res.ok) {
-        if (existing) await offlineDb.profiles.put(existing);
+        await offlineDb.profiles.put(existing);
         await refreshFromDb();
-        return { ok: false, error: res.error ?? 'No se pudo eliminar el usuario en Supabase.' };
+        return { ok: false, error: res.error ?? 'No se pudo desactivar el usuario en Supabase.' };
       }
     }
+
+    await appendAuditLog({
+      actionType: 'SOFT_DELETE',
+      entityType: 'user',
+      entityId: employeeNumber,
+      department: existing.department,
+      oldValue: {
+        employeeNumber: existing.employeeNumber,
+        name: existing.name,
+        role: existing.role,
+        department: existing.department,
+        isActive: true,
+      },
+      newValue: {
+        employeeNumber: existing.employeeNumber,
+        name: existing.name,
+        isActive: false,
+        deletedAt: nowIso,
+        deletedBy,
+      },
+      reason: deletionReason,
+    });
+
     await refreshFromDb();
+    await syncService.emitStatus();
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
+    }
     return { ok: true };
+  };
+
+  /**
+   * ISO / 21 CFR Part 11 Controlled Storage Media Purge:
+   * - Requires `super_admin`, a closed month, non-empty `archiveReference`, and valid bcrypt password signature.
+   * - NEVER deletes `tpm_template_items.reference_image_url` (`tpm-references/*`).
+   * - NEVER deletes media on open or in-progress Red-Tag tickets (`status !== 'Resuelto'`).
+   * - NEVER deletes text rows from any table.
+   */
+  const purgeArchivedPeriodMedia: GembaContextValue['purgeArchivedPeriodMedia'] = async (
+    params
+  ) => {
+    if (!isSuperAdmin || !user) {
+      return {
+        ok: false,
+        error: 'Acceso denegado. Solo Gerencia (super_admin) puede liberar evidencias archivadas.',
+      };
+    }
+
+    if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
+      return {
+        ok: false,
+        error:
+          'Se requiere conexión a internet para verificar la firma bcrypt y depurar Supabase Storage de forma atómica.',
+      };
+    }
+
+    const cleanRef = params.archiveReference.trim();
+    if (cleanRef.length < 8) {
+      return {
+        ok: false,
+        error: 'Especifica la ubicación o nombre oficial donde se guardó el archivo .zip.',
+      };
+    }
+
+    if (!isPeriodClosed(params.year, params.month)) {
+      return {
+        ok: false,
+        error: 'Solo se permite liberar fotos de meses cerrados (no del mes en curso o futuro).',
+      };
+    }
+
+    const sigCheck = await supabaseService.verifyElectronicSignature(
+      user.employeeNumber,
+      params.password
+    );
+    if (!sigCheck.ok) {
+      return {
+        ok: false,
+        error: sigCheck.error ?? 'Contraseña incorrecta. Firma electrónica rechazada.',
+      };
+    }
+
+    const periodKey = formatPeriodKey(params.year, params.month);
+    const periodLabel = formatPeriodLabel(params.year, params.month);
+    const nowIso = sigCheck.verifiedAt ?? new Date().toISOString();
+    const actorLabel = `${user.name} (#${user.employeeNumber})`;
+
+    const [allRuns, allTickets, allIncidents] = await Promise.all([
+      offlineDb.auditHistory.toArray(),
+      offlineDb.tickets.toArray(),
+      offlineDb.plantIncidents.toArray(),
+    ]);
+
+    const periodRuns = allRuns.filter(
+      (r) =>
+        r.isActive !== false &&
+        isDateInClosedPeriod(getRecordIsoDate(r.createdAtIso, r.answers), params.year, params.month) &&
+        !r.evidenceArchived &&
+        (r.answers ?? []).some((a) => Boolean(a.photoDataUrl))
+    );
+
+    const periodTicketsAll = allTickets.filter(
+      (t) =>
+        t.isActive !== false &&
+        isDateInClosedPeriod(getRecordIsoDate(t.createdAtIso), params.year, params.month)
+    );
+    const protectedOpenTickets = periodTicketsAll.filter(
+      (t) => t.status !== 'Resuelto' && (t.status as string) !== 'Cerrado'
+    );
+    const eligibleResolvedTickets = periodTicketsAll.filter(
+      (t) =>
+        (t.status === 'Resuelto' || (t.status as string) === 'Cerrado') &&
+        !t.evidenceArchived &&
+        Boolean(t.photoDataUrl || t.afterPhotoDataUrl)
+    );
+
+    const eligibleResolvedIncidents = allIncidents.filter(
+      (inc) =>
+        inc.isActive !== false &&
+        isDateInClosedPeriod(getRecordIsoDate(inc.createdAtIso), params.year, params.month) &&
+        inc.status === 'Resuelto' &&
+        !inc.evidenceArchived &&
+        Boolean(inc.photoDataUrl)
+    );
+
+    const storagePathsToRemove: string[] = [];
+    let purgedPhotosCount = 0;
+
+    for (const run of periodRuns) {
+      for (const ans of run.answers ?? []) {
+        if (ans.photoDataUrl) {
+          purgedPhotosCount += 1;
+          const sp = extractEvidenceStoragePath(ans.photoDataUrl);
+          if (sp) storagePathsToRemove.push(sp);
+        }
+      }
+    }
+
+    for (const t of eligibleResolvedTickets) {
+      if (t.photoDataUrl) {
+        purgedPhotosCount += 1;
+        const sp = extractEvidenceStoragePath(t.photoDataUrl);
+        if (sp) storagePathsToRemove.push(sp);
+      }
+      if (t.afterPhotoDataUrl) {
+        purgedPhotosCount += 1;
+        const sp = extractEvidenceStoragePath(t.afterPhotoDataUrl);
+        if (sp) storagePathsToRemove.push(sp);
+      }
+    }
+
+    for (const inc of eligibleResolvedIncidents) {
+      if (inc.photoDataUrl) {
+        purgedPhotosCount += 1;
+        const sp = extractEvidenceStoragePath(inc.photoDataUrl);
+        if (sp) storagePathsToRemove.push(sp);
+      }
+    }
+
+    const updatedRecordsCount =
+      periodRuns.length + eligibleResolvedTickets.length + eligibleResolvedIncidents.length;
+
+    if (purgedPhotosCount === 0 || updatedRecordsCount === 0) {
+      return {
+        ok: false,
+        error: `No hay fotografías elegibles por depurar en ${periodLabel} (los tickets abiertos se mantienen protegidos).`,
+      };
+    }
+
+    if (syncService.isEffectivelyOnline() && storagePathsToRemove.length > 0) {
+      const storageRes = await supabaseService.removeEvidenceMediaFiles(storagePathsToRemove);
+      if (storageRes.failedCount > 0 && storageRes.removedCount === 0 && storageRes.error) {
+        return {
+          ok: false,
+          error: `No se pudieron eliminar las evidencias en Supabase Storage: ${storageRes.error}`,
+        };
+      }
+    }
+
+    const signatureId = generateShortId('SIG');
+    const integrityHash = await computeOfflineVerifier(
+      `${signatureId}:${user.employeeNumber}:${periodKey}`,
+      `${cleanRef}:${purgedPhotosCount}:${nowIso}`
+    );
+
+    const esigEntry: ElectronicSignatureEntry = {
+      id: signatureId,
+      signedAt: nowIso,
+      signerEmployeeNumber: user.employeeNumber,
+      signerName: user.name,
+      signerRole: user.role,
+      department: user.department ?? 'Maquinado',
+      meaning: `Aprobación de Respaldo Mensual y Liberación Controlada de Evidencias (${periodLabel})`,
+      entityType: 'archive',
+      entityId: `ARCHIVE-${periodKey}`,
+      archiveReference: cleanRef,
+      verificationMethod: sigCheck.method,
+      recordHash: integrityHash,
+      synced: false,
+    };
+
+    const rev = makeQueueRevision();
+
+    await offlineDb.transaction(
+      'rw',
+      [
+        offlineDb.auditHistory,
+        offlineDb.pendingAudits,
+        offlineDb.tickets,
+        offlineDb.pendingTickets,
+        offlineDb.plantIncidents,
+        offlineDb.pendingPlantIncidents,
+        offlineDb.electronicSignatures,
+        offlineDb.pendingElectronicSignatures,
+      ],
+      async () => {
+        for (const run of periodRuns) {
+          const updatedRun: AuditRun = {
+            ...run,
+            evidenceArchived: true,
+            archiveReference: cleanRef,
+            archivedAt: nowIso,
+            archivedBy: actorLabel,
+            answers: (run.answers ?? []).map((ans) => ({
+              ...ans,
+              photoDataUrl: undefined,
+            })),
+            synced: false,
+          };
+          await offlineDb.auditHistory.put(updatedRun);
+          await offlineDb.pendingAudits.put({
+            id: updatedRun.id,
+            assetId: updatedRun.assetId,
+            templateId: updatedRun.templateId,
+            createdAt: rev,
+            payload: updatedRun,
+          });
+        }
+
+        for (const t of eligibleResolvedTickets) {
+          const updatedTicket: Finding = {
+            ...t,
+            photoDataUrl: undefined,
+            afterPhotoDataUrl: undefined,
+            evidenceArchived: true,
+            archiveReference: cleanRef,
+            archivedAt: nowIso,
+            archivedBy: actorLabel,
+            synced: false,
+          };
+          await offlineDb.tickets.put(updatedTicket);
+          await offlineDb.pendingTickets.put({
+            id: updatedTicket.id,
+            assetId: updatedTicket.assetId,
+            severity: updatedTicket.severity,
+            createdAt: rev,
+            payload: updatedTicket,
+          });
+        }
+
+        for (const inc of eligibleResolvedIncidents) {
+          const updatedInc: PlantIncident = {
+            ...inc,
+            photoDataUrl: undefined,
+            evidenceArchived: true,
+            archiveReference: cleanRef,
+            archivedAt: nowIso,
+            archivedBy: actorLabel,
+            synced: false,
+          };
+          await offlineDb.plantIncidents.put(updatedInc);
+          await offlineDb.pendingPlantIncidents.put({
+            id: updatedInc.id,
+            type: updatedInc.type,
+            severity: updatedInc.severity,
+            createdAt: rev,
+            payload: updatedInc,
+          });
+        }
+
+        await offlineDb.electronicSignatures.put(esigEntry);
+        await offlineDb.pendingElectronicSignatures.put({
+          id: esigEntry.id,
+          createdAt: rev,
+          payload: esigEntry,
+        });
+      }
+    );
+
+    await appendAuditLog({
+      actionType: 'ARCHIVE_PURGE_MEDIA',
+      entityType: 'archive',
+      entityId: `ARCHIVE-${periodKey}`,
+      department: user.department ?? 'Maquinado',
+      oldValue: {
+        period: periodKey,
+        eligibleAudits: periodRuns.length,
+        eligibleResolvedTickets: eligibleResolvedTickets.length,
+        eligibleResolvedIncidents: eligibleResolvedIncidents.length,
+        activePhotosBeforePurge: purgedPhotosCount,
+        protectedOpenTicketsSkipped: protectedOpenTickets.length,
+      },
+      newValue: {
+        period: periodKey,
+        evidenceArchived: true,
+        archiveReference: cleanRef,
+        purgedPhotosCount,
+        storageObjectsDeleted: storagePathsToRemove.length,
+        electronicSignatureId: signatureId,
+        verificationMethod: sigCheck.method,
+      },
+      reason: `Liberación controlada de evidencias de ${periodLabel} respaldadas en: ${cleanRef} (Firma ${signatureId})`,
+    });
+
+    await refreshFromDb();
+    await syncService.emitStatus();
+
+    if (syncService.isEffectivelyOnline()) {
+      await syncService.syncPendingQueue('post-save');
+      await refreshFromDb();
+    }
+
+    return {
+      ok: true,
+      purgedPhotosCount,
+      updatedRecordsCount,
+      protectedOpenTicketsCount: protectedOpenTickets.length,
+      signatureId,
+    };
   };
 
   const resetDemoData = async () => {
@@ -1554,9 +3236,13 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         profiles,
         assets,
         templates,
+        tpmTemplates,
         findings,
         auditRuns,
         plantIncidents,
+        machineNotes,
+        auditLogs,
+        electronicSignatures,
         weeklyData,
         isOnline,
         isBrowserOnline: browserOnline,
@@ -1576,19 +3262,27 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         createQuickTicket,
         updateFindingStatus,
         resolveFinding,
+        cancelFinding,
         createPlantIncident,
         updatePlantIncidentStatus,
         resolvePlantIncident,
+        addMachineNote,
+        deleteMachineNote,
         updateAssetStatus,
         addAsset,
         deleteAsset,
         saveMachineChecklist,
         saveTemplate,
         deleteTemplate,
+        saveTpmTemplate,
+        duplicateTpmTemplate,
+        deleteTpmTemplate,
+        assignTemplateToMachines,
         createEmployeeProfile,
         updateEmployeeProfile,
         resetEmployeePassword,
         deleteEmployeeProfile,
+        purgeArchivedPeriodMedia,
         resetDemoData,
       }}
     >

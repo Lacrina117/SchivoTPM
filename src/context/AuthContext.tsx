@@ -3,12 +3,20 @@ import type { AuthUser, Department } from '../types/database';
 import {
   DEPARTMENTS,
   canUserReportPlantIncidents,
+  canUserViewMachineHistory,
   canUserViewPlantIncidents,
 } from '../types/database';
 import { supabaseService } from '../lib/supabase';
 import { getShiftHoursLabel } from '../utils/shiftHandoverCheck';
 
 const AUTH_STORAGE_KEY = 'schivo_tpm_auth_user_v1';
+const INACTIVITY_TIMEOUT_MS = 45 * 60 * 1000; // 45 minutos en pantallas interactivas
+
+export function isLiveBoardPath(pathname?: string): boolean {
+  const path =
+    pathname ?? (typeof window !== 'undefined' ? window.location.pathname : '');
+  return path === '/tablero-en-vivo' || path.startsWith('/tablero-en-vivo/');
+}
 
 interface AuthContextValue {
   user: AuthUser | null;
@@ -17,6 +25,7 @@ interface AuthContextValue {
   isSuperAdmin: boolean;
   canReportPlantIncidents: boolean;
   canViewPlantIncidents: boolean;
+  canViewMachineHistory: boolean;
   activeDepartment: Department;
   setActiveDepartment: (department: Department) => void;
   loginMachinist: (
@@ -177,11 +186,96 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
   }, []);
 
+  // Cierre de sesión automático por inactividad — EXENTO estrictamente en `/tablero-en-vivo`
+  // para que la TV / monitor de piso permanezca encendido durante todo el turno sin cerrarse.
+  // Usa reloj de pared (`Date.now()`) para detectar inactividad incluso si la tablet entra en reposo.
+  useEffect(() => {
+    if (!user || typeof window === 'undefined') return;
+
+    let idleTimer: number | null = null;
+    let lastActivityAt = Date.now();
+
+    const clearIdleTimer = () => {
+      if (idleTimer !== null) {
+        window.clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+
+    const checkWallClockExpiry = (): boolean => {
+      if (isLiveBoardPath()) {
+        lastActivityAt = Date.now();
+        clearIdleTimer();
+        return false;
+      }
+      if (Date.now() - lastActivityAt >= INACTIVITY_TIMEOUT_MS) {
+        clearIdleTimer();
+        logout();
+        return true;
+      }
+      return false;
+    };
+
+    const scheduleIdleCheck = () => {
+      clearIdleTimer();
+      lastActivityAt = Date.now();
+      if (isLiveBoardPath()) {
+        return;
+      }
+      idleTimer = window.setTimeout(() => {
+        checkWallClockExpiry();
+      }, INACTIVITY_TIMEOUT_MS);
+    };
+
+    const activityEvents: (keyof WindowEventMap)[] = [
+      'pointerdown',
+      'keydown',
+      'touchstart',
+      'scroll',
+      'mousemove',
+      'popstate',
+    ];
+
+    const handleActivity = () => scheduleIdleCheck();
+    const handleResumeCheck = () => {
+      if (document.visibilityState === 'visible') {
+        checkWallClockExpiry();
+      }
+    };
+
+    activityEvents.forEach((evt) =>
+      window.addEventListener(evt, handleActivity, { passive: true })
+    );
+    document.addEventListener('visibilitychange', handleResumeCheck);
+    window.addEventListener('focus', handleResumeCheck);
+
+    // Also periodically verify pathname changes from SPA history.pushState & wall-clock drift
+    const routeCheckInterval = window.setInterval(() => {
+      if (isLiveBoardPath()) {
+        lastActivityAt = Date.now();
+        clearIdleTimer();
+      } else if (!checkWallClockExpiry() && idleTimer === null) {
+        scheduleIdleCheck();
+      }
+    }, 15_000);
+
+    scheduleIdleCheck();
+
+    return () => {
+      clearIdleTimer();
+      window.clearInterval(routeCheckInterval);
+      activityEvents.forEach((evt) => window.removeEventListener(evt, handleActivity));
+      document.removeEventListener('visibilitychange', handleResumeCheck);
+      window.removeEventListener('focus', handleResumeCheck);
+    };
+  }, [user, logout]);
+
   const isSuperAdmin = user?.role === 'super_admin';
   const isSupervisor =
     isSuperAdmin || user?.role === 'supervisor' || user?.role === 'admin';
   const canReportPlantIncidents = canUserReportPlantIncidents(user);
   const canViewPlantIncidents = canUserViewPlantIncidents(user);
+  const canViewMachineHistory = canUserViewMachineHistory(user);
   const activeDepartment: Department = isSuperAdmin
     ? user?.activeDepartment ?? user?.department ?? 'Maquinado'
     : user?.department ?? 'Maquinado';
@@ -195,6 +289,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isSuperAdmin,
         canReportPlantIncidents,
         canViewPlantIncidents,
+        canViewMachineHistory,
         activeDepartment,
         setActiveDepartment,
         loginMachinist,

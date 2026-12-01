@@ -55,7 +55,15 @@ export interface AuthUser {
   sessionToken?: string;
 }
 
-export interface UserProfileRecord extends AuthUser {
+export interface SoftDeleteMetadata {
+  /** Soft-delete flag: false means deactivated/archived (never physically deleted) */
+  isActive?: boolean;
+  deletedAt?: string;
+  deletedBy?: string;
+  deletionReason?: string;
+}
+
+export interface UserProfileRecord extends AuthUser, SoftDeleteMetadata {
   /** Legacy / local-dev-only; never persisted in plaintext for Supabase-backed profiles */
   password?: string;
   /** Salted SHA-256 verifier used strictly for offline fallback on tablets without Wi-Fi */
@@ -74,10 +82,14 @@ export interface ProfileDbRow {
   area: PlantArea | null;
   password_hash: string;
   active: boolean;
+  is_active?: boolean;
+  deleted_at?: string | null;
+  deleted_by?: string | null;
+  deletion_reason?: string | null;
   created_at?: string;
 }
 
-export interface Asset {
+export interface Asset extends SoftDeleteMetadata {
   id: string;
   code: string;
   name: string;
@@ -87,11 +99,30 @@ export interface Asset {
   status: AssetStatus;
   lastAuditAt: string;
   lastCompliance: number;
+  /** Assigned reusable TPM template ID (`template_id`) */
+  templateId?: string;
+  /** Kept in sync with `templateId` for full backward compatibility */
   defaultTemplateId: string;
   operator: string;
 }
 
 export interface ChecklistItem {
+  id: string;
+  order: number;
+  /** 1-based index matching `order_index` in `tpm_template_items` */
+  orderIndex?: number;
+  title: string;
+  /** Short instruction of what and where to inspect */
+  description?: string;
+  question: string;
+  acceptanceCriteria: string;
+  categoryTag: string;
+  criticalSafety?: boolean;
+  /** Reference photo URL or compressed data URL (`reference_image_url`) */
+  referenceImageUrl?: string;
+}
+
+export interface AuditTemplateSnapshotItem {
   id: string;
   order: number;
   title: string;
@@ -101,14 +132,147 @@ export interface ChecklistItem {
   criticalSafety?: boolean;
 }
 
-export interface AuditTemplate {
+export interface AuditTemplate extends SoftDeleteMetadata {
   id: string;
   name: string;
+  description?: string;
+  department?: Department;
   category: ChecklistCategory;
   estimatedMinutes: number;
   frequency: string;
   applicableAreas: PlantArea[];
+  /** Controlled ISO document code (e.g. `FOR-TPM-01`) */
+  documentCode?: string;
+  /** Controlled revision number (1 -> Rev. 01, 2 -> Rev. 02) */
+  version?: number;
+  updatedReason?: string;
+  createdBy?: string;
+  createdAt?: string;
+  updatedAt?: string;
   items: ChecklistItem[];
+}
+
+export interface TpmTemplateItem {
+  id: string;
+  templateId: string;
+  orderIndex: number;
+  title: string;
+  description: string;
+  question?: string;
+  categoryTag: string;
+  criticalSafety?: boolean;
+  referenceImageUrl?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface TpmTemplate extends SoftDeleteMetadata {
+  id: string;
+  name: string;
+  description?: string;
+  department: Department;
+  category: ChecklistCategory;
+  estimatedMinutes: number;
+  frequency: string;
+  applicableAreas: PlantArea[];
+  /** Controlled ISO document code (e.g. `FOR-TPM-01`) */
+  documentCode: string;
+  /** Controlled revision integer starting at 1 (displayed as `Rev. 01`) */
+  version: number;
+  updatedReason?: string;
+  createdBy?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  items: TpmTemplateItem[];
+}
+
+export function formatTemplateRevision(version?: number): string {
+  const safe = typeof version === 'number' && Number.isFinite(version) && version >= 1 ? Math.floor(version) : 1;
+  return `Rev. ${String(safe).padStart(2, '0')}`;
+}
+
+export function resolveAssetTemplateId(
+  asset: Pick<Asset, 'templateId' | 'defaultTemplateId'> | null | undefined
+): string {
+  if (!asset) return '';
+  return (asset.templateId || asset.defaultTemplateId || '').trim();
+}
+
+export function tpmTemplateToAuditTemplate(tpl: TpmTemplate): AuditTemplate {
+  const sortedItems = [...tpl.items].sort((a, b) => a.orderIndex - b.orderIndex);
+  return {
+    id: tpl.id,
+    name: tpl.name,
+    description: tpl.description,
+    department: tpl.department,
+    category: tpl.category,
+    estimatedMinutes: tpl.estimatedMinutes,
+    frequency: tpl.frequency,
+    applicableAreas: tpl.applicableAreas,
+    documentCode: tpl.documentCode || 'FOR-TPM-01',
+    version: tpl.version >= 1 ? tpl.version : 1,
+    updatedReason: tpl.updatedReason,
+    isActive: tpl.isActive !== false,
+    deletedAt: tpl.deletedAt,
+    deletedBy: tpl.deletedBy,
+    deletionReason: tpl.deletionReason,
+    createdBy: tpl.createdBy,
+    createdAt: tpl.createdAt,
+    updatedAt: tpl.updatedAt,
+    items: sortedItems.map((it, idx) => ({
+      id: it.id,
+      order: idx + 1,
+      orderIndex: idx + 1,
+      title: it.title,
+      description: it.description,
+      question:
+        it.question?.trim() ||
+        `¿Se verificó "${it.title}" y cumple con el estándar establecido?`,
+      acceptanceCriteria:
+        it.description?.trim() ||
+        'Verificar condición visual, nivel o funcionamiento dentro de especificación.',
+      categoryTag: it.categoryTag || tpl.category || 'TPM',
+      criticalSafety: Boolean(it.criticalSafety),
+      referenceImageUrl: it.referenceImageUrl || undefined,
+    })),
+  };
+}
+
+export function auditTemplateToTpmTemplate(tpl: AuditTemplate): TpmTemplate {
+  const sortedItems = [...tpl.items].sort(
+    (a, b) => (a.orderIndex ?? a.order) - (b.orderIndex ?? b.order)
+  );
+  return {
+    id: tpl.id,
+    name: tpl.name,
+    description: tpl.description,
+    department: tpl.department ?? 'Maquinado',
+    category: tpl.category ?? 'TPM',
+    estimatedMinutes: tpl.estimatedMinutes ?? Math.max(2, Math.ceil(sortedItems.length * 0.8)),
+    frequency: tpl.frequency || 'Cada Turno',
+    applicableAreas: tpl.applicableAreas ?? [],
+    documentCode: tpl.documentCode?.trim() || 'FOR-TPM-01',
+    version: typeof tpl.version === 'number' && tpl.version >= 1 ? Math.floor(tpl.version) : 1,
+    updatedReason: tpl.updatedReason,
+    isActive: tpl.isActive !== false,
+    deletedAt: tpl.deletedAt,
+    deletedBy: tpl.deletedBy,
+    deletionReason: tpl.deletionReason,
+    createdBy: tpl.createdBy,
+    createdAt: tpl.createdAt,
+    updatedAt: tpl.updatedAt,
+    items: sortedItems.map((it, idx) => ({
+      id: it.id,
+      templateId: tpl.id,
+      orderIndex: idx + 1,
+      title: it.title,
+      description: it.description?.trim() || it.acceptanceCriteria?.trim() || '',
+      question: it.question,
+      categoryTag: it.categoryTag || tpl.category || 'TPM',
+      criticalSafety: Boolean(it.criticalSafety),
+      referenceImageUrl: it.referenceImageUrl || undefined,
+    })),
+  };
 }
 
 export interface AuditAnswer {
@@ -120,7 +284,16 @@ export interface AuditAnswer {
   answeredAt: string;
 }
 
-export interface AuditRun {
+export interface EvidenceArchiveMetadata {
+  /** True when binary media files were archived offline and purged from cloud storage */
+  evidenceArchived?: boolean;
+  /** Official storage location / filename entered by Management during archive purge */
+  archiveReference?: string;
+  archivedAt?: string;
+  archivedBy?: string;
+}
+
+export interface AuditRun extends SoftDeleteMetadata, EvidenceArchiveMetadata {
   id: string;
   assetId: string;
   assetCode: string;
@@ -129,6 +302,11 @@ export interface AuditRun {
   department?: Department;
   templateId: string;
   templateName: string;
+  /** Frozen ISO document code & revision at audit execution time */
+  documentCode?: string;
+  templateVersion?: number;
+  /** Frozen snapshot of evaluated questions so future template edits never alter historical reports */
+  templateSnapshot?: AuditTemplateSnapshotItem[];
   category: ChecklistCategory;
   operatorName: string;
   operatorEmployeeNumber?: string;
@@ -145,7 +323,7 @@ export interface AuditRun {
   synced: boolean;
 }
 
-export interface Finding {
+export interface Finding extends SoftDeleteMetadata, EvidenceArchiveMetadata {
   id: string;
   auditRunId?: string;
   assetId: string;
@@ -162,6 +340,7 @@ export interface Finding {
   afterPhotoDataUrl?: string;
   rootCause?: string;
   resolvedAt?: string;
+  resolvedAtIso?: string;
   resolvedBy?: string;
   reportedBy: string;
   createdAt: string;
@@ -256,7 +435,7 @@ export function getChemicalIncidentImpact(stockStatus: ChemicalStockStatus): str
     : 'Insumo químico por terminarse (Preventivo): requiere reabastecimiento oportuno para evitar paro de producción.';
 }
 
-export interface PlantIncident {
+export interface PlantIncident extends SoftDeleteMetadata, EvidenceArchiveMetadata {
   id: string;
   type: PlantIncidentType;
   title: string;
@@ -305,4 +484,112 @@ export function canUserViewPlantIncidents(user: Pick<AuthUser, 'role' | 'departm
   if (!user) return false;
   if (user.role === 'super_admin') return true;
   return canUserReportPlantIncidents(user);
+}
+
+// =============================================================================
+// EXPEDIENTE TÉCNICO POR MÁQUINA (Notas de Mantenimiento y Permisos)
+// =============================================================================
+
+export type MaintenanceNoteType =
+  | 'Preventivo'
+  | 'Correctivo'
+  | 'Calibración'
+  | 'Refacción'
+  | 'Observación';
+
+export const MAINTENANCE_NOTE_TYPES: MaintenanceNoteType[] = [
+  'Preventivo',
+  'Correctivo',
+  'Calibración',
+  'Refacción',
+  'Observación',
+];
+
+export interface MachineMaintenanceNote {
+  id: string;
+  assetId: string;
+  assetCode: string;
+  assetName: string;
+  department: Department;
+  noteType: MaintenanceNoteType;
+  title: string;
+  content: string;
+  downtimeMinutes?: number;
+  authorName: string;
+  authorEmployeeNumber?: string;
+  createdAt: string;
+  createdAtIso: string;
+  synced: boolean;
+}
+
+/**
+ * STRICT PERMISSION for Technical Machine Dossier ("Historial de Máquina"):
+ * Visible for `super_admin`, `supervisor` / `admin` (within their department),
+ * and users from the `Mantenimiento` department.
+ * Hidden from standard production operators (`maquinista` outside `Mantenimiento`).
+ */
+export function canUserViewMachineHistory(
+  user: Pick<AuthUser, 'role' | 'department'> | null
+): boolean {
+  if (!user) return false;
+  if (user.role === 'super_admin' || user.role === 'supervisor' || user.role === 'admin') {
+    return true;
+  }
+  return user.department === 'Mantenimiento';
+}
+
+// =============================================================================
+// PISTA DE AUDITORÍA INMUTABLE — ISO 9001 / ISO 13485 (`audit_logs`)
+// =============================================================================
+
+export type AuditActionType =
+  | 'CREATE'
+  | 'UPDATE'
+  | 'SOFT_DELETE'
+  | 'STATUS_CHANGE'
+  | 'ARCHIVE_PURGE_MEDIA';
+
+export type AuditEntityType =
+  | 'user'
+  | 'machine'
+  | 'tpm_template'
+  | 'ticket'
+  | 'plant_incident'
+  | 'archive'
+  | 'electronic_signature';
+
+export interface AuditLogEntry {
+  id: string;
+  serverTimestamp: string;
+  actorId: string;
+  actorName: string;
+  actorRole: UserRole | string;
+  department: Department;
+  actionType: AuditActionType;
+  entityType: AuditEntityType;
+  entityId: string;
+  oldValue: Record<string, unknown> | null;
+  newValue: Record<string, unknown> | null;
+  reason: string;
+  synced: boolean;
+}
+
+// =============================================================================
+// FIRMAS ELECTRÓNICAS — 21 CFR PART 11 (`electronic_signatures`)
+// =============================================================================
+
+export interface ElectronicSignatureEntry {
+  id: string;
+  signedAt: string;
+  signerEmployeeNumber: string;
+  signerName: string;
+  signerRole: UserRole | string;
+  department: Department;
+  meaning: string;
+  entityType: string;
+  entityId: string;
+  archiveReference?: string;
+  verificationMethod: 'bcrypt_password' | 'offline_verifier';
+  recordHash?: string;
+  synced: boolean;
 }

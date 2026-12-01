@@ -34,6 +34,8 @@ import { KPICard } from '../components/KPICard';
 import { HourlyComplianceBoard } from '../components/HourlyComplianceBoard';
 import { ScheduleCalendar } from '../components/ScheduleCalendar';
 import { PlantIncidentAlertBanner } from '../components/PlantIncidentAlertBanner';
+import { ArchivedEvidenceCard } from '../components/ArchivedEvidenceCard';
+import { ChangeReasonModal } from '../components/ChangeReasonModal';
 import { useGemba } from '../context/GembaContext';
 import { useTheme } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
@@ -41,7 +43,9 @@ import { CURRENT_OPERATOR } from '../data/mockData';
 import { exportAuditRunToPdf, exportAuditsToCsv } from '../utils/reportExporter';
 import {
   DEPARTMENTS,
+  formatTemplateRevision,
   isOperationalDepartment,
+  type AuditRun,
   type PlantArea,
   type SupervisionDepartmentFilter,
   type WeeklyCompliancePoint,
@@ -54,6 +58,27 @@ function formatSpanishDateHeading(): string {
   const day = d.getDate();
   const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
   return `${cap(weekday)}, ${cap(month)} ${day}`;
+}
+
+function formatAuditTimestamp(createdAtIso?: string, fallbackLabel?: string): string {
+  if (!createdAtIso) return fallbackLabel || '—';
+  const parsed = new Date(createdAtIso);
+  if (Number.isNaN(parsed.getTime())) return fallbackLabel || '—';
+  const now = new Date();
+  const hh = String(parsed.getHours()).padStart(2, '0');
+  const mm = String(parsed.getMinutes()).padStart(2, '0');
+
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfDate = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate()).getTime();
+  const diffDays = Math.round((startOfToday - startOfDate) / (24 * 60 * 60 * 1000));
+
+  if (diffDays === 0) return `Hoy ${hh}:${mm}`;
+  if (diffDays === 1) return `Ayer ${hh}:${mm}`;
+  const dayNum = parsed.getDate();
+  const monthShort = parsed
+    .toLocaleDateString('es-MX', { month: 'short' })
+    .replace('.', '');
+  return `${dayNum} ${monthShort} · ${hh}:${mm}`;
 }
 
 export const Dashboard: React.FC = () => {
@@ -207,6 +232,42 @@ export const Dashboard: React.FC = () => {
   const [deletingRunId, setDeletingRunId] = useState<string | null>(null);
   const [isClearingHistory, setIsClearingHistory] = useState(false);
   const [historyFeedback, setHistoryFeedback] = useState<string | null>(null);
+  const [pendingArchiveAction, setPendingArchiveAction] = useState<
+    | { type: 'single'; run: AuditRun }
+    | { type: 'clear'; scopeLabel: string; count: number }
+    | null
+  >(null);
+
+  const handleConfirmArchiveAction = async (reason: string) => {
+    if (!pendingArchiveAction) return;
+    setHistoryFeedback(null);
+    if (pendingArchiveAction.type === 'clear') {
+      setIsClearingHistory(true);
+      try {
+        const targetDept =
+          effectiveDepartment === 'Toda la Planta' ? undefined : effectiveDepartment;
+        const res = await clearAuditHistory(targetDept, reason);
+        if (!res.ok) {
+          setHistoryFeedback(res.error ?? 'No se pudo archivar el historial de auditorías.');
+        }
+      } finally {
+        setIsClearingHistory(false);
+        setPendingArchiveAction(null);
+      }
+    } else {
+      const { run } = pendingArchiveAction;
+      setDeletingRunId(run.id);
+      try {
+        const res = await deleteAuditRun(run.id, reason);
+        if (!res.ok) {
+          setHistoryFeedback(res.error ?? 'No se pudo archivar la auditoría.');
+        }
+      } finally {
+        setDeletingRunId(null);
+        setPendingArchiveAction(null);
+      }
+    }
+  };
 
   const operationalCount = assets.filter((a) => a.status === 'Operativa').length;
   const faultCount = assets.filter((a) => a.status === 'Con Falla').length;
@@ -243,9 +304,19 @@ export const Dashboard: React.FC = () => {
     return templates
       .map((tpl) => {
         const isMachineDedicated = tpl.id.startsWith('machine-tpl-');
-        const matchingAssets = isMachineDedicated
-          ? assets.filter((a) => a.defaultTemplateId === tpl.id || `machine-tpl-${a.id}` === tpl.id)
-          : assets.filter((a) => tpl.applicableAreas.includes(a.area));
+        const directlyLinkedAssets = assets.filter(
+          (a) =>
+            (a.templateId || a.defaultTemplateId) === tpl.id ||
+            (isMachineDedicated && `machine-tpl-${a.id}` === tpl.id)
+        );
+        const matchingAssets =
+          isMachineDedicated || directlyLinkedAssets.length > 0
+            ? directlyLinkedAssets
+            : assets.filter(
+                (a) =>
+                  (a.department ?? 'Maquinado') === (tpl.department ?? 'Maquinado') &&
+                  tpl.applicableAreas.includes(a.area)
+              );
         const pendingAssets = matchingAssets.filter(
           (a) =>
             a.status !== 'Operativa' ||
@@ -760,7 +831,11 @@ export const Dashboard: React.FC = () => {
                       className="h-9 px-3 rounded-lg bg-slate-100/90 hover:bg-slate-200/80 dark:bg-slate-800/80 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer"
                     >
                       <span>
-                        {round.pendingCount} máquina{round.pendingCount === 1 ? '' : 's'} pendientes
+                        {`${round.pendingCount} ${
+                          round.pendingCount === 1
+                            ? 'máquina pendiente'
+                            : 'máquinas pendientes'
+                        }`}
                       </span>
                       {isExpanded ? (
                         <ChevronUp className="w-3.5 h-3.5" />
@@ -783,31 +858,48 @@ export const Dashboard: React.FC = () => {
 
                   {isExpanded && (
                     <div className="space-y-1.5 pt-2 border-t border-slate-100 dark:border-slate-800/80">
-                      {round.machines.map((machine) => (
-                        <div
-                          key={machine.id}
-                          className="rounded-lg bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 px-3 py-2 flex items-center justify-between gap-2"
-                        >
-                          <div className="min-w-0">
-                            <span className="font-mono text-[11px] font-semibold text-slate-500 dark:text-sky-400">
-                              {machine.code}
-                            </span>
-                            <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                              {machine.name}
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              navigate(`/audit/${machine.id}/${round.template.id}`)
-                            }
-                            className="h-8 px-3 rounded-md bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white text-xs font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
-                          >
-                            <Wrench className="w-3.5 h-3.5" />
-                            <span>Iniciar</span>
-                          </button>
+                      {round.machines.length === 0 ? (
+                        <div className="rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-dashed border-slate-200 dark:border-slate-800 px-3.5 py-3 flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-xs text-slate-500 dark:text-slate-400">
+                            Aún no hay máquinas vinculadas a esta plantilla.
+                          </p>
+                          {isSupervisor && (
+                            <button
+                              type="button"
+                              onClick={() => navigate('/admin')}
+                              className="h-7 px-2.5 rounded-md bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white text-[11px] font-semibold cursor-pointer transition-colors"
+                            >
+                              Asignar en Admin
+                            </button>
+                          )}
                         </div>
-                      ))}
+                      ) : (
+                        round.machines.map((machine) => (
+                          <div
+                            key={machine.id}
+                            className="rounded-lg bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 px-3 py-2 flex items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0">
+                              <span className="font-mono text-[11px] font-semibold text-slate-500 dark:text-sky-400">
+                                {machine.code}
+                              </span>
+                              <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                {machine.name}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                navigate(`/audit/${machine.id}/${round.template.id}`)
+                              }
+                              className="h-8 px-3 rounded-md bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white text-xs font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+                            >
+                              <Wrench className="w-3.5 h-3.5" />
+                              <span>Iniciar</span>
+                            </button>
+                          </div>
+                        ))
+                      )}
                     </div>
                   )}
                 </article>
@@ -923,37 +1015,21 @@ export const Dashboard: React.FC = () => {
               <button
                 type="button"
                 disabled={isClearingHistory}
-                onClick={async () => {
+                onClick={() => {
                   const scopeLabel =
                     effectiveDepartment === 'Toda la Planta'
                       ? 'de TODA LA PLANTA'
                       : `del departamento de ${effectiveDepartment}`;
-                  if (
-                    !window.confirm(
-                      `¿Eliminar el historial de auditorías ${scopeLabel} (${auditRuns.length} registro(s))? Esta acción no se puede deshacer.`
-                    )
-                  ) {
-                    return;
-                  }
-                  setHistoryFeedback(null);
-                  setIsClearingHistory(true);
-                  try {
-                    const targetDept =
-                      effectiveDepartment === 'Toda la Planta' ? undefined : effectiveDepartment;
-                    const res = await clearAuditHistory(targetDept);
-                    if (!res.ok) {
-                      setHistoryFeedback(
-                        res.error ?? 'No se pudo limpiar el historial de auditorías.'
-                      );
-                    }
-                  } finally {
-                    setIsClearingHistory(false);
-                  }
+                  setPendingArchiveAction({
+                    type: 'clear',
+                    scopeLabel,
+                    count: auditRuns.length,
+                  });
                 }}
                 className="h-9 px-3.5 rounded-lg bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white dark:bg-rose-500/10 dark:text-rose-300 dark:hover:bg-rose-600 dark:hover:text-white border border-rose-200 dark:border-rose-500/30 disabled:opacity-40 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                <span>{isClearingHistory ? 'Eliminando...' : 'Limpiar Historial'}</span>
+                <span>{isClearingHistory ? 'Archivando...' : 'Archivar Historial'}</span>
               </button>
             )}
           </div>
@@ -1002,8 +1078,20 @@ export const Dashboard: React.FC = () => {
                         {run.assetName}
                       </p>
                       <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                        {run.templateName}
+                        {run.templateName}{' '}
+                        <span className="font-mono text-[10px] text-[#2E75B6] dark:text-sky-400">
+                          ({run.documentCode ?? 'FOR-TPM-01'} ·{' '}
+                          {formatTemplateRevision(run.templateVersion)})
+                        </span>
                       </p>
+                      {run.evidenceArchived && (
+                        <div className="mt-2">
+                          <ArchivedEvidenceCard
+                            archiveReference={run.archiveReference}
+                            compact
+                          />
+                        </div>
+                      )}
                     </div>
                     <span
                       className={`px-2 py-0.5 rounded-md font-mono text-xs font-bold border shrink-0 ${
@@ -1020,7 +1108,7 @@ export const Dashboard: React.FC = () => {
 
                   <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-slate-200/70 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
                     <span className="truncate">
-                      {run.operatorName} · {run.completedAt}
+                      {run.operatorName} · {formatAuditTimestamp(run.createdAtIso, run.completedAt)}
                     </span>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
@@ -1040,29 +1128,9 @@ export const Dashboard: React.FC = () => {
                         <button
                           type="button"
                           disabled={deletingRunId === run.id}
-                          onClick={async () => {
-                            if (
-                              !window.confirm(
-                                `¿Eliminar el registro ${run.id} (${run.assetCode} — ${run.operatorName}) del historial?`
-                              )
-                            ) {
-                              return;
-                            }
-                            setHistoryFeedback(null);
-                            setDeletingRunId(run.id);
-                            try {
-                              const res = await deleteAuditRun(run.id);
-                              if (!res.ok) {
-                                setHistoryFeedback(
-                                  res.error ?? 'No se pudo eliminar la auditoría.'
-                                );
-                              }
-                            } finally {
-                              setDeletingRunId(null);
-                            }
-                          }}
-                          title="Eliminar auditoría (Solo Admin)"
-                          aria-label={`Eliminar auditoría ${run.id}`}
+                          onClick={() => setPendingArchiveAction({ type: 'single', run })}
+                          title="Archivar auditoría (Soft Delete — Solo Admin)"
+                          aria-label={`Archivar auditoría ${run.id}`}
                           className="w-8 h-8 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-500/15 dark:hover:text-rose-400 disabled:opacity-40 flex items-center justify-center cursor-pointer transition-colors"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
@@ -1078,6 +1146,39 @@ export const Dashboard: React.FC = () => {
       </section>
         </>
       )}
+
+      <ChangeReasonModal
+        isOpen={Boolean(pendingArchiveAction)}
+        title={
+          pendingArchiveAction?.type === 'clear'
+            ? 'Archivar Historial de Auditorías (Soft Delete)'
+            : 'Archivar Registro de Auditoría (Soft Delete)'
+        }
+        subtitle={
+          pendingArchiveAction?.type === 'clear'
+            ? `Se ocultarán ${pendingArchiveAction.count} registro(s) ${pendingArchiveAction.scopeLabel} de la vista operativa, conservándolos íntegros en base de datos para trazabilidad ISO.`
+            : pendingArchiveAction
+              ? `Se archivará el folio ${pendingArchiveAction.run.id} (${pendingArchiveAction.run.assetCode} — ${pendingArchiveAction.run.operatorName}) sin borrado físico.`
+              : undefined
+        }
+        badge={
+          pendingArchiveAction?.type === 'single'
+            ? `${pendingArchiveAction.run.id} · ${pendingArchiveAction.run.assetCode}`
+            : pendingArchiveAction
+              ? `${pendingArchiveAction.count} registros`
+              : undefined
+        }
+        confirmLabel="Confirmar Archivo (Soft Delete)"
+        variant="danger"
+        suggestedReasons={[
+          'Registro de prueba / capacitación de operador',
+          'Auditoría duplicada en el mismo turno',
+          'Cierre de periodo y archivo de registros operativos',
+        ]}
+        isSubmitting={isClearingHistory || Boolean(deletingRunId)}
+        onCancel={() => setPendingArchiveAction(null)}
+        onConfirm={(reason) => handleConfirmArchiveAction(reason)}
+      />
     </div>
   );
 };

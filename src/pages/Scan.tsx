@@ -10,6 +10,8 @@ import {
   ClipboardCheck,
   Clock,
   Cpu,
+  History,
+  Image as ImageIcon,
   MapPin,
   Play,
   QrCode,
@@ -20,7 +22,7 @@ import { useGemba } from '../context/GembaContext';
 import { useAuth } from '../context/AuthContext';
 import { offlineDb } from '../lib/offlineDb';
 import { StationQuickGrid } from '../components/StationQuickGrid';
-import { PLANT_AREAS, type Asset, type PlantArea } from '../types';
+import { PLANT_AREAS, resolveAssetTemplateId, type Asset, type PlantArea } from '../types';
 
 const READER_ELEMENT_ID = 'gembaflow-qr-reader';
 
@@ -33,17 +35,18 @@ function normalizeScannedCode(rawText: string): string {
 
 export const Scan: React.FC = () => {
   const navigate = useNavigate();
-  const { user, isSupervisor, isSuperAdmin } = useAuth();
+  const { user, isSupervisor, isSuperAdmin, canViewMachineHistory } = useAuth();
   const { assets: allAssets, templates } = useGemba();
+  const canBrowseAllDepts = isSuperAdmin || user?.department === 'Mantenimiento';
 
   const assets = useMemo(
     () =>
-      isSuperAdmin
+      canBrowseAllDepts
         ? allAssets
         : allAssets.filter(
             (a) => (a.department ?? 'Maquinado') === (user?.department ?? 'Maquinado')
           ),
-    [allAssets, isSuperAdmin, user?.department]
+    [allAssets, canBrowseAllDepts, user?.department]
   );
 
   const availableAreas = useMemo<('Todas' | PlantArea)[]>(
@@ -69,7 +72,8 @@ export const Scan: React.FC = () => {
   const assetsRef = useRef(assets);
   const templatesRef = useRef(templates);
   const isSupervisorRef = useRef(isSupervisor);
-  const isSuperAdminRef = useRef(isSuperAdmin);
+  const canViewHistoryRef = useRef(canViewMachineHistory);
+  const canBrowseAllDeptsRef = useRef(canBrowseAllDepts);
   const userDeptRef = useRef(user?.department ?? 'Maquinado');
 
   useEffect(() => {
@@ -82,9 +86,10 @@ export const Scan: React.FC = () => {
 
   useEffect(() => {
     isSupervisorRef.current = isSupervisor;
-    isSuperAdminRef.current = isSuperAdmin;
+    canViewHistoryRef.current = canViewMachineHistory;
+    canBrowseAllDeptsRef.current = canBrowseAllDepts;
     userDeptRef.current = user?.department ?? 'Maquinado';
-  }, [isSupervisor, isSuperAdmin, user?.department]);
+  }, [isSupervisor, canViewMachineHistory, canBrowseAllDepts, user?.department]);
 
   useEffect(() => {
     if (!selectedAsset && assets.length > 0) {
@@ -130,9 +135,9 @@ export const Scan: React.FC = () => {
       }
       lastDecodedRef.current = { code, at: now };
 
-      const dbAssets = await offlineDb.assets.toArray();
+      const dbAssets = (await offlineDb.assets.toArray()).filter((a) => a.isActive !== false);
       const rawSource = dbAssets.length > 0 ? dbAssets : assetsRef.current;
-      const sourceList = isSuperAdminRef.current
+      const sourceList = canBrowseAllDeptsRef.current
         ? rawSource
         : rawSource.filter((a) => (a.department ?? 'Maquinado') === userDeptRef.current);
 
@@ -151,13 +156,18 @@ export const Scan: React.FC = () => {
         setSelectedAsset(matched);
         await stopCamera();
 
-        // For Machinist: scanning the machine QR opens its configured TPM steps immediately!
-        if (!isSupervisorRef.current) {
+        // For standard operators (without technical history access): scanning QR opens TPM immediately!
+        // Supervisors and Mantenimiento stay on the machine card so they can choose TPM or "Historial de Máquina".
+        if (!canViewHistoryRef.current) {
           const allTpls = templatesRef.current;
+          const assignedTplId = resolveAssetTemplateId(matched);
           const targetTemplateId =
-            allTpls.find((t) => t.id === matched.defaultTemplateId)?.id ??
+            allTpls.find((t) => t.id === assignedTplId)?.id ??
             allTpls.find(
-              (t) => !t.id.startsWith('machine-tpl-') && t.applicableAreas.includes(matched.area)
+              (t) =>
+                !t.id.startsWith('machine-tpl-') &&
+                (t.department ?? 'Maquinado') === (matched.department ?? 'Maquinado') &&
+                t.applicableAreas.includes(matched.area)
             )?.id;
           navigate(
             targetTemplateId ? `/audit/${matched.id}/${targetTemplateId}` : `/audit/${matched.id}`
@@ -276,10 +286,14 @@ export const Scan: React.FC = () => {
 
   const selectedMachineTemplate = useMemo(() => {
     if (!selectedAsset) return null;
+    const assignedId = resolveAssetTemplateId(selectedAsset);
     return (
-      templates.find((t) => t.id === selectedAsset.defaultTemplateId) ??
+      templates.find((t) => t.id === assignedId) ??
       templates.find(
-        (t) => !t.id.startsWith('machine-tpl-') && t.applicableAreas.includes(selectedAsset.area)
+        (t) =>
+          !t.id.startsWith('machine-tpl-') &&
+          (t.department ?? 'Maquinado') === (selectedAsset.department ?? 'Maquinado') &&
+          t.applicableAreas.includes(selectedAsset.area)
       ) ??
       null
     );
@@ -293,10 +307,14 @@ export const Scan: React.FC = () => {
         : 'bg-rose-50 dark:bg-rose-500/10 border-rose-200 dark:border-rose-500/25 text-rose-700 dark:text-rose-300';
 
   const handleLaunchMachineTpm = (asset: Asset) => {
+    const assignedId = resolveAssetTemplateId(asset);
     const tplId =
-      templates.find((t) => t.id === asset.defaultTemplateId)?.id ??
+      templates.find((t) => t.id === assignedId)?.id ??
       templates.find(
-        (t) => !t.id.startsWith('machine-tpl-') && t.applicableAreas.includes(asset.area)
+        (t) =>
+          !t.id.startsWith('machine-tpl-') &&
+          (t.department ?? 'Maquinado') === (asset.department ?? 'Maquinado') &&
+          t.applicableAreas.includes(asset.area)
       )?.id;
     navigate(tplId ? `/audit/${asset.id}/${tplId}` : `/audit/${asset.id}`);
   };
@@ -457,9 +475,22 @@ export const Scan: React.FC = () => {
                         <ClipboardCheck className="w-4 h-4 text-[#0E2A47] dark:text-sky-400" />
                         {selectedMachineTemplate.name}
                       </span>
-                      <span className="text-xs text-slate-500 dark:text-slate-400 inline-flex items-center gap-1">
-                        <Clock className="w-3.5 h-3.5" />
-                        {selectedMachineTemplate.items.length} pasos a revisar
+                      <span className="text-xs text-slate-500 dark:text-slate-400 inline-flex items-center gap-2">
+                        <span className="inline-flex items-center gap-1">
+                          <Clock className="w-3.5 h-3.5" />
+                          {selectedMachineTemplate.items.length} pasos
+                        </span>
+                        {selectedMachineTemplate.items.some((pt) => Boolean(pt.referenceImageUrl)) && (
+                          <span className="inline-flex items-center gap-1 text-[#0E2A47] dark:text-sky-400 font-semibold">
+                            <ImageIcon className="w-3.5 h-3.5" />
+                            {
+                              selectedMachineTemplate.items.filter((pt) =>
+                                Boolean(pt.referenceImageUrl)
+                              ).length
+                            }{' '}
+                            ref.
+                          </span>
+                        )}
                       </span>
                     </div>
 
@@ -482,15 +513,28 @@ export const Scan: React.FC = () => {
                   </div>
                 )}
 
-                <button
-                  type="button"
-                  onClick={() => handleLaunchMachineTpm(selectedAsset)}
-                  className="w-full h-12 px-5 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white font-semibold text-sm sm:text-[15px] flex items-center justify-center gap-2 transition-colors cursor-pointer"
-                >
-                  <Play className="w-4 h-4 fill-current text-[#92C020] dark:text-white" />
-                  <span>Iniciar TPM de {selectedAsset.name}</span>
-                  <ArrowRight className="w-4 h-4" />
-                </button>
+                <div className={canViewMachineHistory ? 'grid grid-cols-1 sm:grid-cols-2 gap-2.5' : ''}>
+                  <button
+                    type="button"
+                    onClick={() => handleLaunchMachineTpm(selectedAsset)}
+                    className="w-full h-12 px-5 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white font-semibold text-sm sm:text-[15px] flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  >
+                    <Play className="w-4 h-4 fill-current text-[#92C020] dark:text-white" />
+                    <span>Iniciar TPM de {selectedAsset.name}</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+
+                  {canViewMachineHistory && (
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/maquina/${selectedAsset.id}/historial`)}
+                      className="w-full h-12 px-5 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-[#0E2A47]/25 dark:border-sky-500/40 text-[#0E2A47] dark:text-sky-300 font-semibold text-sm sm:text-[15px] flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      <History className="w-4 h-4" />
+                      <span>Historial de Máquina</span>
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -569,7 +613,9 @@ export const Scan: React.FC = () => {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {filteredAssets.map((asset) => {
                   const isSelected = asset.id === selectedAsset?.id;
-                  const machineTpl = templates.find((t) => t.id === asset.defaultTemplateId);
+                  const machineTpl = templates.find(
+                    (t) => t.id === resolveAssetTemplateId(asset)
+                  );
                   return (
                     <div
                       key={asset.id}
@@ -607,21 +653,37 @@ export const Scan: React.FC = () => {
                       </div>
 
                       <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-slate-100 dark:border-slate-800">
-                        <span className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
-                          <Cpu className="w-3.5 h-3.5" />
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1 truncate">
+                          <Cpu className="w-3.5 h-3.5 shrink-0" />
                           {machineTpl ? `${machineTpl.items.length} pasos TPM` : asset.lastAuditAt}
                         </span>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleLaunchMachineTpm(asset);
-                          }}
-                          className="h-8 px-3 rounded-md bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>Hacer TPM</span>
-                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {canViewMachineHistory && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                navigate(`/maquina/${asset.id}/historial`);
+                              }}
+                              title="Ver Historial de Máquina"
+                              className="h-8 px-2.5 rounded-md bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-[#0E2A47] dark:text-sky-300 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+                            >
+                              <History className="w-3.5 h-3.5" />
+                              <span>Historial</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleLaunchMachineTpm(asset);
+                            }}
+                            className="h-8 px-3 rounded-md bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Hacer TPM</span>
+                          </button>
+                        </div>
                       </div>
                     </div>
                   );

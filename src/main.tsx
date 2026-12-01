@@ -3,6 +3,21 @@ import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import './index.css';
 import App from './App';
+import { AppErrorBoundary } from './components/AppErrorBoundary';
+
+// Recover automatically if a Vercel deployment replaces hashed JS/CSS chunks while a tablet is open
+window.addEventListener('vite:preloadError', (event) => {
+  const guardKey = 'schivo_chunk_reload_once';
+  try {
+    if (!sessionStorage.getItem(guardKey)) {
+      sessionStorage.setItem(guardKey, '1');
+      event.preventDefault();
+      window.location.reload();
+    }
+  } catch {
+    // Ignore storage errors
+  }
+});
 
 // Auto-update Service Worker in background when connectivity is detected
 registerSW({
@@ -23,6 +38,8 @@ registerSW({
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <App />
+    <AppErrorBoundary>
+      <App />
+    </AppErrorBoundary>
   </StrictMode>
 );

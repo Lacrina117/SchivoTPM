@@ -26,6 +26,7 @@ function getPageTitle(pathname: string): { section: string; detail: string } {
   if (pathname === '/') return { section: 'Panel Operativo', detail: 'Resumen de planta' };
   if (pathname.startsWith('/scan')) return { section: 'Escáner & Estaciones', detail: 'Acceso rápido por QR' };
   if (pathname.startsWith('/audit/')) return { section: 'Ejecución TPM / 5S', detail: 'Inspección en estación' };
+  if (pathname.startsWith('/maquina/')) return { section: 'Expediente Técnico', detail: 'Historial clínico de máquina' };
   if (pathname.startsWith('/tickets')) return { section: 'Hallazgos', detail: 'Tarjetas rojas y cierres' };
   if (pathname.startsWith('/admin')) return { section: 'Administración', detail: 'Personal, equipos y plantillas' };
   if (pathname.startsWith('/supervision')) return { section: 'Supervisión', detail: 'Control y reportes' };

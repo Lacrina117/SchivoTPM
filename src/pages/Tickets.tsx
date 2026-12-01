@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Ban,
   CheckCircle2,
   Clock,
   CloudOff,
@@ -16,6 +17,8 @@ import {
 } from 'lucide-react';
 import { useGemba } from '../context/GembaContext';
 import { useAuth } from '../context/AuthContext';
+import { ArchivedEvidenceCard } from '../components/ArchivedEvidenceCard';
+import { ChangeReasonModal } from '../components/ChangeReasonModal';
 import { PhotoCapture } from '../components/PhotoCapture';
 import { VoiceInput } from '../components/VoiceInput';
 import {
@@ -26,9 +29,16 @@ import {
 import { PLANT_AREAS, type Finding, type FindingStatus, type PlantArea, type Severity } from '../types';
 
 export const Tickets: React.FC = () => {
-  const { user, isSuperAdmin } = useAuth();
-  const { findings: allFindings, assets, updateFindingStatus, resolveFinding } = useGemba();
+  const { user, isSuperAdmin, isSupervisor } = useAuth();
+  const {
+    findings: allFindings,
+    assets,
+    updateFindingStatus,
+    resolveFinding,
+    cancelFinding,
+  } = useGemba();
   const activeActorLabel = user ? `${user.name} (#${user.employeeNumber})` : 'Mantenimiento';
+  const canCancelTickets = isSuperAdmin || isSupervisor;
 
   // Non-super_admin users only see findings from their own department; super_admin sees all plant findings
   const findings = useMemo(
@@ -64,6 +74,12 @@ export const Tickets: React.FC = () => {
   const [bannerToast, setBannerToast] = useState<string | null>(null);
 
   const [lightboxImage, setLightboxImage] = useState<{ src: string; title: string } | null>(null);
+  const [pendingTicketAction, setPendingTicketAction] = useState<
+    | { type: 'in_progress'; ticket: Finding }
+    | { type: 'cancel'; ticket: Finding }
+    | null
+  >(null);
+  const [isExecutingTicketAction, setIsExecutingTicketAction] = useState(false);
 
   const activeTicket: Finding | null = useMemo(
     () => findings.find((f) => f.id === activeTicketId) ?? null,
@@ -95,9 +111,36 @@ export const Tickets: React.FC = () => {
     setClosureError(null);
   };
 
-  const handleMoveToInProgress = async (ticket: Finding) => {
-    await updateFindingStatus(ticket.id, 'En Proceso', activeActorLabel);
-    setBannerToast(`Ticket ${ticket.id} asignado a ${activeActorLabel} (En Proceso).`);
+  const handleMoveToInProgress = (ticket: Finding) => {
+    setPendingTicketAction({ type: 'in_progress', ticket });
+  };
+
+  const handleConfirmTicketAction = async (reason: string) => {
+    if (!pendingTicketAction || isExecutingTicketAction) return;
+    setIsExecutingTicketAction(true);
+    try {
+      if (pendingTicketAction.type === 'in_progress') {
+        const { ticket } = pendingTicketAction;
+        await updateFindingStatus(ticket.id, 'En Proceso', activeActorLabel, reason);
+        setBannerToast(
+          `Ticket ${ticket.id} asignado a ${activeActorLabel} (En Proceso) y registrado en Bitácora.`
+        );
+      } else if (pendingTicketAction.type === 'cancel') {
+        const { ticket } = pendingTicketAction;
+        const res = await cancelFinding(ticket.id, reason);
+        if (!res.ok) {
+          setBannerToast(res.error ?? `No se pudo cancelar el ticket ${ticket.id}.`);
+        } else {
+          if (activeTicketId === ticket.id) closeClosureModal();
+          setBannerToast(
+            `Ticket ${ticket.id} cancelado (Soft Delete) y registrado en Bitácora de Auditoría.`
+          );
+        }
+      }
+      setPendingTicketAction(null);
+    } finally {
+      setIsExecutingTicketAction(false);
+    }
   };
 
   const handleResolveTicket = async () => {
@@ -357,66 +400,70 @@ export const Tickets: React.FC = () => {
                     </div>
                   )}
 
-                  {(ticket.photoDataUrl || ticket.afterPhotoDataUrl) && (
-                    <div
-                      className={`grid gap-2.5 ${
-                        ticket.photoDataUrl && ticket.afterPhotoDataUrl
-                          ? 'grid-cols-2'
-                          : 'grid-cols-1'
-                      }`}
-                    >
-                      {ticket.photoDataUrl && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setLightboxImage({
-                              src: ticket.photoDataUrl!,
-                              title: `ANTES · ${ticket.id} (${ticket.assetCode})`,
-                            })
-                          }
-                          className="rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 hover:border-slate-400 transition-colors relative cursor-pointer"
-                        >
-                          <img
-                            src={ticket.photoDataUrl}
-                            alt={`Evidencia Antes ${ticket.id}`}
-                            className="w-full h-36 object-cover"
-                          />
-                          <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-rose-600 text-[10px] font-semibold text-white">
-                            ANTES
-                          </span>
-                          <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded bg-slate-950/80 text-[10px] font-medium text-white inline-flex items-center gap-1">
-                            <ImageIcon className="w-3 h-3" />
-                            Ampliar
-                          </span>
-                        </button>
-                      )}
+                  {ticket.evidenceArchived ? (
+                    <ArchivedEvidenceCard archiveReference={ticket.archiveReference} />
+                  ) : (
+                    (ticket.photoDataUrl || ticket.afterPhotoDataUrl) && (
+                      <div
+                        className={`grid gap-2.5 ${
+                          ticket.photoDataUrl && ticket.afterPhotoDataUrl
+                            ? 'grid-cols-2'
+                            : 'grid-cols-1'
+                        }`}
+                      >
+                        {ticket.photoDataUrl && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setLightboxImage({
+                                src: ticket.photoDataUrl!,
+                                title: `ANTES · ${ticket.id} (${ticket.assetCode})`,
+                              })
+                            }
+                            className="rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 hover:border-slate-400 transition-colors relative cursor-pointer"
+                          >
+                            <img
+                              src={ticket.photoDataUrl}
+                              alt={`Evidencia Antes ${ticket.id}`}
+                              className="w-full h-36 object-cover"
+                            />
+                            <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-rose-600 text-[10px] font-semibold text-white">
+                              ANTES
+                            </span>
+                            <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded bg-slate-950/80 text-[10px] font-medium text-white inline-flex items-center gap-1">
+                              <ImageIcon className="w-3 h-3" />
+                              Ampliar
+                            </span>
+                          </button>
+                        )}
 
-                      {ticket.afterPhotoDataUrl && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setLightboxImage({
-                              src: ticket.afterPhotoDataUrl!,
-                              title: `DESPUÉS · ${ticket.id} (${ticket.assetCode})`,
-                            })
-                          }
-                          className="rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 hover:border-slate-400 transition-colors relative cursor-pointer"
-                        >
-                          <img
-                            src={ticket.afterPhotoDataUrl}
-                            alt={`Evidencia Después ${ticket.id}`}
-                            className="w-full h-36 object-cover"
-                          />
-                          <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-emerald-600 text-[10px] font-semibold text-white">
-                            DESPUÉS
-                          </span>
-                          <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded bg-slate-950/80 text-[10px] font-medium text-white inline-flex items-center gap-1">
-                            <ImageIcon className="w-3 h-3" />
-                            Ampliar
-                          </span>
-                        </button>
-                      )}
-                    </div>
+                        {ticket.afterPhotoDataUrl && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setLightboxImage({
+                                src: ticket.afterPhotoDataUrl!,
+                                title: `DESPUÉS · ${ticket.id} (${ticket.assetCode})`,
+                              })
+                            }
+                            className="rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 hover:border-slate-400 transition-colors relative cursor-pointer"
+                          >
+                            <img
+                              src={ticket.afterPhotoDataUrl}
+                              alt={`Evidencia Después ${ticket.id}`}
+                              className="w-full h-36 object-cover"
+                            />
+                            <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-emerald-600 text-[10px] font-semibold text-white">
+                              DESPUÉS
+                            </span>
+                            <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded bg-slate-950/80 text-[10px] font-medium text-white inline-flex items-center gap-1">
+                              <ImageIcon className="w-3 h-3" />
+                              Ampliar
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    )
                   )}
 
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500 dark:text-slate-400 pt-1">
@@ -476,6 +523,18 @@ export const Tickets: React.FC = () => {
                     <FileDown className="w-4 h-4" />
                     <span>PDF</span>
                   </button>
+
+                  {canCancelTickets && ticket.status !== 'Resuelto' && (
+                    <button
+                      type="button"
+                      onClick={() => setPendingTicketAction({ type: 'cancel', ticket })}
+                      title="Cancelar ticket (Soft Delete)"
+                      className="h-10 px-3 rounded-lg bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white dark:bg-rose-500/10 dark:text-rose-300 dark:hover:bg-rose-600 dark:hover:text-white border border-rose-200 dark:border-rose-500/30 font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <Ban className="w-3.5 h-3.5" />
+                      <span>Cancelar</span>
+                    </button>
+                  )}
                 </div>
               </article>
             );
@@ -533,19 +592,23 @@ export const Tickets: React.FC = () => {
                 <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
                   {activeTicket.description}
                 </p>
-                {activeTicket.photoDataUrl && (
-                  <img
-                    src={activeTicket.photoDataUrl}
-                    alt="Foto Antes"
-                    className="w-full max-h-48 object-cover rounded-lg border border-slate-200 dark:border-slate-800"
-                  />
+                {activeTicket.evidenceArchived ? (
+                  <ArchivedEvidenceCard archiveReference={activeTicket.archiveReference} />
+                ) : (
+                  activeTicket.photoDataUrl && (
+                    <img
+                      src={activeTicket.photoDataUrl}
+                      alt="Foto Antes"
+                      className="w-full max-h-48 object-cover rounded-lg border border-slate-200 dark:border-slate-800"
+                    />
+                  )
                 )}
               </div>
 
               {activeTicket.status === 'Abierto' && (
                 <button
                   type="button"
-                  onClick={() => void handleMoveToInProgress(activeTicket)}
+                  onClick={() => handleMoveToInProgress(activeTicket)}
                   className="w-full h-11 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors"
                 >
                   <Wrench className="w-4 h-4" />
@@ -566,12 +629,16 @@ export const Tickets: React.FC = () => {
                   <p className="text-sm text-slate-800 dark:text-white">
                     {activeTicket.rootCause}
                   </p>
-                  {activeTicket.afterPhotoDataUrl && (
-                    <img
-                      src={activeTicket.afterPhotoDataUrl}
-                      alt="Foto Después"
-                      className="w-full max-h-56 object-cover rounded-lg border border-emerald-200 dark:border-emerald-500/30"
-                    />
+                  {activeTicket.evidenceArchived ? (
+                    <ArchivedEvidenceCard archiveReference={activeTicket.archiveReference} />
+                  ) : (
+                    activeTicket.afterPhotoDataUrl && (
+                      <img
+                        src={activeTicket.afterPhotoDataUrl}
+                        alt="Foto Después"
+                        className="w-full max-h-56 object-cover rounded-lg border border-emerald-200 dark:border-emerald-500/30"
+                      />
+                    )
                   )}
                 </div>
               ) : (
@@ -656,6 +723,50 @@ export const Tickets: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* ISO 9001 / 13485 Mandatory Change Reason Modal for Ticket Status / Cancel */}
+      <ChangeReasonModal
+        isOpen={Boolean(pendingTicketAction)}
+        title={
+          pendingTicketAction?.type === 'cancel'
+            ? 'Cancelar Ticket de Hallazgo (Soft Delete)'
+            : 'Cambiar Estatus de Ticket a "En Proceso"'
+        }
+        subtitle={
+          pendingTicketAction?.type === 'cancel'
+            ? `Se cancelará el ticket ${pendingTicketAction.ticket.id} (${pendingTicketAction.ticket.assetCode} — ${pendingTicketAction.ticket.itemTitle}) preservando su registro en base de datos.`
+            : pendingTicketAction
+              ? `Se iniciará la atención del ticket ${pendingTicketAction.ticket.id} (${pendingTicketAction.ticket.assetCode}) asignado a ${activeActorLabel}.`
+              : undefined
+        }
+        badge={
+          pendingTicketAction?.type === 'cancel'
+            ? `${pendingTicketAction.ticket.id} · Cancelación (Soft Delete)`
+            : pendingTicketAction
+              ? `${pendingTicketAction.ticket.id} · Abierto → En Proceso`
+              : undefined
+        }
+        confirmLabel={
+          pendingTicketAction?.type === 'cancel' ? 'Confirmar Cancelación' : 'Iniciar Atención'
+        }
+        variant={pendingTicketAction?.type === 'cancel' ? 'danger' : 'primary'}
+        suggestedReasons={
+          pendingTicketAction?.type === 'cancel'
+            ? [
+                'Ticket duplicado de un hallazgo ya abierto',
+                'Falso reporte verificado en piso con supervisión',
+                'Reclasificado bajo otra orden de mantenimiento',
+              ]
+            : [
+                'Técnico de mantenimiento inicia diagnóstico en equipo',
+                'Refacción recibida; inicia reparación correctiva',
+                'Atención prioritaria solicitada por líder de turno',
+              ]
+        }
+        isSubmitting={isExecutingTicketAction}
+        onCancel={() => setPendingTicketAction(null)}
+        onConfirm={(reason) => handleConfirmTicketAction(reason)}
+      />
     </div>
   );
 };

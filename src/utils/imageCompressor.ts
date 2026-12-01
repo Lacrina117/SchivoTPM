@@ -19,11 +19,28 @@ function estimateDataUrlSizeKB(dataUrl: string): number {
 function loadImageFromBlobOrUrl(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
+    let settled = false;
+    const timeoutId = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('Tiempo de espera agotado al procesar la imagen. Intenta tomarla de nuevo.'));
+    }, 15_000);
+
     if (!src.startsWith('data:') && !src.startsWith('blob:')) {
       img.crossOrigin = 'anonymous';
     }
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('No se pudo decodificar la imagen para compresión.'));
+    img.onload = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeoutId);
+      resolve(img);
+    };
+    img.onerror = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeoutId);
+      reject(new Error('No se pudo decodificar la imagen para compresión. Usa formato JPG, PNG o WebP.'));
+    };
     img.src = src;
   });
 }

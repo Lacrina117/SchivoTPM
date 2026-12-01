@@ -1,6 +1,41 @@
 -- GembaFlow TPM — Esquema SQL de referencia para Supabase
 -- Ejecuta este script en el SQL Editor de tu proyecto Supabase cuando conectes .env
 
+create table if not exists public.tpm_templates (
+  id text primary key,
+  name text not null,
+  description text,
+  department text not null default 'Maquinado',
+  category text not null default 'TPM',
+  estimated_minutes integer default 5,
+  frequency text default 'Cada Turno',
+  applicable_areas jsonb default '[]'::jsonb,
+  document_code text not null default 'FOR-TPM-01',
+  version integer not null default 1,
+  updated_reason text,
+  is_active boolean not null default true,
+  deleted_at timestamptz,
+  deleted_by text,
+  deletion_reason text,
+  created_by text,
+  created_at timestamptz default now(),
+  updated_at timestamptz default now()
+);
+
+create table if not exists public.tpm_template_items (
+  id text primary key,
+  template_id text not null references public.tpm_templates(id) on delete cascade,
+  order_index integer not null default 1,
+  title text not null,
+  description text not null default '',
+  question text,
+  category_tag text not null default 'TPM',
+  critical_safety boolean not null default false,
+  reference_image_url text,
+  created_at timestamptz default now(),
+  updated_at timestamptz default now()
+);
+
 create table if not exists public.assets (
   id text primary key,
   code text unique not null,
@@ -11,14 +46,24 @@ create table if not exists public.assets (
   status text not null default 'Operativa',
   last_audit_at text,
   last_compliance integer default 100,
+  template_id text references public.tpm_templates(id) on delete set null,
   default_template_id text,
   operator text,
   updated_at timestamptz default now()
 );
 
+-- Migración idempotente para instalaciones existentes (assets y/o machines)
+alter table if exists public.assets
+  add column if not exists template_id text references public.tpm_templates(id) on delete set null;
+
+alter table if exists public.machines
+  add column if not exists template_id text references public.tpm_templates(id) on delete set null;
+
 create table if not exists public.templates (
   id text primary key,
   name text not null,
+  description text,
+  department text not null default 'Maquinado',
   category text not null,
   estimated_minutes integer default 5,
   frequency text,
@@ -68,6 +113,7 @@ create table if not exists public.tickets (
   after_photo_url text,
   root_cause text,
   resolved_at text,
+  resolved_at_iso timestamptz,
   resolved_by text,
   reported_by text not null,
   assigned_to text,
@@ -75,6 +121,38 @@ create table if not exists public.tickets (
   response_minutes integer,
   created_at timestamptz default now()
 );
+
+alter table if exists public.tickets
+  add column if not exists resolved_at_iso timestamptz;
+
+-- Tabla de Notas Técnicas de Mantenimiento por Máquina (Expediente Técnico)
+create table if not exists public.machine_maintenance_notes (
+  id text primary key,
+  asset_id text references public.assets(id) on delete cascade,
+  asset_code text not null,
+  asset_name text not null,
+  department text not null default 'Maquinado',
+  note_type text not null default 'Observación',
+  title text not null,
+  content text not null,
+  downtime_minutes integer,
+  author_name text not null,
+  author_employee_number text,
+  created_at_label text,
+  created_at timestamptz default now()
+);
+
+create index if not exists idx_machine_notes_asset_id on public.machine_maintenance_notes (asset_id);
+create index if not exists idx_machine_notes_created_at on public.machine_maintenance_notes (created_at desc);
+
+alter table public.machine_maintenance_notes enable row level security;
+drop policy if exists machine_maintenance_notes_all_ops on public.machine_maintenance_notes;
+create policy machine_maintenance_notes_all_ops
+  on public.machine_maintenance_notes
+  for all
+  to anon, authenticated
+  using (true)
+  with check (true);
 
 -- Tabla de perfiles y roles (Maquinista / Supervisor / Admin / Admin Principal)
 create table if not exists public.profiles (
@@ -88,8 +166,19 @@ create table if not exists public.profiles (
   area text,
   password_hash text not null, -- Obligatorio para todo el personal (Operadores, Supervisores y Admin)
   active boolean default true,
+  is_active boolean not null default true,
+  deleted_at timestamptz,
+  deleted_by text,
+  deletion_reason text,
   created_at timestamptz default now()
 );
+
+-- Garantizar columnas Soft Delete en profiles ANTES de crear los RPCs que las consultan
+alter table if exists public.profiles
+  add column if not exists is_active boolean not null default true,
+  add column if not exists deleted_at timestamptz,
+  add column if not exists deleted_by text,
+  add column if not exists deletion_reason text;
 
 -- Tabla de Incidencias Generales de Planta (Falta de Agua, Apagones, Montacargas, Químicos)
 create table if not exists public.plant_incidents (
@@ -121,12 +210,33 @@ create table if not exists public.plant_incidents (
 );
 
 -- Índices de rendimiento para consultas de planta
+create index if not exists idx_tpm_templates_department on public.tpm_templates (department);
+create index if not exists idx_tpm_template_items_tpl_order on public.tpm_template_items (template_id, order_index);
+create index if not exists idx_assets_template_id on public.assets (template_id);
 create index if not exists idx_audit_runs_asset_id on public.audit_runs (asset_id);
 create index if not exists idx_tickets_asset_id on public.tickets (asset_id);
 create index if not exists idx_profiles_department on public.profiles (department);
 create index if not exists idx_plant_incidents_department on public.plant_incidents (department);
 create index if not exists idx_plant_incidents_status on public.plant_incidents (status);
 create index if not exists idx_plant_incidents_created_at on public.plant_incidents (created_at desc);
+
+alter table public.tpm_templates enable row level security;
+drop policy if exists tpm_templates_all_ops on public.tpm_templates;
+create policy tpm_templates_all_ops
+  on public.tpm_templates
+  for all
+  to anon, authenticated
+  using (true)
+  with check (true);
+
+alter table public.tpm_template_items enable row level security;
+drop policy if exists tpm_template_items_all_ops on public.tpm_template_items;
+create policy tpm_template_items_all_ops
+  on public.tpm_template_items
+  for all
+  to anon, authenticated
+  using (true)
+  with check (true);
 
 alter table public.plant_incidents enable row level security;
 
@@ -224,7 +334,7 @@ begin
     return jsonb_build_object('ok', false, 'error_code', 'not_found');
   end if;
 
-  if coalesce(v_profile.active, true) = false then
+  if coalesce(v_profile.active, true) = false or coalesce(v_profile.is_active, true) = false then
     return jsonb_build_object('ok', false, 'error_code', 'inactive');
   end if;
 
@@ -250,7 +360,8 @@ begin
       'shift', v_profile.shift,
       'department', v_profile.department,
       'area', v_profile.area,
-      'active', coalesce(v_profile.active, true)
+      'active', (coalesce(v_profile.active, true) and coalesce(v_profile.is_active, true)),
+      'is_active', (coalesce(v_profile.active, true) and coalesce(v_profile.is_active, true))
     )
   );
 end;
@@ -290,6 +401,7 @@ begin
   where s.token = trim(p_session_token)
     and s.expires_at > now()
     and coalesce(p.active, true) = true
+    and coalesce(p.is_active, true) = true
   limit 1;
 
   if not found then
@@ -328,7 +440,7 @@ as $$
     p.shift,
     p.department,
     p.area,
-    coalesce(p.active, true) as active,
+    (coalesce(p.active, true) and coalesce(p.is_active, true)) as active,
     p.created_at
   from public.profiles p
   order by p.employee_number;
@@ -419,6 +531,10 @@ begin
       department = coalesce(nullif(trim(coalesce(p_department, '')), ''), department),
       area = nullif(trim(coalesce(p_area, '')), ''),
       active = coalesce(p_active, active),
+      is_active = coalesce(p_active, is_active),
+      deleted_at = case when coalesce(p_active, true) = true then null else deleted_at end,
+      deleted_by = case when coalesce(p_active, true) = true then null else deleted_by end,
+      deletion_reason = case when coalesce(p_active, true) = true then null else deletion_reason end,
       password_hash = case
         when length(v_clean_pwd) >= 4 then extensions.crypt(v_clean_pwd, extensions.gen_salt('bf', 10))
         else password_hash
@@ -485,10 +601,12 @@ begin
 end;
 $$;
 
--- 7. RPC de eliminación de personal con sesión verificada y RBAC server-side
+-- 7. RPC de desactivación (Soft Delete ISO 13485) de personal — CERO borrado físico
+drop function if exists public.delete_employee_profile(text, text);
 create or replace function public.delete_employee_profile(
   p_employee_number text,
-  p_session_token text default null
+  p_session_token text default null,
+  p_reason text default null
 )
 returns jsonb
 language plpgsql
@@ -497,6 +615,7 @@ set search_path = public
 as $$
 declare
   v_clean_emp text := regexp_replace(trim(coalesce(p_employee_number, '')), '^#', '');
+  v_clean_reason text := coalesce(nullif(trim(coalesce(p_reason, '')), ''), 'Baja / desactivación administrativa de usuario');
   v_actor public.profiles%rowtype;
   v_target public.profiles%rowtype;
 begin
@@ -506,11 +625,11 @@ begin
   end if;
 
   if v_clean_emp = '' or v_clean_emp = v_actor.employee_number then
-    return jsonb_build_object('ok', false, 'error', 'No puedes eliminar tu propia cuenta.');
+    return jsonb_build_object('ok', false, 'error', 'No puedes desactivar tu propia cuenta.');
   end if;
 
   if v_actor.role not in ('super_admin', 'supervisor', 'admin') then
-    return jsonb_build_object('ok', false, 'error', 'No tienes permisos para eliminar usuarios.');
+    return jsonb_build_object('ok', false, 'error', 'No tienes permisos para desactivar usuarios.');
   end if;
 
   select * into v_target
@@ -524,11 +643,23 @@ begin
 
   if v_actor.role <> 'super_admin' then
     if v_target.role <> 'maquinista' or v_target.department <> v_actor.department then
-      return jsonb_build_object('ok', false, 'error', 'Solo puedes eliminar operadores de tu propio departamento.');
+      return jsonb_build_object('ok', false, 'error', 'Solo puedes desactivar operadores de tu propio departamento.');
     end if;
   end if;
 
-  delete from public.profiles where employee_number = v_clean_emp;
+  -- Soft Delete (sin DELETE físico)
+  update public.profiles
+  set
+    active = false,
+    is_active = false,
+    deleted_at = now(),
+    deleted_by = v_actor.full_name || ' (#' || v_actor.employee_number || ')',
+    deletion_reason = v_clean_reason
+  where employee_number = v_clean_emp;
+
+  -- Revocar sesiones activas del usuario desactivado
+  delete from public.user_sessions where employee_number = v_clean_emp;
+
   return jsonb_build_object('ok', true);
 end;
 $$;
@@ -538,4 +669,300 @@ grant execute on function public.logout_employee_session(text) to anon, authenti
 grant execute on function public.list_profiles_public() to anon, authenticated;
 grant execute on function public.upsert_employee_profile(text, text, text, text, text, text, text, text, boolean, text) to anon, authenticated;
 grant execute on function public.reset_employee_password(text, text, text) to anon, authenticated;
-grant execute on function public.delete_employee_profile(text, text) to anon, authenticated;
+grant execute on function public.delete_employee_profile(text, text, text) to anon, authenticated;
+
+-- =============================================================================
+-- CUMPLIMIENTO ISO 9001 / ISO 13485:
+-- 1. PISTA DE AUDITORÍA INMUTABLE (`audit_logs`) — SOLO INSERT Y SELECT
+-- 2. CONTROL DOCUMENTAL (document_code, version, updated_reason, template_snapshot)
+-- 3. CERO BORRADO FÍSICO (Soft Delete: is_active, deleted_at, deleted_by, deletion_reason)
+-- =============================================================================
+
+create table if not exists public.audit_logs (
+  id text primary key,
+  server_timestamp timestamptz not null default now(),
+  actor_id text not null,
+  actor_name text not null,
+  actor_role text not null,
+  department text not null default 'Maquinado',
+  action_type text not null check (action_type in ('CREATE', 'UPDATE', 'SOFT_DELETE', 'STATUS_CHANGE', 'ARCHIVE_PURGE_MEDIA')),
+  entity_type text not null check (entity_type in ('user', 'machine', 'tpm_template', 'ticket', 'plant_incident', 'archive', 'electronic_signature')),
+  entity_id text not null,
+  old_value jsonb,
+  new_value jsonb,
+  reason text not null default ''
+);
+
+create index if not exists idx_audit_logs_timestamp on public.audit_logs (server_timestamp desc);
+create index if not exists idx_audit_logs_department on public.audit_logs (department);
+create index if not exists idx_audit_logs_entity on public.audit_logs (entity_type, entity_id);
+create index if not exists idx_audit_logs_actor on public.audit_logs (actor_id);
+
+-- RLS estricta: SOLO SELECT e INSERT (prohibido UPDATE y DELETE incluso para super_admin)
+alter table public.audit_logs enable row level security;
+drop policy if exists audit_logs_select_only on public.audit_logs;
+create policy audit_logs_select_only
+  on public.audit_logs
+  for select
+  to anon, authenticated
+  using (true);
+
+drop policy if exists audit_logs_insert_only on public.audit_logs;
+create policy audit_logs_insert_only
+  on public.audit_logs
+  for insert
+  to anon, authenticated
+  with check (true);
+
+revoke update, delete on table public.audit_logs from anon, authenticated, public;
+
+-- Trigger de inmutabilidad absoluta en PostgreSQL (bloquea UPDATE/DELETE a nivel motor)
+create or replace function public.prevent_audit_logs_mutation()
+returns trigger
+language plpgsql
+as $$
+begin
+  raise exception 'ISO 13485: La bitácora audit_logs es estrictamente inmutable. Prohibido modificar o eliminar registros.';
+end;
+$$;
+
+drop trigger if exists trg_audit_logs_immutable on public.audit_logs;
+create trigger trg_audit_logs_immutable
+  before update or delete on public.audit_logs
+  for each row
+  execute function public.prevent_audit_logs_mutation();
+
+-- Control documental en plantillas TPM y congelamiento histórico en auditorías
+alter table if exists public.tpm_templates
+  add column if not exists document_code text not null default 'FOR-TPM-01',
+  add column if not exists version integer not null default 1,
+  add column if not exists updated_reason text;
+
+alter table if exists public.templates
+  add column if not exists document_code text not null default 'FOR-TPM-01',
+  add column if not exists version integer not null default 1,
+  add column if not exists updated_reason text;
+
+alter table if exists public.audit_runs
+  add column if not exists document_code text,
+  add column if not exists template_version integer,
+  add column if not exists template_snapshot jsonb;
+
+alter table if exists public.audits
+  add column if not exists document_code text,
+  add column if not exists template_version integer,
+  add column if not exists template_snapshot jsonb;
+
+-- Columnas de Soft Delete (Cero borrado físico) en todas las tablas operativas
+do $$
+declare
+  v_tbl text;
+begin
+  foreach v_tbl in array array[
+    'profiles',
+    'assets',
+    'machines',
+    'tpm_templates',
+    'templates',
+    'tickets',
+    'audit_runs',
+    'audits',
+    'plant_incidents'
+  ] loop
+    if exists (
+      select 1 from information_schema.tables
+      where table_schema = 'public' and table_name = v_tbl
+    ) then
+      execute format('alter table public.%I add column if not exists is_active boolean not null default true', v_tbl);
+      execute format('alter table public.%I add column if not exists deleted_at timestamptz', v_tbl);
+      execute format('alter table public.%I add column if not exists deleted_by text', v_tbl);
+      execute format('alter table public.%I add column if not exists deletion_reason text', v_tbl);
+    end if;
+  end loop;
+end
+$$;
+
+-- =============================================================================
+-- RESPALDO Y ARCHIVADO MENSUAL + FIRMAS ELECTRÓNICAS (ISO / 21 CFR PART 11)
+-- =============================================================================
+
+-- Actualizar restricciones de audit_logs si la tabla ya existía previamente
+alter table if exists public.audit_logs drop constraint if exists audit_logs_action_type_check;
+alter table if exists public.audit_logs
+  add constraint audit_logs_action_type_check
+  check (action_type in ('CREATE', 'UPDATE', 'SOFT_DELETE', 'STATUS_CHANGE', 'ARCHIVE_PURGE_MEDIA'));
+
+alter table if exists public.audit_logs drop constraint if exists audit_logs_entity_type_check;
+alter table if exists public.audit_logs
+  add constraint audit_logs_entity_type_check
+  check (entity_type in ('user', 'machine', 'tpm_template', 'ticket', 'plant_incident', 'archive', 'electronic_signature'));
+
+-- Columnas de respaldo/archivado de evidencias sin borrar registros de texto
+do $$
+declare
+  v_tbl text;
+begin
+  foreach v_tbl in array array['audit_runs', 'audits', 'tickets', 'plant_incidents'] loop
+    if exists (
+      select 1 from information_schema.tables
+      where table_schema = 'public' and table_name = v_tbl
+    ) then
+      execute format('alter table public.%I add column if not exists evidence_archived boolean not null default false', v_tbl);
+      execute format('alter table public.%I add column if not exists archive_reference text', v_tbl);
+      execute format('alter table public.%I add column if not exists archived_at timestamptz', v_tbl);
+      execute format('alter table public.%I add column if not exists archived_by text', v_tbl);
+    end if;
+  end loop;
+end
+$$;
+
+-- Tabla inmutable de Firmas Electrónicas (21 CFR Part 11)
+create table if not exists public.electronic_signatures (
+  id text primary key,
+  signed_at timestamptz not null default now(),
+  signer_employee_number text not null,
+  signer_name text not null,
+  signer_role text not null,
+  department text not null default 'Maquinado',
+  meaning text not null,
+  entity_type text not null,
+  entity_id text not null,
+  archive_reference text,
+  verification_method text not null default 'bcrypt_password',
+  record_hash text
+);
+
+create index if not exists idx_esig_signed_at on public.electronic_signatures (signed_at desc);
+create index if not exists idx_esig_entity on public.electronic_signatures (entity_type, entity_id);
+create index if not exists idx_esig_signer on public.electronic_signatures (signer_employee_number);
+
+alter table public.electronic_signatures enable row level security;
+drop policy if exists esig_select_only on public.electronic_signatures;
+create policy esig_select_only
+  on public.electronic_signatures
+  for select
+  to anon, authenticated
+  using (true);
+
+drop policy if exists esig_insert_only on public.electronic_signatures;
+create policy esig_insert_only
+  on public.electronic_signatures
+  for insert
+  to anon, authenticated
+  with check (true);
+
+revoke update, delete on table public.electronic_signatures from anon, authenticated, public;
+
+create or replace function public.prevent_electronic_signatures_mutation()
+returns trigger
+language plpgsql
+as $$
+begin
+  raise exception '21 CFR Part 11: Las firmas electrónicas son estrictamente inmutables.';
+end;
+$$;
+
+drop trigger if exists trg_electronic_signatures_immutable on public.electronic_signatures;
+create trigger trg_electronic_signatures_immutable
+  before update or delete on public.electronic_signatures
+  for each row
+  execute function public.prevent_electronic_signatures_mutation();
+
+-- RPC de verificación de Firma Electrónica contra bcrypt (sin alterar la sesión actual)
+create or replace function public.verify_electronic_signature(
+  p_employee_number text,
+  p_password text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_clean_emp text := regexp_replace(trim(coalesce(p_employee_number, '')), '^#', '');
+  v_clean_pwd text := trim(coalesce(p_password, ''));
+  v_profile public.profiles%rowtype;
+begin
+  if v_clean_emp = '' or v_clean_pwd = '' then
+    return jsonb_build_object('ok', false, 'error', 'Ingresa tu contraseña para firmar.');
+  end if;
+
+  select *
+  into v_profile
+  from public.profiles
+  where employee_number = v_clean_emp
+    and coalesce(active, true) = true
+    and coalesce(is_active, true) = true
+  limit 1;
+
+  if not found then
+    return jsonb_build_object('ok', false, 'error', 'Usuario no encontrado o inactivo.');
+  end if;
+
+  if v_profile.password_hash is null
+     or extensions.crypt(v_clean_pwd, v_profile.password_hash) <> v_profile.password_hash then
+    return jsonb_build_object('ok', false, 'error', 'Contraseña incorrecta. Firma electrónica rechazada.');
+  end if;
+
+  return jsonb_build_object(
+    'ok', true,
+    'verified_at', now(),
+    'signer_employee_number', v_profile.employee_number,
+    'signer_name', v_profile.full_name,
+    'signer_role', v_profile.role
+  );
+end;
+$$;
+
+grant execute on function public.verify_electronic_signature(text, text) to anon, authenticated;
+
+-- Política de eliminación controlada en Storage: NUNCA permite borrar tpm-references/*
+do $$
+begin
+  if exists (
+    select 1 from information_schema.tables
+    where table_schema = 'storage' and table_name = 'objects'
+  ) then
+    execute 'drop policy if exists audit_evidence_purge_non_reference on storage.objects';
+    execute $pol$
+      create policy audit_evidence_purge_non_reference
+        on storage.objects
+        for delete
+        to anon, authenticated
+        using (
+          bucket_id = 'audit-evidence'
+          and name not like 'tpm-references/%'
+        )
+    $pol$;
+  end if;
+exception
+  when insufficient_privilege then
+    -- Ignorar si el rol del editor no tiene ownership sobre storage.objects
+    null;
+end
+$$;
+
+-- =============================================================================
+-- SUPABASE REALTIME PARA TABLERO EN VIVO (/tablero-en-vivo)
+-- =============================================================================
+do $$
+declare
+  v_table text;
+begin
+  foreach v_table in array array['assets', 'tickets', 'audit_runs', 'plant_incidents', 'audit_logs', 'electronic_signatures'] loop
+    if exists (
+      select 1
+      from information_schema.tables
+      where table_schema = 'public' and table_name = v_table
+    ) and not exists (
+      select 1
+      from pg_publication_tables
+      where pubname = 'supabase_realtime'
+        and schemaname = 'public'
+        and tablename = v_table
+    ) then
+      execute format('alter publication supabase_realtime add table public.%I', v_table);
+    end if;
+  end loop;
+end
+$$;
