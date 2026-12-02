@@ -49,15 +49,47 @@ create table if not exists public.assets (
   template_id text references public.tpm_templates(id) on delete set null,
   default_template_id text,
   operator text,
+  active_fault_description text,
+  downtime_started_at timestamptz,
   updated_at timestamptz default now()
 );
 
 -- Migración idempotente para instalaciones existentes (assets y/o machines)
 alter table if exists public.assets
-  add column if not exists template_id text references public.tpm_templates(id) on delete set null;
+  add column if not exists template_id text references public.tpm_templates(id) on delete set null,
+  add column if not exists active_fault_description text,
+  add column if not exists downtime_started_at timestamptz;
 
 alter table if exists public.machines
-  add column if not exists template_id text references public.tpm_templates(id) on delete set null;
+  add column if not exists template_id text references public.tpm_templates(id) on delete set null,
+  add column if not exists active_fault_description text,
+  add column if not exists downtime_started_at timestamptz;
+
+create or replace function public.sync_asset_downtime_timestamps()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+  if new.status in ('Con Falla', 'Detenida / Con Falla') then
+    if tg_op = 'UPDATE' and old.status in ('Con Falla', 'Detenida / Con Falla') and old.downtime_started_at is not null then
+      new.downtime_started_at := coalesce(new.downtime_started_at, old.downtime_started_at);
+    else
+      new.downtime_started_at := coalesce(new.downtime_started_at, now());
+    end if;
+  else
+    new.downtime_started_at := null;
+    new.active_fault_description := null;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_assets_downtime_stamp on public.assets;
+create trigger trg_assets_downtime_stamp
+  before insert or update on public.assets
+  for each row
+  execute function public.sync_asset_downtime_timestamps();
 
 create table if not exists public.templates (
   id text primary key,
@@ -123,7 +155,8 @@ create table if not exists public.tickets (
 );
 
 alter table if exists public.tickets
-  add column if not exists resolved_at_iso timestamptz;
+  add column if not exists resolved_at_iso timestamptz,
+  add column if not exists stopped_machine boolean not null default false;
 
 -- Tabla de Notas Técnicas de Mantenimiento por Máquina (Expediente Técnico)
 create table if not exists public.machine_maintenance_notes (
@@ -720,6 +753,7 @@ revoke update, delete on table public.audit_logs from anon, authenticated, publi
 create or replace function public.prevent_audit_logs_mutation()
 returns trigger
 language plpgsql
+set search_path = public
 as $$
 begin
   raise exception 'ISO 13485: La bitácora audit_logs es estrictamente inmutable. Prohibido modificar o eliminar registros.';
@@ -856,6 +890,7 @@ revoke update, delete on table public.electronic_signatures from anon, authentic
 create or replace function public.prevent_electronic_signatures_mutation()
 returns trigger
 language plpgsql
+set search_path = public
 as $$
 begin
   raise exception '21 CFR Part 11: Las firmas electrónicas son estrictamente inmutables.';

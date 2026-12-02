@@ -2,7 +2,11 @@ import React, { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Calendar as CalendarIcon, ChevronLeft, ChevronRight } from 'lucide-react';
 import { useGemba } from '../context/GembaContext';
-import type { SupervisionDepartmentFilter } from '../types/database';
+import {
+  getAssetActiveFaultText,
+  isAssetStopped,
+  type SupervisionDepartmentFilter,
+} from '../types/database';
 
 type CalendarView = 'Mes' | 'Semana' | 'Dia';
 
@@ -13,7 +17,8 @@ interface ScheduledEvent {
   title: string;
   assetId: string;
   templateId: string;
-  color: 'blue' | 'lime' | 'amber';
+  color: 'blue' | 'lime' | 'amber' | 'rose';
+  isStopped?: boolean;
 }
 
 const WEEKDAYS_SHORT = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
@@ -26,7 +31,7 @@ export const ScheduleCalendar: React.FC<ScheduleCalendarProps> = ({
   departmentFilter = 'Toda la Planta',
 }) => {
   const navigate = useNavigate();
-  const { assets: allAssets, templates } = useGemba();
+  const { assets: allAssets, templates, findings } = useGemba();
   const assets = useMemo(
     () =>
       departmentFilter === 'Toda la Planta'
@@ -50,6 +55,25 @@ export const ScheduleCalendar: React.FC<ScheduleCalendarProps> = ({
     return assets
       .slice(0, 6)
       .map((asset, idx) => {
+        if (isAssetStopped(asset)) {
+          const openForAsset = findings.filter(
+            (f) =>
+              f.assetId === asset.id &&
+              f.status !== 'Resuelto' &&
+              (f.status as string) !== 'Cerrado'
+          );
+          const faultText = getAssetActiveFaultText(asset, openForAsset);
+          return {
+            id: `ev-${asset.id}`,
+            dayOffset: 0,
+            timeLabel: 'PARO',
+            title: `${asset.name} — Detenida por falla: ${faultText}`,
+            assetId: asset.id,
+            templateId: '',
+            color: 'rose' as ScheduledEvent['color'],
+            isStopped: true,
+          };
+        }
         const tpl =
           templates.find((t) => t.id === asset.defaultTemplateId) ??
           generalTemplates.find((t) => t.applicableAreas.includes(asset.area)) ??
@@ -70,7 +94,7 @@ export const ScheduleCalendar: React.FC<ScheduleCalendarProps> = ({
         };
       })
       .filter((ev): ev is ScheduledEvent => ev !== null);
-  }, [assets, templates]);
+  }, [assets, templates, findings]);
 
   const eventsByDateKey = useMemo(() => {
     const map: Record<string, ScheduledEvent[]> = {};
@@ -141,9 +165,18 @@ export const ScheduleCalendar: React.FC<ScheduleCalendarProps> = ({
   const isSameDay = (a: Date, b: Date) => getKey(a) === getKey(b);
 
   const barStyle = (color: ScheduledEvent['color']) => {
+    if (color === 'rose') return 'bg-rose-600 text-white hover:bg-rose-700';
     if (color === 'lime') return 'bg-[#92C020] text-[#0E2A47] hover:brightness-95';
     if (color === 'amber') return 'bg-[#F59E0B] text-[#0E2A47] hover:brightness-95';
     return 'bg-[#2E75B6] text-white hover:bg-[#245f96]';
+  };
+
+  const handleEventClick = (ev: ScheduledEvent) => {
+    if (ev.isStopped) {
+      navigate('/tickets');
+    } else {
+      navigate(`/audit/${ev.assetId}/${ev.templateId}`);
+    }
   };
 
   return (
@@ -261,7 +294,7 @@ export const ScheduleCalendar: React.FC<ScheduleCalendarProps> = ({
                         <button
                           key={ev.id}
                           type="button"
-                          onClick={() => navigate(`/audit/${ev.assetId}/${ev.templateId}`)}
+                          onClick={() => handleEventClick(ev)}
                           className={`w-full px-2 py-1 rounded-md text-[11px] font-bold text-left truncate transition-all cursor-pointer ${barStyle(
                             ev.color
                           )}`}
@@ -309,7 +342,7 @@ export const ScheduleCalendar: React.FC<ScheduleCalendarProps> = ({
                         <button
                           key={ev.id}
                           type="button"
-                          onClick={() => navigate(`/audit/${ev.assetId}/${ev.templateId}`)}
+                          onClick={() => handleEventClick(ev)}
                           className={`w-full p-2 rounded-lg text-xs font-bold text-left cursor-pointer ${barStyle(
                             ev.color
                           )}`}
@@ -338,15 +371,17 @@ export const ScheduleCalendar: React.FC<ScheduleCalendarProps> = ({
                 <button
                   key={ev.id}
                   type="button"
-                  onClick={() => navigate(`/audit/${ev.assetId}/${ev.templateId}`)}
+                  onClick={() => handleEventClick(ev)}
                   className={`w-full min-h-14 px-4 py-3 rounded-xl font-extrabold text-sm flex items-center justify-between gap-3 cursor-pointer ${barStyle(
                     ev.color
                   )}`}
                 >
                   <span>
-                    {ev.timeLabel} HRS — {ev.title}
+                    {ev.isStopped ? ev.title : `${ev.timeLabel} HRS — ${ev.title}`}
                   </span>
-                  <span className="text-xs underline">Iniciar Checklist →</span>
+                  <span className="text-xs underline">
+                    {ev.isStopped ? 'Ver Hallazgo →' : 'Iniciar Checklist →'}
+                  </span>
                 </button>
               ))
             )}

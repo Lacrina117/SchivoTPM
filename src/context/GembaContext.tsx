@@ -32,6 +32,7 @@ import {
   canUserViewMachineHistory,
   canUserViewPlantIncidents,
   getChemicalIncidentImpact,
+  isAssetStopped,
   resolveAssetTemplateId,
   tpmTemplateToAuditTemplate,
 } from '../types/database';
@@ -72,6 +73,8 @@ export interface ResolveTicketPayload {
   rootCause: string;
   afterPhotoDataUrl: string;
   resolvedBy?: string;
+  /** Personal password for 21 CFR Part 11 electronic signature when releasing a stopped machine */
+  signaturePassword?: string;
 }
 
 export interface QuickTicketPayload {
@@ -81,6 +84,8 @@ export interface QuickTicketPayload {
   description: string;
   severity: Finding['severity'];
   photoDataUrl?: string;
+  /** Explicitly stops the machine ("Fuera de servicio") and exempts it from TPM */
+  stopMachine?: boolean;
 }
 
 export interface CreateEmployeePayload {
@@ -171,7 +176,12 @@ interface GembaContextValue {
     findingId: string,
     payload: ResolveTicketPayload,
     reason?: string
-  ) => Promise<{ assetRestoredToOperational: boolean }>;
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    assetRestoredToOperational: boolean;
+    signatureId?: string;
+  }>;
   cancelFinding: (findingId: string, reason: string) => Promise<{ ok: boolean; error?: string }>;
   createPlantIncident: (
     payload: CreatePlantIncidentPayload
@@ -352,8 +362,12 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const prevWasSyncingRef = useRef(false);
   const [profiles, setProfiles] = useState<UserProfileRecord[]>([]);
   const [assets, setAssets] = useState<Asset[]>(INITIAL_ASSETS);
-  const [tpmTemplates, setTpmTemplates] = useState<TpmTemplate[]>(INITIAL_TPM_TEMPLATES);
-  const [templates, setTemplates] = useState<AuditTemplate[]>(AUDIT_TEMPLATES);
+  const [tpmTemplates, setTpmTemplates] = useState<TpmTemplate[]>(
+    isSupabaseConfigured ? [] : INITIAL_TPM_TEMPLATES
+  );
+  const [templates, setTemplates] = useState<AuditTemplate[]>(
+    isSupabaseConfigured ? [] : AUDIT_TEMPLATES
+  );
   const [findings, setFindings] = useState<Finding[]>(INITIAL_FINDINGS);
   const [auditRuns, setAuditRuns] = useState<AuditRun[]>(INITIAL_AUDIT_RUNS);
   const [plantIncidents, setPlantIncidents] = useState<PlantIncident[]>([]);
@@ -622,9 +636,8 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             finalMap.set(ct.id, ct);
           }
 
-          // Keep preloaded sample TPM template(s) for Maquinado available locally for immediate testing
-          // unless explicitly deleted or superseded by cloud templates with reference photos.
-          if (!cloudHasRefTemplates) {
+          // Only inject local sample TPM templates when running without Supabase configured
+          if (!isSupabaseConfigured && !cloudHasRefTemplates) {
             for (const sample of INITIAL_TPM_TEMPLATES) {
               if (!finalMap.has(sample.id) && !deletedSamples.has(sample.id)) {
                 finalMap.set(sample.id, sample);
@@ -990,11 +1003,15 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           createdAt: nowLabel,
           createdAtIso: nowIso,
           assignedTo: sev === 'Critica' ? 'Mantenimiento Urgente' : 'Pendiente asignar',
+          stoppedMachine: sev === 'Critica',
           isActive: true,
           synced: false,
         });
       }
     });
+
+    const firstCriticalFinding = createdFindings.find((f) => f.severity === 'Critica');
+    let stoppedNewlyOnlineAsset: Asset | null = null;
 
     await offlineDb.transaction(
       'rw',
@@ -1004,6 +1021,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         offlineDb.tickets,
         offlineDb.pendingTickets,
         offlineDb.assets,
+        offlineDb.pendingAssetLinks,
       ],
       async () => {
         const rev = makeQueueRevision();
@@ -1040,13 +1058,29 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               t.status !== 'Resuelto' &&
               (t.status as string) !== 'Cerrado'
           );
-          const hasAnyOpenCritical = hasCritical || openTickets.some((t) => t.severity === 'Critica');
+          const hasAnyStoppingTicket =
+            hasCritical ||
+            openTickets.some((t) => Boolean(t.stoppedMachine) || t.severity === 'Critica');
           const hasAnyOpenNonCritical =
-            hasMedium || runInput.noCumpleCount > 0 || openTickets.some((t) => t.severity !== 'Critica');
+            hasMedium || runInput.noCumpleCount > 0 || openTickets.some((t) => !t.stoppedMachine && t.severity !== 'Critica');
 
           let nextStatus: AssetStatus = 'Operativa';
-          if (hasAnyOpenCritical) nextStatus = 'Con Falla';
+          if (hasAnyStoppingTicket) nextStatus = 'Con Falla';
           else if (hasAnyOpenNonCritical) nextStatus = 'Advertencia';
+
+          const wasStopped = isAssetStopped(existingAsset);
+          const willBeStopped = nextStatus === 'Con Falla';
+          const faultDescription = willBeStopped
+            ? existingAsset.activeFaultDescription?.trim() ||
+              firstCriticalFinding?.description ||
+              openTickets.find((t) => t.stoppedMachine || t.severity === 'Critica')?.description ||
+              'Falla crítica detectada en checklist TPM'
+            : undefined;
+          const downtimeStartedAt = willBeStopped
+            ? wasStopped && existingAsset.downtimeStartedAt
+              ? existingAsset.downtimeStartedAt
+              : nowIso
+            : undefined;
 
           const updatedAssetForSync: Asset = {
             ...existingAsset,
@@ -1054,8 +1088,18 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             lastAuditAt: nowLabel,
             lastCompliance: runInput.score,
             operator: user ? `${user.name} (#${user.employeeNumber})` : existingAsset.operator,
+            activeFaultDescription: faultDescription,
+            downtimeStartedAt,
           };
           await offlineDb.assets.put(updatedAssetForSync);
+          await offlineDb.pendingAssetLinks.put({
+            id: updatedAssetForSync.id,
+            createdAt: rev,
+            payload: updatedAssetForSync,
+          });
+          if (willBeStopped && !wasStopped) {
+            stoppedNewlyOnlineAsset = updatedAssetForSync;
+          }
         }
       }
     );
@@ -1064,6 +1108,21 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     await syncService.emitStatus();
 
     if (syncService.isEffectivelyOnline()) {
+      if (stoppedNewlyOnlineAsset && isSupabaseConfigured) {
+        const syncedRes = await supabaseService.syncAsset(stoppedNewlyOnlineAsset, {
+          useServerDowntimeNow: true,
+        });
+        if (syncedRes.ok && syncedRes.downtimeStartedAt) {
+          const cur = await offlineDb.assets.get((stoppedNewlyOnlineAsset as Asset).id);
+          if (cur) {
+            await offlineDb.assets.put({
+              ...cur,
+              downtimeStartedAt: syncedRes.downtimeStartedAt,
+            });
+          }
+          await offlineDb.pendingAssetLinks.delete((stoppedNewlyOnlineAsset as Asset).id);
+        }
+      }
       await syncService.syncPendingQueue('post-save');
       await refreshFromDb();
       const updatedRun = (await offlineDb.auditHistory.get(savedRun.id)) ?? savedRun;
@@ -1275,16 +1334,20 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const nowLabel = formatNowTime();
     const nowIso = new Date().toISOString();
+    const shouldStopMachine = payload.stopMachine ?? payload.severity === 'Critica';
+    const cleanDescription = payload.description.trim();
+    const cleanTitle = payload.itemTitle.trim() || 'Falla reportada en piso';
+
     const ticket: Finding = {
-      id: generateShortId('AND'),
+      id: generateShortId('HAL'),
       assetId: asset.id,
       assetCode: asset.code,
       assetName: asset.name,
       area: asset.area,
       department: asset.department ?? activeDepartment ?? 'Maquinado',
       category: payload.category,
-      itemTitle: payload.itemTitle,
-      description: payload.description.trim(),
+      itemTitle: cleanTitle,
+      description: cleanDescription,
       severity: payload.severity,
       status: 'Abierto',
       photoDataUrl: payload.photoDataUrl,
@@ -1292,28 +1355,52 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       createdAt: nowLabel,
       createdAtIso: nowIso,
       assignedTo:
-        payload.severity === 'Critica' ? 'Mantenimiento Urgente' : 'Equipo de Soporte',
+        shouldStopMachine || payload.severity === 'Critica'
+          ? 'Mantenimiento Urgente'
+          : 'Equipo de Soporte',
+      stoppedMachine: shouldStopMachine,
       isActive: true,
       synced: false,
     };
 
+    const wasStopped = isAssetStopped(asset);
+    let updatedAsset: Asset | null = null;
+    const rev = makeQueueRevision();
+
     await offlineDb.transaction(
       'rw',
-      [offlineDb.tickets, offlineDb.pendingTickets, offlineDb.assets],
+      [offlineDb.tickets, offlineDb.pendingTickets, offlineDb.assets, offlineDb.pendingAssetLinks],
       async () => {
         await offlineDb.tickets.put(ticket);
         await offlineDb.pendingTickets.put({
           id: ticket.id,
           assetId: ticket.assetId,
           severity: ticket.severity,
-          createdAt: makeQueueRevision(),
+          createdAt: rev,
           payload: ticket,
         });
 
-        if (payload.severity === 'Critica') {
-          await offlineDb.assets.put({ ...asset, status: 'Con Falla' });
+        if (shouldStopMachine) {
+          updatedAsset = {
+            ...asset,
+            status: 'Con Falla',
+            activeFaultDescription: cleanDescription || cleanTitle,
+            downtimeStartedAt: wasStopped && asset.downtimeStartedAt ? asset.downtimeStartedAt : nowIso,
+          };
+          await offlineDb.assets.put(updatedAsset);
+          await offlineDb.pendingAssetLinks.put({
+            id: updatedAsset.id,
+            createdAt: rev,
+            payload: updatedAsset,
+          });
         } else if (asset.status === 'Operativa') {
-          await offlineDb.assets.put({ ...asset, status: 'Advertencia' });
+          updatedAsset = { ...asset, status: 'Advertencia' };
+          await offlineDb.assets.put(updatedAsset);
+          await offlineDb.pendingAssetLinks.put({
+            id: updatedAsset.id,
+            createdAt: rev,
+            payload: updatedAsset,
+          });
         }
       }
     );
@@ -1325,19 +1412,39 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       department: ticket.department ?? 'Maquinado',
       oldValue: null,
       newValue: {
-        id: ticket.id,
         assetCode: ticket.assetCode,
+        assetName: ticket.assetName,
         itemTitle: ticket.itemTitle,
+        description: ticket.description,
         severity: ticket.severity,
         status: ticket.status,
+        stoppedMachine: shouldStopMachine,
       },
-      reason: `Ticket creado (${ticket.severity}): ${ticket.itemTitle}`,
+      reason: shouldStopMachine
+        ? `Hallazgo registrado con máquina detenida (${ticket.severity}): ${ticket.itemTitle}`
+        : `Hallazgo registrado (${ticket.severity}): ${ticket.itemTitle}`,
     });
 
     await refreshFromDb();
     await syncService.emitStatus();
 
     if (syncService.isEffectivelyOnline()) {
+      if (updatedAsset && shouldStopMachine && !wasStopped && isSupabaseConfigured) {
+        // Stamp exact Supabase server `now()` on downtime_started_at via DB trigger
+        const syncedRes = await supabaseService.syncAsset(updatedAsset, {
+          useServerDowntimeNow: true,
+        });
+        if (syncedRes.ok && syncedRes.downtimeStartedAt) {
+          const cur = await offlineDb.assets.get((updatedAsset as Asset).id);
+          if (cur) {
+            await offlineDb.assets.put({
+              ...cur,
+              downtimeStartedAt: syncedRes.downtimeStartedAt,
+            });
+          }
+          await offlineDb.pendingAssetLinks.delete((updatedAsset as Asset).id);
+        }
+      }
       await syncService.syncPendingQueue('post-save');
       await refreshFromDb();
     }
@@ -1408,7 +1515,82 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const resolveFinding: GembaContextValue['resolveFinding'] = async (findingId, payload, reason) => {
     const existing = await offlineDb.tickets.get(findingId);
-    if (!existing) return { assetRestoredToOperational: false };
+    if (!existing) {
+      return { ok: false, error: 'Hallazgo no encontrado.', assetRestoredToOperational: false };
+    }
+
+    const assetBefore = await offlineDb.assets.get(existing.assetId);
+    const assetTicketsPre = await offlineDb.tickets
+      .where('assetId')
+      .equals(existing.assetId)
+      .toArray();
+    const otherOpenPre = assetTicketsPre.filter(
+      (t) =>
+        t.isActive !== false &&
+        t.id !== existing.id &&
+        t.status !== 'Resuelto' &&
+        (t.status as string) !== 'Cerrado'
+    );
+    const otherStoppingTickets = otherOpenPre.filter(
+      (t) => Boolean(t.stoppedMachine) || t.severity === 'Critica'
+    );
+    const thisTicketStoppedMachine =
+      Boolean(existing.stoppedMachine) || existing.severity === 'Critica';
+    const willReleaseStoppedMachine =
+      Boolean(assetBefore && isAssetStopped(assetBefore)) &&
+      (thisTicketStoppedMachine || otherStoppingTickets.length === 0) &&
+      otherStoppingTickets.length === 0;
+
+    // 21 CFR Part 11 Electronic Signature verification when reactivating a stopped machine
+    let esigEntry: ElectronicSignatureEntry | null = null;
+    if (willReleaseStoppedMachine) {
+      if (!user) {
+        return {
+          ok: false,
+          error: 'Debes iniciar sesión para firmar electrónicamente el alta de máquina.',
+          assetRestoredToOperational: false,
+        };
+      }
+      if (!payload.signaturePassword || payload.signaturePassword.trim().length < 4) {
+        return {
+          ok: false,
+          error:
+            'Ingresa tu contraseña para completar la firma electrónica y regresar la máquina a estado Operativa.',
+          assetRestoredToOperational: false,
+        };
+      }
+      const sigCheck = await supabaseService.verifyElectronicSignature(
+        user.employeeNumber,
+        payload.signaturePassword
+      );
+      if (!sigCheck.ok) {
+        return {
+          ok: false,
+          error: sigCheck.error ?? 'Contraseña incorrecta. Firma electrónica rechazada.',
+          assetRestoredToOperational: false,
+        };
+      }
+      const sigNowIso = sigCheck.verifiedAt ?? new Date().toISOString();
+      const signatureId = generateShortId('SIG');
+      const integrityHash = await computeOfflineVerifier(
+        `${signatureId}:${user.employeeNumber}:${existing.id}`,
+        `${existing.assetCode}:${payload.rootCause.trim()}:${sigNowIso}`
+      );
+      esigEntry = {
+        id: signatureId,
+        signedAt: sigNowIso,
+        signerEmployeeNumber: user.employeeNumber,
+        signerName: user.name,
+        signerRole: user.role,
+        department: existing.department ?? user.department ?? 'Maquinado',
+        meaning: `Cierre de Hallazgo ${existing.id} y Alta Operativa de máquina ${existing.assetCode} (${existing.assetName})`,
+        entityType: 'ticket',
+        entityId: existing.id,
+        verificationMethod: sigCheck.method,
+        recordHash: integrityHash,
+        synced: false,
+      };
+    }
 
     const nowLabel = formatNowTime();
     const resolvedAtIso = new Date().toISOString();
@@ -1442,19 +1624,37 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
 
     let assetRestoredToOperational = false;
+    let updatedAssetStatus: AssetStatus | null = null;
+    const rev = makeQueueRevision();
 
     await offlineDb.transaction(
       'rw',
-      [offlineDb.tickets, offlineDb.pendingTickets, offlineDb.assets],
+      [
+        offlineDb.tickets,
+        offlineDb.pendingTickets,
+        offlineDb.assets,
+        offlineDb.pendingAssetLinks,
+        offlineDb.electronicSignatures,
+        offlineDb.pendingElectronicSignatures,
+      ],
       async () => {
         await offlineDb.tickets.put(resolvedTicket);
         await offlineDb.pendingTickets.put({
           id: resolvedTicket.id,
           assetId: resolvedTicket.assetId,
           severity: resolvedTicket.severity,
-          createdAt: makeQueueRevision(),
+          createdAt: rev,
           payload: resolvedTicket,
         });
+
+        if (esigEntry) {
+          await offlineDb.electronicSignatures.put(esigEntry);
+          await offlineDb.pendingElectronicSignatures.put({
+            id: esigEntry.id,
+            createdAt: rev,
+            payload: esigEntry,
+          });
+        }
 
         const assetTickets = await offlineDb.tickets
           .where('assetId')
@@ -1468,20 +1668,58 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             t.status !== 'Resuelto' &&
             (t.status as string) !== 'Cerrado'
         );
-        const hasOtherOpenCritical = otherOpenTickets.some((t) => t.severity === 'Critica');
-        const hasOtherOpenNonCritical = otherOpenTickets.some((t) => t.severity !== 'Critica');
+        const remainingStoppingTickets = otherOpenTickets.filter(
+          (t) => Boolean(t.stoppedMachine) || t.severity === 'Critica'
+        );
+        const hasOtherOpenNonStopping = otherOpenTickets.some(
+          (t) => !t.stoppedMachine && t.severity !== 'Critica'
+        );
 
         const asset = await offlineDb.assets.get(resolvedTicket.assetId);
-        // Only downgrade a 'Con Falla' machine when resolving a Critical ticket (avoids overriding manual fault lock)
-        if (
-          asset &&
-          !hasOtherOpenCritical &&
-          (asset.status !== 'Con Falla' || resolvedTicket.severity === 'Critica')
-        ) {
-          const nextStatus: AssetStatus = hasOtherOpenNonCritical ? 'Advertencia' : 'Operativa';
-          if (asset.status !== nextStatus) {
-            await offlineDb.assets.put({ ...asset, status: nextStatus });
-            assetRestoredToOperational = nextStatus === 'Operativa';
+        if (asset) {
+          if (remainingStoppingTickets.length > 0) {
+            // Another stopping fault is still open: keep machine stopped and point description to remaining fault
+            const nextFaultDesc =
+              remainingStoppingTickets[0].description || remainingStoppingTickets[0].itemTitle;
+            if (asset.activeFaultDescription !== nextFaultDesc) {
+              const patchedStopped: Asset = {
+                ...asset,
+                status: 'Con Falla',
+                activeFaultDescription: nextFaultDesc,
+              };
+              await offlineDb.assets.put(patchedStopped);
+              await offlineDb.pendingAssetLinks.put({
+                id: patchedStopped.id,
+                createdAt: rev,
+                payload: patchedStopped,
+              });
+            }
+          } else if (
+            !isAssetStopped(asset) ||
+            thisTicketStoppedMachine ||
+            willReleaseStoppedMachine
+          ) {
+            const nextStatus: AssetStatus = hasOtherOpenNonStopping ? 'Advertencia' : 'Operativa';
+            if (
+              asset.status !== nextStatus ||
+              asset.downtimeStartedAt ||
+              asset.activeFaultDescription
+            ) {
+              const restoredAsset: Asset = {
+                ...asset,
+                status: nextStatus,
+                activeFaultDescription: undefined,
+                downtimeStartedAt: undefined,
+              };
+              await offlineDb.assets.put(restoredAsset);
+              await offlineDb.pendingAssetLinks.put({
+                id: restoredAsset.id,
+                createdAt: rev,
+                payload: restoredAsset,
+              });
+              assetRestoredToOperational = nextStatus === 'Operativa';
+              updatedAssetStatus = nextStatus;
+            }
           }
         }
       }
@@ -1493,16 +1731,49 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       entityId: resolvedTicket.id,
       department: resolvedTicket.department ?? 'Maquinado',
       oldValue: {
+        assetCode: existing.assetCode,
+        assetName: existing.assetName,
         status: existing.status,
         rootCause: existing.rootCause ?? null,
       },
       newValue: {
+        assetCode: resolvedTicket.assetCode,
+        assetName: resolvedTicket.assetName,
         status: resolvedTicket.status,
         rootCause: resolvedTicket.rootCause,
         resolvedBy: resolvedTicket.resolvedBy,
+        ...(esigEntry ? { electronicSignatureId: esigEntry.id } : {}),
       },
-      reason: reason?.trim() || `Ticket resuelto. Causa raíz: ${resolvedTicket.rootCause}`,
+      reason:
+        reason?.trim() ||
+        (esigEntry
+          ? `Hallazgo resuelto con firma electrónica (${esigEntry.id}). Causa raíz: ${resolvedTicket.rootCause}`
+          : `Hallazgo resuelto. Causa raíz: ${resolvedTicket.rootCause}`),
     });
+
+    if (assetBefore && updatedAssetStatus && assetBefore.status !== updatedAssetStatus) {
+      await appendAuditLog({
+        actionType: 'STATUS_CHANGE',
+        entityType: 'machine',
+        entityId: assetBefore.id,
+        department: assetBefore.department ?? 'Maquinado',
+        oldValue: {
+          code: assetBefore.code,
+          name: assetBefore.name,
+          status: assetBefore.status,
+          activeFaultDescription: assetBefore.activeFaultDescription ?? null,
+        },
+        newValue: {
+          code: assetBefore.code,
+          name: assetBefore.name,
+          status: updatedAssetStatus,
+          activeFaultDescription: null,
+        },
+        reason: esigEntry
+          ? `Alta operativa tras cierre firmado (${esigEntry.id}) del hallazgo ${resolvedTicket.id}`
+          : `Actualización de estado tras cierre del hallazgo ${resolvedTicket.id}`,
+      });
+    }
 
     await refreshFromDb();
     await syncService.emitStatus();
@@ -1512,7 +1783,11 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       await refreshFromDb();
     }
 
-    return { assetRestoredToOperational };
+    return {
+      ok: true,
+      assetRestoredToOperational,
+      signatureId: esigEntry?.id,
+    };
   };
 
   const cancelFinding: GembaContextValue['cancelFinding'] = async (findingId, reason) => {
@@ -1536,9 +1811,11 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       synced: false,
     };
 
+    const rev = makeQueueRevision();
+
     await offlineDb.transaction(
       'rw',
-      [offlineDb.tickets, offlineDb.pendingTickets, offlineDb.assets],
+      [offlineDb.tickets, offlineDb.pendingTickets, offlineDb.assets, offlineDb.pendingAssetLinks],
       async () => {
         // Soft Delete — zero physical delete
         await offlineDb.tickets.put(cancelledTicket);
@@ -1546,7 +1823,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           id: cancelledTicket.id,
           assetId: cancelledTicket.assetId,
           severity: cancelledTicket.severity,
-          createdAt: makeQueueRevision(),
+          createdAt: rev,
           payload: cancelledTicket,
         });
 
@@ -1561,18 +1838,39 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             t.status !== 'Resuelto' &&
             (t.status as string) !== 'Cerrado'
         );
-        const hasOtherOpenCritical = otherOpenTickets.some((t) => t.severity === 'Critica');
-        const hasOtherOpenNonCritical = otherOpenTickets.some((t) => t.severity !== 'Critica');
+        const hasOtherStopping = otherOpenTickets.some(
+          (t) => Boolean(t.stoppedMachine) || t.severity === 'Critica'
+        );
+        const hasOtherOpenNonStopping = otherOpenTickets.some(
+          (t) => !t.stoppedMachine && t.severity !== 'Critica'
+        );
+        const cancelledWasStopping =
+          Boolean(cancelledTicket.stoppedMachine) || cancelledTicket.severity === 'Critica';
 
         const asset = await offlineDb.assets.get(cancelledTicket.assetId);
         if (
           asset &&
-          !hasOtherOpenCritical &&
-          (asset.status !== 'Con Falla' || cancelledTicket.severity === 'Critica')
+          !hasOtherStopping &&
+          (!isAssetStopped(asset) || cancelledWasStopping)
         ) {
-          const nextStatus: AssetStatus = hasOtherOpenNonCritical ? 'Advertencia' : 'Operativa';
-          if (asset.status !== nextStatus) {
-            await offlineDb.assets.put({ ...asset, status: nextStatus });
+          const nextStatus: AssetStatus = hasOtherOpenNonStopping ? 'Advertencia' : 'Operativa';
+          if (
+            asset.status !== nextStatus ||
+            asset.downtimeStartedAt ||
+            asset.activeFaultDescription
+          ) {
+            const restored: Asset = {
+              ...asset,
+              status: nextStatus,
+              activeFaultDescription: undefined,
+              downtimeStartedAt: undefined,
+            };
+            await offlineDb.assets.put(restored);
+            await offlineDb.pendingAssetLinks.put({
+              id: restored.id,
+              createdAt: rev,
+              payload: restored,
+            });
           }
         }
       }
@@ -1971,14 +2269,32 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       };
     }
 
-    const updated: Asset = { ...previous, status };
+    const wasStopped = isAssetStopped(previous);
+    const willBeStopped = status === 'Con Falla';
+    const updated: Asset = {
+      ...previous,
+      status,
+      activeFaultDescription: willBeStopped
+        ? reason?.trim() || previous.activeFaultDescription || 'Máquina detenida manualmente'
+        : undefined,
+      downtimeStartedAt: willBeStopped
+        ? wasStopped && previous.downtimeStartedAt
+          ? previous.downtimeStartedAt
+          : new Date().toISOString()
+        : undefined,
+    };
     await offlineDb.assets.put(updated);
     if (syncService.isEffectivelyOnline()) {
-      const res = await supabaseService.syncAsset(updated);
+      const res = await supabaseService.syncAsset(updated, {
+        useServerDowntimeNow: willBeStopped && !wasStopped,
+      });
       if (!res.ok) {
         await offlineDb.assets.put(previous);
         await refreshFromDb();
         return { ok: false, error: res.error ?? 'Error al actualizar estado en Supabase.' };
+      }
+      if (willBeStopped && res.downtimeStartedAt) {
+        await offlineDb.assets.put({ ...updated, downtimeStartedAt: res.downtimeStartedAt });
       }
     }
 

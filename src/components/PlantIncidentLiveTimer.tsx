@@ -26,10 +26,18 @@ export function formatDurationHuman(totalSeconds?: number): string {
   return `${secs}s`;
 }
 
-export function getIncidentElapsedSeconds(createdAtIso: string, nowMs: number = Date.now()): number {
-  const startMs = Date.parse(createdAtIso);
+export function getElapsedMsSince(startIso?: string | null, nowMs: number = Date.now()): number {
+  if (!startIso) return 0;
+  const startMs = new Date(startIso).getTime();
   if (Number.isNaN(startMs)) return 0;
-  return Math.max(0, Math.floor((nowMs - startMs) / 1000));
+  return Math.max(0, nowMs - startMs);
+}
+
+export function getIncidentElapsedSeconds(
+  createdAtIso?: string | null,
+  nowMs: number = Date.now()
+): number {
+  return Math.floor(getElapsedMsSince(createdAtIso, nowMs) / 1000);
 }
 
 interface PlantIncidentLiveTimerProps {

@@ -283,6 +283,7 @@ export async function loadAllTpmTemplatesFromDb(): Promise<TpmTemplate[]> {
 }
 
 const CLEAN_SLATE_KEY = 'schivo_production_clean_slate_v3';
+const OPERATIONAL_CLEAN_RESET_KEY = 'schivo360_clean_reset_v1';
 const PROFILES_SEED_V2_KEY = 'schivo_profiles_multidept_seed_v1';
 const STRIP_PLAINTEXT_PWD_KEY = 'schivo_strip_plaintext_passwords_v1';
 const TPM_SAMPLE_SEED_KEY = 'schivo_tpm_templates_sample_v1';
@@ -332,6 +333,86 @@ export async function ensureDatabaseSeeded(): Promise<void> {
         localStorage.setItem(CLEAN_SLATE_KEY, 'true');
       }
 
+      // One-time pre-production operational cleanup across shop-floor devices:
+      // Clears ONLY local operational records & pending offline sync queues so old test records
+      // from tablets/phones NEVER re-sync into Supabase, while preserving profiles, assets & TPM templates.
+      const alreadyResetOperational =
+        localStorage.getItem(OPERATIONAL_CLEAN_RESET_KEY) === 'true';
+      if (!alreadyResetOperational) {
+        await offlineDb.transaction(
+          'rw',
+          [
+            offlineDb.assets,
+            offlineDb.auditHistory,
+            offlineDb.pendingAudits,
+            offlineDb.tickets,
+            offlineDb.pendingTickets,
+            offlineDb.plantIncidents,
+            offlineDb.pendingPlantIncidents,
+            offlineDb.machineNotes,
+            offlineDb.pendingMachineNotes,
+            offlineDb.auditLogs,
+            offlineDb.pendingAuditLogs,
+            offlineDb.electronicSignatures,
+            offlineDb.pendingElectronicSignatures,
+            offlineDb.pendingAssetLinks,
+            offlineDb.pendingTpmTemplates,
+          ],
+          async () => {
+            await Promise.all([
+              offlineDb.auditHistory.clear(),
+              offlineDb.pendingAudits.clear(),
+              offlineDb.tickets.clear(),
+              offlineDb.pendingTickets.clear(),
+              offlineDb.plantIncidents.clear(),
+              offlineDb.pendingPlantIncidents.clear(),
+              offlineDb.machineNotes.clear(),
+              offlineDb.pendingMachineNotes.clear(),
+              offlineDb.auditLogs.clear(),
+              offlineDb.pendingAuditLogs.clear(),
+              offlineDb.electronicSignatures.clear(),
+              offlineDb.pendingElectronicSignatures.clear(),
+              offlineDb.pendingAssetLinks.clear(),
+              offlineDb.pendingTpmTemplates.clear(),
+            ]);
+
+            const cachedAssets = await offlineDb.assets.toArray();
+            if (cachedAssets.length > 0) {
+              await offlineDb.assets.bulkPut(
+                cachedAssets.map((a) => ({
+                  ...a,
+                  status: 'Operativa',
+                  lastAuditAt: 'Sin recorrido',
+                  lastCompliance: 100,
+                  activeFaultDescription: undefined,
+                  downtimeStartedAt: undefined,
+                }))
+              );
+            }
+          }
+        );
+
+        try {
+          localStorage.removeItem('schivo_shift_handover_ack_v1');
+          localStorage.removeItem('schivo_shift_handover_ack_v2');
+          localStorage.removeItem('schivo_next_shift_entered_v2');
+          localStorage.removeItem('schivo_hourly_notes_v1');
+          localStorage.removeItem('schivo_supervision_followups_v1');
+          const keysToRemove: string[] = [];
+          for (let i = 0; i < localStorage.length; i += 1) {
+            const k = localStorage.key(i);
+            if (k && k.startsWith('schivo_audit_draft_v1_')) {
+              keysToRemove.push(k);
+            }
+          }
+          keysToRemove.forEach((k) => localStorage.removeItem(k));
+        } catch {
+          // Ignore storage cleanup errors
+        }
+
+        localStorage.setItem(OPERATIONAL_CLEAN_RESET_KEY, 'true');
+      }
+
       // Security scrub: remove any legacy plaintext passwords cached in IndexedDB
       const alreadyStripped = localStorage.getItem(STRIP_PLAINTEXT_PWD_KEY) === 'true';
       if (!alreadyStripped) {
@@ -357,23 +438,25 @@ export async function ensureDatabaseSeeded(): Promise<void> {
         }
       }
 
-      // Seed at least 1 ready-to-test reusable TPM template for Maquinado (Plantilla Grob 350)
-      const sampleSeeded = localStorage.getItem(TPM_SAMPLE_SEED_KEY) === 'true';
-      if (!sampleSeeded) {
-        const currentHeaders = await offlineDb.tpmTemplates.toArray();
-        const existingIds = new Set(currentHeaders.map((t) => t.id));
-        for (const sampleTpl of INITIAL_TPM_TEMPLATES) {
-          if (!existingIds.has(sampleTpl.id)) {
-            await putTpmTemplateInDb(sampleTpl);
-          }
-        }
-        localStorage.setItem(TPM_SAMPLE_SEED_KEY, 'true');
-      }
-
       const supabaseConfigured = Boolean(
         (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() &&
           (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)?.trim()
       );
+
+      // Seed sample TPM template ONLY in local offline dev mode (never inject mock templates when Supabase is configured)
+      if (!supabaseConfigured) {
+        const sampleSeeded = localStorage.getItem(TPM_SAMPLE_SEED_KEY) === 'true';
+        if (!sampleSeeded) {
+          const currentHeaders = await offlineDb.tpmTemplates.toArray();
+          const existingIds = new Set(currentHeaders.map((t) => t.id));
+          for (const sampleTpl of INITIAL_TPM_TEMPLATES) {
+            if (!existingIds.has(sampleTpl.id)) {
+              await putTpmTemplateInDb(sampleTpl);
+            }
+          }
+          localStorage.setItem(TPM_SAMPLE_SEED_KEY, 'true');
+        }
+      }
 
       // Only seed demo/local profiles when running purely offline without Supabase configured
       if (!supabaseConfigured) {

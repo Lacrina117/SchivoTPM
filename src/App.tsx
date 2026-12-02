@@ -69,10 +69,24 @@ const MachineHistoryGuard: React.FC<{ children: React.ReactNode }> = ({ children
 };
 
 export const App: React.FC = () => {
-  const [showSplash, setShowSplash] = useState(
-    () => typeof window === 'undefined' || !window.location.pathname.startsWith('/tablero-en-vivo')
-  );
-  const handleSplashFinish = useCallback(() => setShowSplash(false), []);
+  const [showSplash, setShowSplash] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    if (window.location.pathname.startsWith('/tablero-en-vivo')) return false;
+    try {
+      if (sessionStorage.getItem('schivo_splash_shown_v1') === 'true') return false;
+    } catch {
+      // Ignore storage access errors
+    }
+    return true;
+  });
+  const handleSplashFinish = useCallback(() => {
+    try {
+      sessionStorage.setItem('schivo_splash_shown_v1', 'true');
+    } catch {
+      // Ignore storage access errors
+    }
+    setShowSplash(false);
+  }, []);
 
   return (
     <ErrorBoundary>

@@ -1,7 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { MessageSquarePlus, Moon, Plus, Sun, X } from 'lucide-react';
 import { useGemba } from '../context/GembaContext';
-import type { ShiftName, SupervisionDepartmentFilter } from '../types/database';
+import {
+  getAssetActiveFaultText,
+  isAssetStopped,
+  type ShiftName,
+  type SupervisionDepartmentFilter,
+} from '../types/database';
 import {
   getCurrentShiftBounds,
   getRunTimestampMs,
@@ -10,7 +15,7 @@ import {
   runBelongsToPreviousShift,
 } from '../utils/shiftHandoverCheck';
 
-type CellState = 'ok' | 'fail' | 'pending';
+type CellState = 'ok' | 'fail' | 'pending' | 'stopped';
 
 interface RowNote {
   text: string;
@@ -131,12 +136,17 @@ export const HourlyComplianceBoard: React.FC<HourlyComplianceBoardProps> = ({
     });
 
     return assets.map((asset) => {
+      const stopped = isAssetStopped(asset);
       const assetShiftRuns = targetShiftRuns.filter((r) => r.assetId === asset.id);
       const assetOpenFindings = findings.filter(
         (f) => f.assetId === asset.id && f.status !== 'Resuelto'
       );
+      const faultDesc = stopped ? getAssetActiveFaultText(asset, assetOpenFindings) : undefined;
 
       const cells: CellState[] = shiftHourNumbers.map((slotHour, slotIdx) => {
+        if (stopped && viewingLiveShift) {
+          return 'stopped';
+        }
         const runsInSlot = assetShiftRuns.filter((r) => {
           const runHour = extractRunHour(r.completedAt, getRunTimestampMs(r));
           if (runHour === slotHour) return true;
@@ -163,10 +173,10 @@ export const HourlyComplianceBoard: React.FC<HourlyComplianceBoardProps> = ({
         });
 
         if (findingInSlot) return 'fail';
-        return 'pending';
+        return stopped ? 'stopped' : 'pending';
       });
 
-      return { asset, cells };
+      return { asset, cells, stopped, faultDesc };
     });
   }, [assets, auditRuns, findings, shiftHourNumbers, selectedShift, liveShift, currentNow]);
 
@@ -174,11 +184,14 @@ export const HourlyComplianceBoard: React.FC<HourlyComplianceBoardProps> = ({
     return SHIFT_HOURS.map((_, hIdx) => {
       let ok = 0;
       let fail = 0;
+      let evaluable = 0;
       boardRows.forEach((row) => {
+        if (row.cells[hIdx] === 'stopped') return;
+        evaluable += 1;
         if (row.cells[hIdx] === 'ok') ok += 1;
         else if (row.cells[hIdx] === 'fail') fail += 1;
       });
-      return { ok, fail, total: boardRows.length };
+      return { ok, fail, total: evaluable };
     });
   }, [boardRows, SHIFT_HOURS]);
 
@@ -265,6 +278,10 @@ export const HourlyComplianceBoard: React.FC<HourlyComplianceBoardProps> = ({
                 <span className="w-2.5 h-2.5 rounded-xs bg-slate-200 dark:bg-slate-700" />
                 Pendiente
               </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-xs bg-rose-800" />
+                Detenida (Exenta)
+              </span>
             </div>
           </div>
         </div>
@@ -298,7 +315,7 @@ export const HourlyComplianceBoard: React.FC<HourlyComplianceBoardProps> = ({
               </tr>
             </thead>
             <tbody>
-              {boardRows.map(({ asset, cells }) => {
+              {boardRows.map(({ asset, cells, stopped, faultDesc }) => {
                 const countNotes = (notesByAsset[asset.id] ?? []).length;
                 return (
                   <tr key={asset.id}>
@@ -309,29 +326,57 @@ export const HourlyComplianceBoard: React.FC<HourlyComplianceBoardProps> = ({
                       <div className="text-xs font-bold text-[#0E2A47] dark:text-slate-200 truncate max-w-44 mt-0.5">
                         {asset.name}
                       </div>
-                    </td>
-                    {cells.map((st, idx) => (
-                      <td key={`${asset.id}-${idx}`} className="p-0">
+                      {stopped && faultDesc && (
                         <div
-                          title={`${asset.code} · ${SHIFT_HOURS[idx]}: ${
-                            st === 'ok'
-                              ? 'Cumplido'
-                              : st === 'fail'
-                                ? 'Falla / Desviación'
-                                : 'Pendiente'
-                          }`}
-                          className={`h-9 rounded-lg flex items-center justify-center text-[11px] font-black transition-transform hover:scale-[1.03] ${
-                            st === 'ok'
-                              ? 'bg-[#74B85B] text-white'
-                              : st === 'fail'
-                                ? 'bg-[#E05252] text-white'
-                                : 'bg-[#CBD5E1] text-slate-600 dark:bg-slate-600 dark:text-slate-200'
-                          }`}
+                          title={`Detenida por falla: ${faultDesc}`}
+                          className="text-[10px] font-bold text-rose-600 dark:text-rose-400 truncate max-w-44 mt-0.5"
                         >
-                          {st === 'ok' ? 'OK' : st === 'fail' ? '!' : '—'}
+                          Detenida por falla: {faultDesc}
+                        </div>
+                      )}
+                    </td>
+                    {stopped && cells.every((c) => c === 'stopped') ? (
+                      <td colSpan={SHIFT_HOURS.length} className="p-0">
+                        <div
+                          title={`Detenida por falla: ${faultDesc ?? 'Fuera de servicio'} (Exenta de TPM)`}
+                          className="h-9 px-3 rounded-lg bg-rose-950/90 dark:bg-rose-950/80 border border-rose-500/50 text-rose-100 flex items-center justify-between gap-2 text-[11px] font-bold"
+                        >
+                          <span className="truncate">
+                            Detenida por falla: {faultDesc}
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-rose-600 text-white text-[10px] font-extrabold uppercase shrink-0">
+                            Exenta de TPM
+                          </span>
                         </div>
                       </td>
-                    ))}
+                    ) : (
+                      cells.map((st, idx) => (
+                        <td key={`${asset.id}-${idx}`} className="p-0">
+                          <div
+                            title={`${asset.code} · ${SHIFT_HOURS[idx]}: ${
+                              st === 'ok'
+                                ? 'Cumplido'
+                                : st === 'fail'
+                                  ? 'Falla / Desviación'
+                                  : st === 'stopped'
+                                    ? `Detenida por falla: ${faultDesc ?? 'Exenta de TPM'}`
+                                    : 'Pendiente'
+                            }`}
+                            className={`h-9 rounded-lg flex items-center justify-center text-[11px] font-black transition-transform hover:scale-[1.03] ${
+                              st === 'ok'
+                                ? 'bg-[#74B85B] text-white'
+                                : st === 'fail'
+                                  ? 'bg-[#E05252] text-white'
+                                  : st === 'stopped'
+                                    ? 'bg-rose-900/85 text-rose-100'
+                                    : 'bg-[#CBD5E1] text-slate-600 dark:bg-slate-600 dark:text-slate-200'
+                            }`}
+                          >
+                            {st === 'ok' ? 'OK' : st === 'fail' ? '!' : st === 'stopped' ? 'PARO' : '—'}
+                          </div>
+                        </td>
+                      ))
+                    )}
                     <td className="text-center">
                       <button
                         type="button"

@@ -12,19 +12,20 @@ import type {
 import { PLANT_INCIDENT_CATEGORIES, formatTemplateRevision } from '../types/database';
 import { CURRENT_OPERATOR } from '../data/mockData';
 import { compressImageDataUrl } from './imageCompressor';
+import {
+  buildUtf8CsvContent,
+  formatAuditChangePair,
+  formatReportText,
+  translateActionType,
+  translateEntityType,
+  translateRole,
+  translateSeverityValue,
+} from './reportFormatter';
 
 function formatDuration(seconds: number): string {
   const m = Math.floor(seconds / 60);
   const s = seconds % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-}
-
-function escapeCsvCell(value: string | number | boolean | undefined | null): string {
-  const str = String(value ?? '');
-  if (/[",\r\n]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
 }
 
 function triggerDownload(blob: Blob, filename: string): void {
@@ -557,52 +558,45 @@ export function exportTicketsSummaryToPdf(tickets: Finding[], shiftLabel?: strin
 export function exportAuditsToCsv(runs: AuditRun[]): void {
   const headers = [
     'Folio',
-    'Codigo_Documento',
-    'Revision',
-    'Codigo_Maquina',
-    'Maquina',
-    'Area',
+    'Código Documento',
+    'Revisión',
+    'Código Máquina',
+    'Máquina',
+    'Área',
     'Plantilla',
-    'Categoria',
+    'Categoría',
     'Operador',
     'Turno',
     'Completado',
-    'Duracion_Seg',
-    'Cumplimiento_%',
+    'Duración (Seg)',
+    'Cumplimiento (%)',
     'Cumple',
-    'No_Cumple',
-    'NA',
+    'No Cumple',
+    'N/A',
     'Sincronizado',
   ];
 
-  const lines = [
-    headers.join(','),
-    ...runs.map((r) =>
-      [
-        r.id,
-        r.documentCode ?? 'FOR-TPM-01',
-        formatTemplateRevision(r.templateVersion),
-        r.assetCode,
-        r.assetName,
-        r.area,
-        r.templateName,
-        r.category,
-        r.operatorName,
-        r.shift,
-        r.completedAt,
-        r.durationSeconds,
-        r.score,
-        r.cumpleCount,
-        r.noCumpleCount,
-        r.naCount,
-        r.synced ? 'Si' : 'Pendiente',
-      ]
-        .map(escapeCsvCell)
-        .join(',')
-    ),
-  ];
+  const rows = runs.map((r) => [
+    r.id,
+    r.documentCode ?? 'FOR-TPM-01',
+    formatTemplateRevision(r.templateVersion),
+    r.assetCode,
+    r.assetName,
+    r.area,
+    r.templateName,
+    r.category,
+    r.operatorName,
+    r.shift,
+    r.completedAt,
+    r.durationSeconds,
+    r.score,
+    r.cumpleCount,
+    r.noCumpleCount,
+    r.naCount,
+    r.synced ? 'Sí' : 'Pendiente',
+  ]);
 
-  const blob = new Blob(['\uFEFF' + lines.join('\r\n')], {
+  const blob = new Blob([buildUtf8CsvContent(headers, rows)], {
     type: 'text/csv;charset=utf-8;',
   });
   triggerDownload(blob, `Schivo360_Auditorias_${new Date().toISOString().slice(0, 10)}.csv`);
@@ -611,50 +605,45 @@ export function exportAuditsToCsv(runs: AuditRun[]): void {
 export function exportTicketsToCsv(tickets: Finding[]): void {
   const headers = [
     'Folio',
-    'Codigo_Maquina',
-    'Maquina',
-    'Area',
-    'Categoria',
-    'Punto_Evaluado',
-    'Descripcion_Falla',
-    'Prioridad',
+    'Código Máquina',
+    'Máquina',
+    'Área',
+    'Categoría',
+    'Punto Evaluado / Falla',
+    'Descripción de Falla',
+    'Severidad',
+    'Detuvo Máquina',
     'Estatus',
-    'Causa_Raiz_Accion_Correctiva',
-    'Reportado_Por',
-    'Fecha_Reporte',
-    'Asignado_A',
-    'Fecha_Cierre',
-    'Foto_Antes',
-    'Foto_Despues',
+    'Causa Raíz / Acción Correctiva',
+    'Reportado Por',
+    'Fecha Reporte',
+    'Asignado A',
+    'Fecha Cierre',
+    'Foto Antes',
+    'Foto Después',
   ];
 
-  const lines = [
-    headers.join(','),
-    ...tickets.map((t) =>
-      [
-        t.id,
-        t.assetCode,
-        t.assetName,
-        t.area,
-        t.category,
-        t.itemTitle,
-        t.description,
-        t.severity,
-        t.status,
-        t.rootCause ?? '',
-        t.reportedBy,
-        t.createdAt,
-        t.assignedTo ?? '',
-        t.resolvedAt ?? '',
-        t.photoDataUrl ? 'Si' : 'No',
-        t.afterPhotoDataUrl ? 'Si' : 'No',
-      ]
-        .map(escapeCsvCell)
-        .join(',')
-    ),
-  ];
+  const rows = tickets.map((t) => [
+    t.id,
+    t.assetCode,
+    t.assetName,
+    t.area,
+    t.category,
+    formatReportText(t.itemTitle, ''),
+    formatReportText(t.description, ''),
+    translateSeverityValue(t.severity),
+    t.stoppedMachine || t.severity === 'Critica' ? 'Sí' : 'No',
+    t.status,
+    formatReportText(t.rootCause, ''),
+    t.reportedBy,
+    t.createdAt,
+    t.assignedTo ?? '',
+    t.resolvedAt ?? '',
+    t.photoDataUrl ? 'Sí' : 'No',
+    t.afterPhotoDataUrl ? 'Sí' : 'No',
+  ]);
 
-  const blob = new Blob(['\uFEFF' + lines.join('\r\n')], {
+  const blob = new Blob([buildUtf8CsvContent(headers, rows)], {
     type: 'text/csv;charset=utf-8;',
   });
   triggerDownload(blob, `Schivo360_Tickets_${new Date().toISOString().slice(0, 10)}.csv`);
@@ -665,7 +654,12 @@ export interface SupervisionExportRow {
   assetName: string;
   area: string;
   shift: string;
-  tpmState: 'Completado' | 'Con Hallazgos' | 'Pendiente' | 'NO REALIZADO';
+  tpmState:
+    | 'Completado'
+    | 'Con Hallazgos'
+    | 'Pendiente'
+    | 'NO REALIZADO'
+    | 'Detenida por falla';
   responsibleName: string;
   employeeNumber: string;
   deliveryTime: string;
@@ -691,6 +685,7 @@ export function exportSupervisionReportToPdf(
   const completed = rows.filter((r) => r.tpmState === 'Completado').length;
   const withFindings = rows.filter((r) => r.tpmState === 'Con Hallazgos').length;
   const missed = rows.filter((r) => r.tpmState === 'NO REALIZADO').length;
+  const stopped = rows.filter((r) => r.tpmState === 'Detenida por falla').length;
 
   doc.setFillColor(248, 250, 252);
   doc.setDrawColor(203, 213, 225);
@@ -699,7 +694,7 @@ export function exportSupervisionReportToPdf(
   doc.setFontSize(9);
   doc.setTextColor(14, 42, 71);
   doc.text(
-    `Resumen del Periodo (${periodLabel}):  Total Equipos: ${rows.length}   |   Completados: ${completed}   |   Con Hallazgos: ${withFindings}   |   NO REALIZADOS: ${missed}`,
+    `Resumen (${periodLabel}):  Equipos: ${rows.length}   |   Completados: ${completed}   |   Con Hallazgos: ${withFindings}   |   Omitidos: ${missed}   |   Detenidas (Exentas): ${stopped}`,
     18,
     42
   );
@@ -713,11 +708,11 @@ export function exportSupervisionReportToPdf(
         'Área',
         'Turno',
         'Estado TPM',
-        'Responsable / Realizó',
+        'Realizó TPM',
         '# Emp.',
         'Hora Entrega',
         'Cumplimiento',
-        'Detalle / Vencimiento',
+        'Detalle / Estado Operativo',
       ],
     ],
     body: rows.map((r) => [
@@ -729,8 +724,8 @@ export function exportSupervisionReportToPdf(
       r.responsibleName,
       r.employeeNumber && r.employeeNumber !== '—' ? `#${r.employeeNumber}` : '—',
       r.deliveryTime,
-      `${r.compliancePercent}%`,
-      r.overdueLabel ? r.overdueLabel : r.periodDetail,
+      r.tpmState === 'Detenida por falla' ? 'Exenta' : `${r.compliancePercent}%`,
+      formatReportText(r.overdueLabel ? r.overdueLabel : r.periodDetail),
     ]),
     theme: 'grid',
     headStyles: { fillColor: [14, 42, 71], textColor: [255, 255, 255], fontSize: 8 },
@@ -738,7 +733,7 @@ export function exportSupervisionReportToPdf(
     didParseCell: (data) => {
       if (data.section === 'body') {
         const rowState = rows[data.row.index]?.tpmState;
-        if (rowState === 'NO REALIZADO') {
+        if (rowState === 'NO REALIZADO' || rowState === 'Detenida por falla') {
           data.cell.styles.fillColor = [254, 226, 226];
           if (data.column.index === 4) {
             data.cell.styles.textColor = [153, 27, 27];
@@ -770,41 +765,34 @@ export function exportSupervisionReportToCsv(
   const headers = [
     'Empresa',
     'Periodo',
-    'Codigo_Maquina',
-    'Maquina',
-    'Area',
+    'Código Máquina',
+    'Máquina',
+    'Área',
     'Turno',
-    'Estado_TPM',
-    'Responsable',
-    'Numero_Empleado',
-    'Hora_Entrega',
-    'Cumplimiento_%',
-    'Detalle_Periodo',
+    'Estado TPM',
+    'Realizó TPM',
+    'Número Empleado',
+    'Hora Entrega',
+    'Cumplimiento (%)',
+    'Detalle del Periodo',
   ];
 
-  const lines = [
-    headers.join(','),
-    ...rows.map((r) =>
-      [
-        'Schivo Manufacturing Mexico SA de CV',
-        periodLabel,
-        r.assetCode,
-        r.assetName,
-        r.area,
-        r.shift,
-        r.tpmState,
-        r.responsibleName,
-        r.employeeNumber,
-        r.deliveryTime,
-        r.compliancePercent,
-        r.overdueLabel ? r.overdueLabel : r.periodDetail,
-      ]
-        .map(escapeCsvCell)
-        .join(',')
-    ),
-  ];
+  const dataRows = rows.map((r) => [
+    'Schivo Manufacturing Mexico SA de CV',
+    periodLabel,
+    r.assetCode,
+    r.assetName,
+    r.area,
+    r.shift,
+    r.tpmState,
+    r.responsibleName,
+    r.employeeNumber,
+    r.deliveryTime,
+    r.tpmState === 'Detenida por falla' ? 'Exenta' : r.compliancePercent,
+    formatReportText(r.overdueLabel ? r.overdueLabel : r.periodDetail, ''),
+  ]);
 
-  const blob = new Blob(['\uFEFF' + lines.join('\r\n')], {
+  const blob = new Blob([buildUtf8CsvContent(headers, dataRows)], {
     type: 'text/csv;charset=utf-8;',
   });
   triggerDownload(
@@ -821,66 +809,61 @@ export function exportPlantIncidentsToCsv(
     'Empresa',
     'Folio',
     'Periodo',
-    'Tipo_Incidencia',
-    'Titulo',
+    'Tipo Incidencia',
+    'Título',
     'Severidad',
     'Estado',
-    'Estado_Quimico',
-    'Quimico_Especifico',
-    'Impacto_Operativo',
+    'Estado Químico',
+    'Químico Específico',
+    'Impacto Operativo',
     'Departamento',
     'Turno',
-    'Reportado_Por',
-    'Fecha_Hora_Inicio',
-    'Hora_Cierre',
-    'Resuelto_Por',
-    'Tiempo_Afectacion_Min',
-    'Notas_Reporte',
-    'Notas_Cierre',
+    'Reportado Por',
+    'Fecha / Hora Inicio',
+    'Hora Cierre',
+    'Resuelto Por',
+    'Tiempo Afectación (Min)',
+    'Notas Reporte',
+    'Notas Cierre',
   ];
 
-  const lines = [
-    headers.join(','),
-    ...incidents.map((inc) => {
-      const elapsedMin =
-        inc.durationMinutes ??
-        (inc.status === 'Resuelto' && inc.durationSeconds !== undefined
-          ? Math.max(1, Math.round(inc.durationSeconds / 60))
-          : Math.max(
-              0,
-              Math.round((Date.now() - Date.parse(inc.createdAtIso)) / 60000)
-            ));
-      return [
-        'Schivo Manufacturing Mexico SA de CV',
-        inc.id,
-        periodLabel,
-        PLANT_INCIDENT_CATEGORIES[inc.type]?.label ?? inc.type,
-        inc.title,
-        inc.severity,
-        inc.status === 'Activo' ? 'Activo / Abierto' : inc.status,
-        inc.chemicalStatus === 'agotado'
-          ? 'Agotado (Crítico)'
-          : inc.chemicalStatus === 'por_terminarse'
-            ? 'Por terminarse (Preventivo)'
-            : '',
-        inc.chemicalName ?? '',
-        inc.operationalImpact,
-        inc.department,
-        inc.shift,
-        inc.reportedBy,
-        new Date(inc.createdAtIso).toLocaleString('es-MX'),
-        inc.resolvedAtIso ? new Date(inc.resolvedAtIso).toLocaleString('es-MX') : '',
-        inc.resolvedBy ?? '',
-        Number.isNaN(elapsedMin) ? '' : elapsedMin,
-        inc.notes ?? '',
-        inc.resolutionNotes ?? '',
-      ]
-        .map(escapeCsvCell)
-        .join(',');
-    }),
-  ];
+  const dataRows = incidents.map((inc) => {
+    const elapsedMin =
+      inc.durationMinutes ??
+      (inc.status === 'Resuelto' && inc.durationSeconds !== undefined
+        ? Math.max(1, Math.round(inc.durationSeconds / 60))
+        : Math.max(
+            0,
+            Math.round((Date.now() - Date.parse(inc.createdAtIso)) / 60000)
+          ));
+    return [
+      'Schivo Manufacturing Mexico SA de CV',
+      inc.id,
+      periodLabel,
+      PLANT_INCIDENT_CATEGORIES[inc.type]?.label ?? inc.type,
+      formatReportText(inc.title, ''),
+      translateSeverityValue(inc.severity),
+      inc.status === 'Activo' ? 'Activo / Abierto' : inc.status,
+      inc.chemicalStatus === 'agotado'
+        ? 'Agotado (Crítico)'
+        : inc.chemicalStatus === 'por_terminarse'
+          ? 'Por terminarse (Preventivo)'
+          : '',
+      inc.chemicalName ?? '',
+      formatReportText(inc.operationalImpact, ''),
+      inc.department,
+      inc.shift,
+      inc.reportedBy,
+      new Date(inc.createdAtIso).toLocaleString('es-MX'),
+      inc.resolvedAtIso ? new Date(inc.resolvedAtIso).toLocaleString('es-MX') : '',
+      inc.resolvedBy ?? '',
+      Number.isNaN(elapsedMin) ? '' : elapsedMin,
+      formatReportText(inc.notes, ''),
+      formatReportText(inc.resolutionNotes, ''),
+    ];
+  });
 
-  const blob = new Blob(['\uFEFF' + lines.join('\r\n')], {
+  const blob = new Blob([buildUtf8CsvContent(headers, dataRows)], {
     type: 'text/csv;charset=utf-8;',
   });
   triggerDownload(
@@ -1188,68 +1171,45 @@ export function exportMachineDossierToPdf(payload: MachineDossierPdfPayload): vo
   doc.save(`Schivo_Expediente_${safeCode}_${new Date().toISOString().slice(0, 10)}.pdf`);
 }
 
-const AUDIT_ACTION_LABELS: Record<string, string> = {
-  CREATE: 'ALTA',
-  UPDATE: 'EDICIÓN',
-  SOFT_DELETE: 'DESACTIVACIÓN (SOFT DELETE)',
-  STATUS_CHANGE: 'CAMBIO DE ESTADO',
-  ARCHIVE_PURGE_MEDIA: 'DEPURACIÓN ARCHIVO (ARCHIVE)',
-};
-
-const AUDIT_ENTITY_LABELS: Record<string, string> = {
-  user: 'Usuario',
-  machine: 'Máquina / Registro',
-  tpm_template: 'Plantilla TPM',
-  ticket: 'Ticket / Hallazgo',
-  plant_incident: 'Incidencia de Planta',
-  archive: 'Archivo Mensual',
-  electronic_signature: 'Firma Electrónica',
-};
-
 /**
  * Exports filtered immutable ISO 9001 / ISO 13485 audit logs to UTF-8 BOM CSV.
+ * Uses `reportFormatter.ts` so ZERO raw JSON, braces, or technical keys ever appear.
  */
 export function exportAuditLogsToCsv(logs: AuditLogEntry[], filterSummary: string): void {
   const headers = [
-    'ID_Log',
-    'Fecha_Hora_Servidor',
-    'Actor_ID',
-    'Actor_Nombre',
-    'Actor_Rol',
+    'Folio',
+    'Fecha y Hora Servidor',
+    'No. Empleado',
+    'Responsable',
+    'Rol',
     'Departamento',
-    'Accion',
+    'Acción',
     'Entidad',
-    'Entidad_ID',
-    'Motivo_del_Cambio',
-    'Valor_Anterior_JSON',
-    'Valor_Nuevo_JSON',
-    'Filtros_Aplicados',
+    'Motivo del Cambio',
+    'Estado Anterior',
+    'Estado Nuevo',
+    'Filtros Aplicados',
   ];
 
-  const lines = [
-    headers.join(','),
-    ...logs.map((log) =>
-      [
-        log.id,
-        new Date(log.serverTimestamp).toLocaleString('es-MX'),
-        log.actorId,
-        log.actorName,
-        log.actorRole,
-        log.department,
-        AUDIT_ACTION_LABELS[log.actionType] ?? log.actionType,
-        AUDIT_ENTITY_LABELS[log.entityType] ?? log.entityType,
-        log.entityId,
-        log.reason,
-        log.oldValue ? JSON.stringify(log.oldValue) : '',
-        log.newValue ? JSON.stringify(log.newValue) : '',
-        filterSummary,
-      ]
-        .map(escapeCsvCell)
-        .join(',')
-    ),
-  ];
+  const rows = logs.map((log) => {
+    const { before, after } = formatAuditChangePair(log);
+    return [
+      log.id,
+      new Date(log.serverTimestamp).toLocaleString('es-MX'),
+      log.actorId,
+      log.actorName,
+      translateRole(log.actorRole),
+      log.department,
+      translateActionType(log.actionType),
+      translateEntityType(log.entityType),
+      formatReportText(log.reason, 'Sin motivo registrado'),
+      before,
+      after,
+      formatReportText(filterSummary, ''),
+    ];
+  });
 
-  const blob = new Blob(['\uFEFF' + lines.join('\r\n')], {
+  const blob = new Blob([buildUtf8CsvContent(headers, rows)], {
     type: 'text/csv;charset=utf-8;',
   });
   triggerDownload(
@@ -1260,6 +1220,7 @@ export function exportAuditLogsToCsv(logs: AuditLogEntry[], filterSummary: strin
 
 /**
  * Exports filtered immutable ISO 9001 / ISO 13485 audit logs to a formal Landscape PDF.
+ * Uses `reportFormatter.ts` to present clear, human-readable Spanish summaries (zero raw JSON).
  */
 export function exportAuditLogsToPdf(
   logs: AuditLogEntry[],
@@ -1274,15 +1235,6 @@ export function exportAuditLogsToPdf(
     'FOR-AUD-ISO-01 · Rev. 01'
   );
 
-  const summarizeJson = (val: Record<string, unknown> | null): string => {
-    if (!val) return '—';
-    const parts = Object.entries(val)
-      .slice(0, 5)
-      .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`);
-    const text = parts.join(' | ');
-    return text.length > 140 ? `${text.slice(0, 140)}…` : text;
-  };
-
   autoTable(doc, {
     startY: 36,
     head: [
@@ -1291,46 +1243,49 @@ export function exportAuditLogsToPdf(
         'Usuario (Actor)',
         'Depto.',
         'Acción',
-        'Entidad / ID',
+        'Entidad',
         'Motivo del Cambio',
-        'Antes → Después',
+        'Detalle del Cambio (Antes → Después)',
       ],
     ],
     body:
       logs.length > 0
-        ? logs.map((log) => [
-            new Date(log.serverTimestamp).toLocaleString('es-MX', {
-              year: '2-digit',
-              month: '2-digit',
-              day: '2-digit',
-              hour: '2-digit',
-              minute: '2-digit',
-              second: '2-digit',
-            }),
-            `${log.actorName}\n#${log.actorId} (${log.actorRole})`,
-            log.department,
-            AUDIT_ACTION_LABELS[log.actionType] ?? log.actionType,
-            `${AUDIT_ENTITY_LABELS[log.entityType] ?? log.entityType}\n${log.entityId}`,
-            log.reason,
-            `Antes: ${summarizeJson(log.oldValue)}\nDespués: ${summarizeJson(log.newValue)}`,
-          ])
+        ? logs.map((log) => {
+            const { pdfSummary } = formatAuditChangePair(log);
+            return [
+              new Date(log.serverTimestamp).toLocaleString('es-MX', {
+                year: '2-digit',
+                month: '2-digit',
+                day: '2-digit',
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+              }),
+              `${log.actorName}\n#${log.actorId} · ${translateRole(log.actorRole)}`,
+              log.department,
+              translateActionType(log.actionType),
+              translateEntityType(log.entityType),
+              formatReportText(log.reason),
+              pdfSummary,
+            ];
+          })
         : [['—', '—', '—', '—', '—', 'Sin eventos de auditoría para los filtros seleccionados.', '—']],
     theme: 'grid',
     headStyles: { fillColor: [14, 42, 71], textColor: 255, fontSize: 7.5, fontStyle: 'bold' },
-    bodyStyles: { fontSize: 7, textColor: [15, 23, 42], valign: 'top', cellPadding: 2 },
+    bodyStyles: { fontSize: 7.2, textColor: [15, 23, 42], valign: 'top', cellPadding: 2.2 },
     columnStyles: {
       0: { cellWidth: 28 },
-      1: { cellWidth: 34 },
+      1: { cellWidth: 36 },
       2: { cellWidth: 22 },
-      3: { cellWidth: 28, fontStyle: 'bold' },
-      4: { cellWidth: 32 },
-      5: { cellWidth: 55 },
-      6: { cellWidth: 70 },
+      3: { cellWidth: 26, fontStyle: 'bold' },
+      4: { cellWidth: 26 },
+      5: { cellWidth: 52 },
+      6: { cellWidth: 79 },
     },
     didParseCell: (data) => {
       if (data.section === 'body' && data.column.index === 3) {
-        const val = String(data.cell.raw ?? '');
-        if (val.includes('SOFT DELETE') || val.includes('DESACTIVACIÓN')) {
+        const val = String(data.cell.raw ?? '').toUpperCase();
+        if (val.includes('DESACTIVACIÓN')) {
           data.cell.styles.fillColor = [254, 226, 226];
           data.cell.styles.textColor = [153, 27, 27];
         } else if (val.includes('EDICIÓN')) {

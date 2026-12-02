@@ -44,6 +44,8 @@ import { exportAuditRunToPdf, exportAuditsToCsv } from '../utils/reportExporter'
 import {
   DEPARTMENTS,
   formatTemplateRevision,
+  getAssetActiveFaultText,
+  isAssetStopped,
   isOperationalDepartment,
   type AuditRun,
   type PlantArea,
@@ -270,10 +272,13 @@ export const Dashboard: React.FC = () => {
   };
 
   const operationalCount = assets.filter((a) => a.status === 'Operativa').length;
-  const faultCount = assets.filter((a) => a.status === 'Con Falla').length;
+  const faultCount = assets.filter((a) => isAssetStopped(a)).length;
   const warningCount = assets.filter((a) => a.status === 'Advertencia').length;
 
-  const auditedAssets = assets.filter((a) => a.lastAuditAt !== 'Sin recorrido');
+  // Exclude stopped machines (exempt from TPM) from TPM compliance KPI denominator
+  const auditedAssets = assets.filter(
+    (a) => !isAssetStopped(a) && a.lastAuditAt !== 'Sin recorrido'
+  );
   const avgCompliance =
     auditedAssets.length > 0
       ? Math.round(
@@ -317,14 +322,17 @@ export const Dashboard: React.FC = () => {
                   (a.department ?? 'Maquinado') === (tpl.department ?? 'Maquinado') &&
                   tpl.applicableAreas.includes(a.area)
               );
-        const pendingAssets = matchingAssets.filter(
+        const activeMatchingAssets = matchingAssets.filter((a) => !isAssetStopped(a));
+        const pendingAssets = activeMatchingAssets.filter(
           (a) =>
             a.status !== 'Operativa' ||
             a.lastCompliance < 95 ||
             a.lastAuditAt === 'Sin recorrido' ||
             a.lastAuditAt.startsWith('Ayer')
         );
-        const listForRound = pendingAssets.length > 0 ? pendingAssets : matchingAssets.slice(0, 3);
+        const listForRound =
+          pendingAssets.length > 0 ? pendingAssets : activeMatchingAssets.slice(0, 3);
+        const stoppedMatchingAssets = matchingAssets.filter((a) => isAssetStopped(a));
 
         const stripColor =
           tpl.category === 'TPM' || tpl.category === '5S'
@@ -342,11 +350,17 @@ export const Dashboard: React.FC = () => {
           template: tpl,
           stripColor,
           scheduleWindow,
-          pendingCount: listForRound.length,
+          pendingCount: pendingAssets.length,
           machines: listForRound,
+          stoppedMachines: stoppedMatchingAssets,
         };
       })
-      .filter((round) => round.machines.length > 0 || effectiveDepartment === 'Toda la Planta')
+      .filter(
+        (round) =>
+          round.machines.length > 0 ||
+          round.stoppedMachines.length > 0 ||
+          effectiveDepartment === 'Toda la Planta'
+      )
       .filter((round) => {
         if (!q) return true;
         return (
@@ -858,7 +872,7 @@ export const Dashboard: React.FC = () => {
 
                   {isExpanded && (
                     <div className="space-y-1.5 pt-2 border-t border-slate-100 dark:border-slate-800/80">
-                      {round.machines.length === 0 ? (
+                      {round.machines.length === 0 && round.stoppedMachines.length === 0 ? (
                         <div className="rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-dashed border-slate-200 dark:border-slate-800 px-3.5 py-3 flex flex-wrap items-center justify-between gap-2">
                           <p className="text-xs text-slate-500 dark:text-slate-400">
                             Aún no hay máquinas vinculadas a esta plantilla.
@@ -874,31 +888,69 @@ export const Dashboard: React.FC = () => {
                           )}
                         </div>
                       ) : (
-                        round.machines.map((machine) => (
-                          <div
-                            key={machine.id}
-                            className="rounded-lg bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 px-3 py-2 flex items-center justify-between gap-2"
-                          >
-                            <div className="min-w-0">
-                              <span className="font-mono text-[11px] font-semibold text-slate-500 dark:text-sky-400">
-                                {machine.code}
-                              </span>
-                              <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                                {machine.name}
-                              </p>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                navigate(`/audit/${machine.id}/${round.template.id}`)
-                              }
-                              className="h-8 px-3 rounded-md bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white text-xs font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+                        <>
+                          {round.machines.map((machine) => (
+                            <div
+                              key={machine.id}
+                              className="rounded-lg bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 px-3 py-2 flex items-center justify-between gap-2"
                             >
-                              <Wrench className="w-3.5 h-3.5" />
-                              <span>Iniciar</span>
-                            </button>
-                          </div>
-                        ))
+                              <div className="min-w-0">
+                                <span className="font-mono text-[11px] font-semibold text-slate-500 dark:text-sky-400">
+                                  {machine.code}
+                                </span>
+                                <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                  {machine.name}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  navigate(`/audit/${machine.id}/${round.template.id}`)
+                                }
+                                className="h-8 px-3 rounded-md bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white text-xs font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+                              >
+                                <Wrench className="w-3.5 h-3.5" />
+                                <span>Iniciar</span>
+                              </button>
+                            </div>
+                          ))}
+                          {round.stoppedMachines.map((machine) => {
+                            const faultText = getAssetActiveFaultText(
+                              machine,
+                              findings.filter(
+                                (f) =>
+                                  f.assetId === machine.id &&
+                                  f.status !== 'Resuelto' &&
+                                  (f.status as string) !== 'Cerrado'
+                              )
+                            );
+                            return (
+                              <div
+                                key={machine.id}
+                                className="rounded-lg bg-rose-50/80 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-500/35 px-3 py-2 flex items-center justify-between gap-2"
+                              >
+                                <div className="min-w-0">
+                                  <span className="font-mono text-[11px] font-semibold text-rose-700 dark:text-rose-300">
+                                    {machine.code} · Exenta de TPM
+                                  </span>
+                                  <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                                    {machine.name}
+                                  </p>
+                                  <p className="text-[11px] font-medium text-rose-700 dark:text-rose-300 truncate">
+                                    Detenida por falla: {faultText}
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => navigate('/tickets')}
+                                  className="h-8 px-3 rounded-md bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold shrink-0 cursor-pointer transition-colors"
+                                >
+                                  Hallazgo
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </>
                       )}
                     </div>
                   )}

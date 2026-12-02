@@ -30,6 +30,7 @@ import {
   DEPARTMENTS,
   PLANT_AREAS,
   auditTemplateToTpmTemplate,
+  isAssetStopped,
   tpmTemplateToAuditTemplate,
 } from '../types/database';
 import { INITIAL_USER_PROFILES, PLANT_OFFICIAL_NAME } from '../data/mockUsers';
@@ -360,6 +361,9 @@ export const supabaseService = {
       let { error } = await supabase.from('tickets').upsert({
         ...baseTicketPayload,
         resolved_at_iso: enrichedTicket.resolvedAtIso ?? null,
+        stopped_machine: Boolean(
+          enrichedTicket.stoppedMachine ?? enrichedTicket.severity === 'Critica'
+        ),
         is_active: enrichedTicket.isActive !== false,
         deleted_at: enrichedTicket.deletedAt ?? null,
         deleted_by: enrichedTicket.deletedBy ?? null,
@@ -372,7 +376,7 @@ export const supabaseService = {
 
       if (
         error &&
-        /resolved_at_iso|is_active|deleted_at|evidence_archived|archive_reference|column/i.test(
+        /resolved_at_iso|stopped_machine|is_active|deleted_at|evidence_archived|archive_reference|column/i.test(
           error.message
         )
       ) {
@@ -489,9 +493,13 @@ export const supabaseService = {
     }
   },
 
-  async syncAsset(asset: Asset): Promise<RemoteSyncResult> {
+  async syncAsset(
+    asset: Asset,
+    options?: { useServerDowntimeNow?: boolean }
+  ): Promise<RemoteSyncResult & { downtimeStartedAt?: string | null; activeFaultDescription?: string | null }> {
     if (!supabase) return { mode: 'local-fallback', ok: true };
     const resolvedTemplateId = (asset.templateId || asset.defaultTemplateId || '').trim();
+    const stopped = isAssetStopped(asset);
     const basePayload = {
       id: asset.id,
       code: asset.code,
@@ -506,23 +514,44 @@ export const supabaseService = {
       operator: asset.operator,
     };
     try {
-      const { error } = await supabase.from('assets').upsert({
-        ...basePayload,
-        template_id: resolvedTemplateId || null,
-        is_active: asset.isActive !== false,
-        deleted_at: asset.deletedAt ?? null,
-        deleted_by: asset.deletedBy ?? null,
-        deletion_reason: asset.deletionReason ?? null,
-      });
+      const { data, error } = await supabase
+        .from('assets')
+        .upsert({
+          ...basePayload,
+          template_id: resolvedTemplateId || null,
+          active_fault_description: stopped ? (asset.activeFaultDescription?.trim() || null) : null,
+          downtime_started_at: stopped
+            ? options?.useServerDowntimeNow
+              ? null
+              : (asset.downtimeStartedAt ?? null)
+            : null,
+          is_active: asset.isActive !== false,
+          deleted_at: asset.deletedAt ?? null,
+          deleted_by: asset.deletedBy ?? null,
+          deletion_reason: asset.deletionReason ?? null,
+        })
+        .select('downtime_started_at, active_fault_description')
+        .maybeSingle();
       if (error) {
-        if (/template_id|is_active|deleted_at|column|foreign key|violates/i.test(error.message)) {
+        if (
+          /template_id|active_fault_description|downtime_started_at|is_active|deleted_at|column|foreign key|violates/i.test(
+            error.message
+          )
+        ) {
           const retry = await supabase.from('assets').upsert(basePayload);
           if (!retry.error) return { mode: 'supabase', ok: true };
           return { mode: 'supabase', ok: false, error: retry.error.message };
         }
         return { mode: 'supabase', ok: false, error: error.message };
       }
-      return { mode: 'supabase', ok: true };
+      return {
+        mode: 'supabase',
+        ok: true,
+        downtimeStartedAt: data?.downtime_started_at ? String(data.downtime_started_at) : null,
+        activeFaultDescription: data?.active_fault_description
+          ? String(data.active_fault_description)
+          : null,
+      };
     } catch (err) {
       return {
         mode: 'supabase',
@@ -1391,6 +1420,12 @@ export const supabaseService = {
                 templateId: resolvedTplId || undefined,
                 defaultTemplateId: resolvedTplId,
                 operator: String(r.operator || 'Sin asignar'),
+                activeFaultDescription: r.active_fault_description
+                  ? String(r.active_fault_description)
+                  : undefined,
+                downtimeStartedAt: r.downtime_started_at
+                  ? String(r.downtime_started_at)
+                  : undefined,
                 isActive: r.is_active !== false,
                 deletedAt: r.deleted_at ? String(r.deleted_at) : undefined,
                 deletedBy: r.deleted_by ? String(r.deleted_by) : undefined,
@@ -1570,6 +1605,10 @@ export const supabaseService = {
               createdAt: String(r.created_at_label || ''),
               createdAtIso: r.created_at ? String(r.created_at) : undefined,
               responseMinutes: r.response_minutes ? Number(r.response_minutes) : undefined,
+              stoppedMachine:
+                r.stopped_machine !== undefined && r.stopped_machine !== null
+                  ? Boolean(r.stopped_machine)
+                  : r.severity === 'Critica',
               isActive: r.is_active !== false,
               deletedAt: r.deleted_at ? String(r.deleted_at) : undefined,
               deletedBy: r.deleted_by ? String(r.deleted_by) : undefined,

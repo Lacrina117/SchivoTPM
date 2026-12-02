@@ -104,6 +104,47 @@ export interface Asset extends SoftDeleteMetadata {
   /** Kept in sync with `templateId` for full backward compatibility */
   defaultTemplateId: string;
   operator: string;
+  /** Persisted description of the active fault stopping this machine (`active_fault_description`) */
+  activeFaultDescription?: string;
+  /** Exact server ISO timestamp when machine stoppage started (`downtime_started_at`) */
+  downtimeStartedAt?: string;
+}
+
+export function isAssetStopped(asset?: Pick<Asset, 'status'> | null): boolean {
+  if (!asset) return false;
+  return asset.status === 'Con Falla' || (asset.status as string) === 'Detenida / Con Falla';
+}
+
+export function getAssetStatusDisplay(status: AssetStatus | string): string {
+  if (status === 'Con Falla' || status === 'Detenida / Con Falla') {
+    return 'Detenida / Con Falla';
+  }
+  return status;
+}
+
+export function getAssetActiveFaultText(
+  asset?: Pick<Asset, 'activeFaultDescription' | 'status'> | null,
+  openFindingsForAsset?: Pick<
+    Finding,
+    'description' | 'itemTitle' | 'severity' | 'stoppedMachine' | 'status'
+  >[]
+): string {
+  const direct = asset?.activeFaultDescription?.trim();
+  if (direct) return direct;
+  if (openFindingsForAsset && openFindingsForAsset.length > 0) {
+    const stopping =
+      openFindingsForAsset.find((f) => f.stoppedMachine) ??
+      openFindingsForAsset.find((f) => f.severity === 'Critica') ??
+      openFindingsForAsset[0];
+    if (stopping) {
+      return (
+        stopping.description?.trim() ||
+        stopping.itemTitle?.trim() ||
+        'Falla activa reportada (en atención por Mantenimiento)'
+      );
+    }
+  }
+  return 'Falla crítica reportada (en atención por Mantenimiento)';
 }
 
 export interface ChecklistItem {
@@ -347,6 +388,8 @@ export interface Finding extends SoftDeleteMetadata, EvidenceArchiveMetadata {
   createdAtIso?: string;
   responseMinutes?: number;
   assignedTo?: string;
+  /** True when this finding stopped the machine / put it out of service (`stopped_machine`) */
+  stoppedMachine?: boolean;
   synced: boolean;
 }
 

@@ -1,4 +1,12 @@
-import type { Asset, AuditRun, AuthUser, Department, PlantArea, ShiftName } from '../types';
+import {
+  isAssetStopped,
+  type Asset,
+  type AuditRun,
+  type AuthUser,
+  type Department,
+  type PlantArea,
+  type ShiftName,
+} from '../types';
 
 export interface HandoverScope {
   department?: Department;
@@ -397,7 +405,8 @@ export function runBelongsToPreviousShift(
 }
 
 /**
- * Evaluates every active machine for TPM and 5S compliance in the immediately preceding shift.
+ * Evaluates every active, non-stopped machine for TPM and 5S compliance in the immediately preceding shift.
+ * Machines stopped due to fault ("Detenida / Con Falla") are strictly EXEMPT from TPM and never count as omissions.
  */
 export function evaluatePreviousShiftHandover(
   assets: Asset[],
@@ -407,8 +416,9 @@ export function evaluatePreviousShiftHandover(
 ): ShiftHandoverReport {
   const windowInfo = getShiftWindowInfo(now);
   const omissions: HandoverOmission[] = [];
+  const evaluableAssets = assets.filter((asset) => !isAssetStopped(asset));
 
-  assets.forEach((asset) => {
+  evaluableAssets.forEach((asset) => {
     const assetRuns = auditRuns.filter(
       (r) => r.assetId === asset.id && runBelongsToPreviousShift(r, windowInfo.previousShift, now)
     );
@@ -479,10 +489,10 @@ export function evaluatePreviousShiftHandover(
 
   return {
     windowInfo,
-    totalAssetsEvaluated: assets.length,
-    compliantCount: Math.max(0, assets.length - omissions.length),
+    totalAssetsEvaluated: evaluableAssets.length,
+    compliantCount: Math.max(0, evaluableAssets.length - omissions.length),
     omissions,
-    isFullyCompliant: assets.length > 0 && omissions.length === 0,
+    isFullyCompliant: evaluableAssets.length > 0 && omissions.length === 0,
     signature,
   };
 }

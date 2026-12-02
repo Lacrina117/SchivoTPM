@@ -13,6 +13,7 @@ import {
   History,
   Image as ImageIcon,
   MapPin,
+  OctagonAlert,
   Play,
   QrCode,
   Search,
@@ -22,7 +23,15 @@ import { useGemba } from '../context/GembaContext';
 import { useAuth } from '../context/AuthContext';
 import { offlineDb } from '../lib/offlineDb';
 import { StationQuickGrid } from '../components/StationQuickGrid';
-import { PLANT_AREAS, resolveAssetTemplateId, type Asset, type PlantArea } from '../types';
+import {
+  PLANT_AREAS,
+  getAssetActiveFaultText,
+  getAssetStatusDisplay,
+  isAssetStopped,
+  resolveAssetTemplateId,
+  type Asset,
+  type PlantArea,
+} from '../types';
 
 const READER_ELEMENT_ID = 'gembaflow-qr-reader';
 
@@ -36,7 +45,7 @@ function normalizeScannedCode(rawText: string): string {
 export const Scan: React.FC = () => {
   const navigate = useNavigate();
   const { user, isSupervisor, isSuperAdmin, canViewMachineHistory } = useAuth();
-  const { assets: allAssets, templates } = useGemba();
+  const { assets: allAssets, templates, findings } = useGemba();
   const canBrowseAllDepts = isSuperAdmin || user?.department === 'Mantenimiento';
 
   const assets = useMemo(
@@ -71,6 +80,7 @@ export const Scan: React.FC = () => {
   const isMountedRef = useRef(true);
   const assetsRef = useRef(assets);
   const templatesRef = useRef(templates);
+  const findingsRef = useRef(findings);
   const isSupervisorRef = useRef(isSupervisor);
   const canViewHistoryRef = useRef(canViewMachineHistory);
   const canBrowseAllDeptsRef = useRef(canBrowseAllDepts);
@@ -83,6 +93,10 @@ export const Scan: React.FC = () => {
   useEffect(() => {
     templatesRef.current = templates;
   }, [templates]);
+
+  useEffect(() => {
+    findingsRef.current = findings;
+  }, [findings]);
 
   useEffect(() => {
     isSupervisorRef.current = isSupervisor;
@@ -155,6 +169,22 @@ export const Scan: React.FC = () => {
       if (matched) {
         setSelectedAsset(matched);
         await stopCamera();
+
+        // Stopped machine = EXEMPT from TPM. Show clear fault notice instead of launching checklist.
+        if (isAssetStopped(matched)) {
+          const openForMachine = findingsRef.current.filter(
+            (f) =>
+              f.assetId === matched.id &&
+              f.status !== 'Resuelto' &&
+              (f.status as string) !== 'Cerrado'
+          );
+          const faultText = getAssetActiveFaultText(matched, openForMachine);
+          setScanBanner({
+            type: 'error',
+            text: `Máquina detenida por falla: ${faultText} — Exenta de TPM hasta su liberación.`,
+          });
+          return;
+        }
 
         // For standard operators (without technical history access): scanning QR opens TPM immediately!
         // Supervisors and Mantenimiento stay on the machine card so they can choose TPM or "Historial de Máquina".
@@ -307,6 +337,21 @@ export const Scan: React.FC = () => {
         : 'bg-rose-50 dark:bg-rose-500/10 border-rose-200 dark:border-rose-500/25 text-rose-700 dark:text-rose-300';
 
   const handleLaunchMachineTpm = (asset: Asset) => {
+    if (isAssetStopped(asset)) {
+      const openForMachine = findings.filter(
+        (f) =>
+          f.assetId === asset.id &&
+          f.status !== 'Resuelto' &&
+          (f.status as string) !== 'Cerrado'
+      );
+      setSelectedAsset(asset);
+      setScanBanner({
+        type: 'error',
+        text: `Máquina detenida por falla: ${getAssetActiveFaultText(asset, openForMachine)} — Exenta de TPM hasta su liberación.`,
+      });
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
     const assignedId = resolveAssetTemplateId(asset);
     const tplId =
       templates.find((t) => t.id === assignedId)?.id ??
@@ -331,7 +376,7 @@ export const Scan: React.FC = () => {
           </h1>
           <p className="text-xs sm:text-[13px] text-slate-500 dark:text-slate-400 mt-1">
             {isSupervisor
-              ? 'Escanea el código QR de cualquier equipo para iniciar TPM o reporte Andon.'
+              ? 'Escanea el código QR de cualquier equipo para iniciar TPM o consultar su expediente.'
               : 'Apunta al código QR de la máquina o selecciónala manualmente para abrir tu TPM.'}
           </p>
         </div>
@@ -463,66 +508,110 @@ export const Scan: React.FC = () => {
                     selectedAsset.status
                   )}`}
                 >
-                  {selectedAsset.status}
+                  {getAssetStatusDisplay(selectedAsset.status)}
                 </span>
               </div>
 
               <div className="p-5 space-y-4">
-                {selectedMachineTemplate && (
-                  <div className="rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 p-4 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2 flex-wrap">
-                      <span className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
-                        <ClipboardCheck className="w-4 h-4 text-[#0E2A47] dark:text-sky-400" />
-                        {selectedMachineTemplate.name}
-                      </span>
-                      <span className="text-xs text-slate-500 dark:text-slate-400 inline-flex items-center gap-2">
-                        <span className="inline-flex items-center gap-1">
-                          <Clock className="w-3.5 h-3.5" />
-                          {selectedMachineTemplate.items.length} pasos
-                        </span>
-                        {selectedMachineTemplate.items.some((pt) => Boolean(pt.referenceImageUrl)) && (
-                          <span className="inline-flex items-center gap-1 text-[#0E2A47] dark:text-sky-400 font-semibold">
-                            <ImageIcon className="w-3.5 h-3.5" />
-                            {
-                              selectedMachineTemplate.items.filter((pt) =>
-                                Boolean(pt.referenceImageUrl)
-                              ).length
-                            }{' '}
-                            ref.
-                          </span>
-                        )}
-                      </span>
-                    </div>
-
-                    <div className="flex flex-wrap gap-1.5">
-                      {selectedMachineTemplate.items.slice(0, 6).map((pt) => (
-                        <span
-                          key={pt.id}
-                          className="px-2.5 py-1 rounded-md bg-white dark:bg-[#0F1928] border border-slate-200/80 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-300"
-                        >
-                          <span className="font-mono text-slate-400 mr-1">{pt.order}.</span>
-                          {pt.title}
-                        </span>
-                      ))}
-                      {selectedMachineTemplate.items.length > 6 && (
-                        <span className="px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 text-xs font-medium text-slate-600 dark:text-slate-300">
-                          +{selectedMachineTemplate.items.length - 6} pasos más
-                        </span>
-                      )}
+                {isAssetStopped(selectedAsset) ? (
+                  <div className="rounded-xl bg-rose-50 dark:bg-rose-950/35 border-2 border-rose-400 dark:border-rose-500/60 p-4 space-y-2.5">
+                    <div className="flex items-start gap-3">
+                      <div className="w-10 h-10 rounded-lg bg-rose-600 text-white flex items-center justify-center shrink-0">
+                        <OctagonAlert className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0 space-y-1">
+                        <p className="text-xs font-extrabold uppercase tracking-wider text-rose-700 dark:text-rose-300">
+                          Fuera de Servicio · Exenta de TPM
+                        </p>
+                        <p className="text-sm sm:text-base font-bold text-rose-900 dark:text-white leading-snug">
+                          Máquina detenida por falla:{' '}
+                          {getAssetActiveFaultText(
+                            selectedAsset,
+                            findings.filter(
+                              (f) =>
+                                f.assetId === selectedAsset.id &&
+                                f.status !== 'Resuelto' &&
+                                (f.status as string) !== 'Cerrado'
+                            )
+                          )}
+                        </p>
+                        <p className="text-xs text-rose-700/90 dark:text-rose-200/80 leading-relaxed">
+                          No se requiere realizar checklist TPM mientras la máquina permanezca detenida.
+                          Se reincorporará automáticamente al resolver el hallazgo y darla de alta a
+                          estado Operativa.
+                        </p>
+                      </div>
                     </div>
                   </div>
+                ) : (
+                  selectedMachineTemplate && (
+                    <div className="rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 p-4 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
+                          <ClipboardCheck className="w-4 h-4 text-[#0E2A47] dark:text-sky-400" />
+                          {selectedMachineTemplate.name}
+                        </span>
+                        <span className="text-xs text-slate-500 dark:text-slate-400 inline-flex items-center gap-2">
+                          <span className="inline-flex items-center gap-1">
+                            <Clock className="w-3.5 h-3.5" />
+                            {selectedMachineTemplate.items.length} pasos
+                          </span>
+                          {selectedMachineTemplate.items.some((pt) => Boolean(pt.referenceImageUrl)) && (
+                            <span className="inline-flex items-center gap-1 text-[#0E2A47] dark:text-sky-400 font-semibold">
+                              <ImageIcon className="w-3.5 h-3.5" />
+                              {
+                                selectedMachineTemplate.items.filter((pt) =>
+                                  Boolean(pt.referenceImageUrl)
+                                ).length
+                              }{' '}
+                              ref.
+                            </span>
+                          )}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        {selectedMachineTemplate.items.slice(0, 6).map((pt) => (
+                          <span
+                            key={pt.id}
+                            className="px-2.5 py-1 rounded-md bg-white dark:bg-[#0F1928] border border-slate-200/80 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-300"
+                          >
+                            <span className="font-mono text-slate-400 mr-1">{pt.order}.</span>
+                            {pt.title}
+                          </span>
+                        ))}
+                        {selectedMachineTemplate.items.length > 6 && (
+                          <span className="px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 text-xs font-medium text-slate-600 dark:text-slate-300">
+                            +{selectedMachineTemplate.items.length - 6} pasos más
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )
                 )}
 
                 <div className={canViewMachineHistory ? 'grid grid-cols-1 sm:grid-cols-2 gap-2.5' : ''}>
-                  <button
-                    type="button"
-                    onClick={() => handleLaunchMachineTpm(selectedAsset)}
-                    className="w-full h-12 px-5 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white font-semibold text-sm sm:text-[15px] flex items-center justify-center gap-2 transition-colors cursor-pointer"
-                  >
-                    <Play className="w-4 h-4 fill-current text-[#92C020] dark:text-white" />
-                    <span>Iniciar TPM de {selectedAsset.name}</span>
-                    <ArrowRight className="w-4 h-4" />
-                  </button>
+                  {isAssetStopped(selectedAsset) ? (
+                    <button
+                      type="button"
+                      onClick={() => navigate('/tickets')}
+                      className="w-full h-12 px-5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold text-sm sm:text-[15px] flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      <OctagonAlert className="w-4 h-4" />
+                      <span>Ver Hallazgo en Mantenimiento</span>
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => handleLaunchMachineTpm(selectedAsset)}
+                      className="w-full h-12 px-5 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white font-semibold text-sm sm:text-[15px] flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      <Play className="w-4 h-4 fill-current text-[#92C020] dark:text-white" />
+                      <span>Iniciar TPM de {selectedAsset.name}</span>
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+                  )}
 
                   {canViewMachineHistory && (
                     <button
@@ -613,6 +702,18 @@ export const Scan: React.FC = () => {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {filteredAssets.map((asset) => {
                   const isSelected = asset.id === selectedAsset?.id;
+                  const stopped = isAssetStopped(asset);
+                  const openForMachine = stopped
+                    ? findings.filter(
+                        (f) =>
+                          f.assetId === asset.id &&
+                          f.status !== 'Resuelto' &&
+                          (f.status as string) !== 'Cerrado'
+                      )
+                    : [];
+                  const faultSummary = stopped
+                    ? getAssetActiveFaultText(asset, openForMachine)
+                    : null;
                   const machineTpl = templates.find(
                     (t) => t.id === resolveAssetTemplateId(asset)
                   );
@@ -625,9 +726,11 @@ export const Scan: React.FC = () => {
                         window.scrollTo({ top: 0, behavior: 'smooth' });
                       }}
                       className={`p-3.5 rounded-lg border text-left transition-colors cursor-pointer flex flex-col justify-between gap-3 ${
-                        isSelected
-                          ? 'bg-slate-50 border-[#0E2A47] dark:bg-slate-800/80 dark:border-[#2E75B6] ring-1 ring-[#0E2A47]/15'
-                          : 'bg-white border-slate-200/90 hover:border-slate-300 dark:bg-slate-900/50 dark:border-slate-800 dark:hover:border-slate-700'
+                        stopped
+                          ? 'bg-rose-50/50 border-rose-300 dark:bg-rose-950/20 dark:border-rose-500/45'
+                          : isSelected
+                            ? 'bg-slate-50 border-[#0E2A47] dark:bg-slate-800/80 dark:border-[#2E75B6] ring-1 ring-[#0E2A47]/15'
+                            : 'bg-white border-slate-200/90 hover:border-slate-300 dark:bg-slate-900/50 dark:border-slate-800 dark:hover:border-slate-700'
                       }`}
                     >
                       <div className="flex items-start justify-between gap-2">
@@ -648,14 +751,24 @@ export const Scan: React.FC = () => {
                             asset.status
                           )}`}
                         >
-                          {asset.status}
+                          {getAssetStatusDisplay(asset.status)}
                         </span>
                       </div>
+
+                      {stopped && faultSummary && (
+                        <p className="text-[11px] font-semibold text-rose-700 dark:text-rose-300 line-clamp-2 bg-rose-100/70 dark:bg-rose-950/40 rounded-md px-2.5 py-1.5 border border-rose-200/80 dark:border-rose-500/30">
+                          Detenida por falla: {faultSummary}
+                        </p>
+                      )}
 
                       <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-slate-100 dark:border-slate-800">
                         <span className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1 truncate">
                           <Cpu className="w-3.5 h-3.5 shrink-0" />
-                          {machineTpl ? `${machineTpl.items.length} pasos TPM` : asset.lastAuditAt}
+                          {stopped
+                            ? 'Exenta de TPM'
+                            : machineTpl
+                              ? `${machineTpl.items.length} pasos TPM`
+                              : asset.lastAuditAt}
                         </span>
                         <div className="flex items-center gap-1.5 shrink-0">
                           {canViewMachineHistory && (
@@ -672,17 +785,31 @@ export const Scan: React.FC = () => {
                               <span>Historial</span>
                             </button>
                           )}
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleLaunchMachineTpm(asset);
-                            }}
-                            className="h-8 px-3 rounded-md bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                          >
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            <span>Hacer TPM</span>
-                          </button>
+                          {stopped ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                navigate('/tickets');
+                              }}
+                              className="h-8 px-3 rounded-md bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+                            >
+                              <OctagonAlert className="w-3.5 h-3.5" />
+                              <span>Hallazgo</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleLaunchMachineTpm(asset);
+                              }}
+                              className="h-8 px-3 rounded-md bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] text-white text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>Hacer TPM</span>
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>

@@ -252,12 +252,18 @@ class OfflineSyncService {
         }
       }
 
-      // 2. Sync queued machine-template link updates
+      // 2. Sync queued machine-template link / status / downtime updates
       const assetLinkResults = await Promise.all(
         queuedAssetLinks.map(async (rec) => {
           try {
             const res = await supabaseService.syncAsset(rec.payload);
-            return { id: rec.id, queuedAt: rec.createdAt, ok: res.ok };
+            return {
+              id: rec.id,
+              queuedAt: rec.createdAt,
+              ok: res.ok,
+              downtimeStartedAt: res.downtimeStartedAt,
+              activeFaultDescription: res.activeFaultDescription,
+            };
           } catch (err) {
             console.warn('[Schivo 360 syncAsset isolated error]', rec.id, err);
             return { id: rec.id, queuedAt: rec.createdAt, ok: false };
@@ -268,6 +274,19 @@ class OfflineSyncService {
       for (const item of assetLinkResults.filter((r) => r.ok)) {
         const currentPending = await offlineDb.pendingAssetLinks.get(item.id);
         if (!currentPending || currentPending.createdAt === item.queuedAt) {
+          if (item.downtimeStartedAt !== undefined) {
+            const localAsset = await offlineDb.assets.get(item.id);
+            if (localAsset) {
+              await offlineDb.assets.put({
+                ...localAsset,
+                downtimeStartedAt: item.downtimeStartedAt ?? undefined,
+                activeFaultDescription:
+                  item.activeFaultDescription !== undefined
+                    ? (item.activeFaultDescription ?? undefined)
+                    : localAsset.activeFaultDescription,
+              });
+            }
+          }
           await offlineDb.pendingAssetLinks.delete(item.id);
         } else {
           needsResyncAfter = true;
@@ -482,7 +501,22 @@ class OfflineSyncService {
         await Promise.all(
           localAssets
             .filter((a): a is NonNullable<typeof a> => Boolean(a))
-            .map((asset) => supabaseService.syncAsset(asset))
+            .map(async (asset) => {
+              const res = await supabaseService.syncAsset(asset);
+              if (res.ok && res.downtimeStartedAt !== undefined) {
+                const latest = await offlineDb.assets.get(asset.id);
+                if (latest) {
+                  await offlineDb.assets.put({
+                    ...latest,
+                    downtimeStartedAt: res.downtimeStartedAt ?? undefined,
+                    activeFaultDescription:
+                      res.activeFaultDescription !== undefined
+                        ? (res.activeFaultDescription ?? undefined)
+                        : latest.activeFaultDescription,
+                  });
+                }
+              }
+            })
         );
       }
 

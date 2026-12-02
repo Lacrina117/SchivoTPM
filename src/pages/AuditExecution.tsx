@@ -22,6 +22,8 @@ import { useAuth } from '../context/AuthContext';
 import { CURRENT_OPERATOR } from '../data/mockData';
 import {
   formatTemplateRevision,
+  getAssetActiveFaultText,
+  isAssetStopped,
   resolveAssetTemplateId,
   type AnswerStatus,
   type AuditAnswer,
@@ -70,7 +72,7 @@ export const AuditExecution: React.FC = () => {
   const { assetId, templateId } = useParams<{ assetId: string; templateId: string }>();
   const navigate = useNavigate();
   const { user, isSuperAdmin } = useAuth();
-  const { assets, templates, recordAuditRun, isOnline } = useGemba();
+  const { assets, templates, findings, recordAuditRun, isOnline } = useGemba();
 
   const asset = useMemo(() => {
     if (!assetId) return null;
@@ -200,7 +202,7 @@ export const AuditExecution: React.FC = () => {
   const currentAnswer = currentItem ? answersMap[currentItem.id] : undefined;
 
   const answeredCount = items.filter((it) => Boolean(answersMap[it.id])).length;
-  const progressPercent = totalItems > 0 ? Math.round(((safeIndex + 1) / totalItems) * 100) : 0;
+  const progressPercent = totalItems > 0 ? Math.round((answeredCount / totalItems) * 100) : 0;
 
   const topStripColor =
     !template || template.category === 'TPM' || template.category === '5S'
@@ -387,6 +389,60 @@ export const AuditExecution: React.FC = () => {
       setIsSaving(false);
     }
   };
+
+  if (asset && isAssetStopped(asset)) {
+    const openForMachine = findings.filter(
+      (f) =>
+        f.assetId === asset.id &&
+        f.status !== 'Resuelto' &&
+        (f.status as string) !== 'Cerrado'
+    );
+    const faultDescription = getAssetActiveFaultText(asset, openForMachine);
+    return (
+      <div className="max-w-xl mx-auto rounded-xl bg-white dark:bg-[#0F1928] border-2 border-rose-400 dark:border-rose-500/60 shadow-lg p-7 sm:p-8 text-center space-y-5">
+        <div className="w-14 h-14 rounded-2xl bg-rose-600 text-white flex items-center justify-center mx-auto shadow-md">
+          <OctagonAlert className="w-7 h-7" />
+        </div>
+        <div className="space-y-2">
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-xs font-extrabold uppercase tracking-wider">
+            Fuera de servicio · Exenta de TPM
+          </span>
+          <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
+            {asset.code} — {asset.name}
+          </h1>
+          <div className="rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-500/35 p-4 text-left">
+            <p className="text-xs font-extrabold uppercase tracking-wider text-rose-700 dark:text-rose-300 mb-1">
+              Máquina detenida por falla
+            </p>
+            <p className="text-sm sm:text-base font-bold text-rose-950 dark:text-white leading-snug">
+              Máquina detenida por falla: {faultDescription}
+            </p>
+          </div>
+          <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 leading-relaxed pt-1">
+            Esta máquina está exenta de realizar checklist TPM y no genera omisiones mientras
+            permanezca detenida. Se habilitará automáticamente cuando el hallazgo sea cerrado y
+            firmado electrónicamente.
+          </p>
+        </div>
+        <div className="flex flex-wrap justify-center gap-2.5 pt-2">
+          <button
+            type="button"
+            onClick={() => navigate('/tickets')}
+            className="h-11 px-5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold text-sm cursor-pointer transition-colors"
+          >
+            Ver Hallazgo en Mantenimiento
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate(isSuperAdmin ? '/supervision' : '/scan')}
+            className="h-11 px-5 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-sm cursor-pointer transition-colors"
+          >
+            {isSuperAdmin ? 'Volver a Supervisión' : 'Volver al Escáner'}
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (!asset || !template || items.length === 0) {
     return (

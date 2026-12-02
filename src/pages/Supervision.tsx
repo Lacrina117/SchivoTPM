@@ -73,6 +73,8 @@ import {
 } from '../utils/shiftHandoverCheck';
 import {
   DEPARTMENTS,
+  getAssetActiveFaultText,
+  isAssetStopped,
   isOperationalDepartment,
   type Asset,
   type Department,
@@ -400,8 +402,6 @@ export const Supervision: React.FC = () => {
   const [activeAlertAsset, setActiveAlertAsset] = useState<{
     asset: Asset;
     shift: ShiftName;
-    responsibleName: string;
-    employeeNumber: string;
     overdueLabel: string;
   } | null>(null);
   const [followUpNote, setFollowUpNote] = useState('');
@@ -415,7 +415,10 @@ export const Supervision: React.FC = () => {
       shiftFilter === handoverReport.windowInfo.previousShift || onlyMissedFilter;
 
     return deptAssets.map((asset) => {
-      const handoverOmission = handoverReport.omissions.find((o) => o.assetId === asset.id);
+      const stopped = isAssetStopped(asset);
+      const handoverOmission = stopped
+        ? undefined
+        : handoverReport.omissions.find((o) => o.assetId === asset.id);
       const latestRunCurrentShift = deptAuditRuns.find(
         (r) => r.assetId === asset.id && isRunInCurrentShift(r)
       );
@@ -424,9 +427,19 @@ export const Supervision: React.FC = () => {
       const openAssetFindings = deptFindings.filter(
         (f) => f.assetId === asset.id && f.status !== 'Resuelto'
       );
+      const activeFaultDesc = stopped
+        ? getAssetActiveFaultText(asset, openAssetFindings)
+        : undefined;
 
       let tpmState: SupervisionExportRow['tpmState'] = 'Completado';
-      if (nextShiftActive && Boolean(handoverOmission) && (!hasCompletedCurrentShift || inspectingPreviousShift)) {
+      if (stopped) {
+        // Stopped machine = strictly EXEMPT from TPM (never Pending or Omitted)
+        tpmState = 'Detenida por falla';
+      } else if (
+        nextShiftActive &&
+        Boolean(handoverOmission) &&
+        (!hasCompletedCurrentShift || inspectingPreviousShift)
+      ) {
         // Omission alert ONLY triggers once someone from the next shift has entered and previous shift missed TPM
         tpmState = 'NO REALIZADO';
       } else if (!hasCompletedCurrentShift) {
@@ -447,21 +460,19 @@ export const Supervision: React.FC = () => {
             ? 'Turno Noche'
             : handoverReport.windowInfo.currentShift;
 
-      const responsibleName =
-        latestRunCurrentShift?.operatorName ??
-        handoverOmission?.responsibleName ??
-        (asset.operator && asset.operator !== 'Por asignar' && asset.operator !== 'Sin asignar'
-          ? asset.operator
-          : 'Sin registro de operador');
-      const employeeNumber =
-        latestRunCurrentShift?.operatorEmployeeNumber ?? handoverOmission?.employeeNumber ?? '—';
-      const deliveryTime = latestRunCurrentShift
-        ? latestRunCurrentShift.completedAt
-        : 'Sin registro en turno';
+      const responsibleName = latestRunCurrentShift?.operatorName ?? '—';
+      const employeeNumber = latestRunCurrentShift?.operatorEmployeeNumber ?? '—';
+      const deliveryTime = stopped
+        ? 'Exenta de TPM (En Paro)'
+        : latestRunCurrentShift
+          ? latestRunCurrentShift.completedAt
+          : 'Sin registro en turno';
 
-      const baseCompliance = hasCompletedCurrentShift
-        ? latestRunCurrentShift?.score ?? asset.lastCompliance
-        : 0;
+      const baseCompliance = stopped
+        ? 100
+        : hasCompletedCurrentShift
+          ? latestRunCurrentShift?.score ?? asset.lastCompliance
+          : 0;
       const matchesShift = (r: { shift?: string }) => {
         if (shiftFilter === 'Todos') return true;
         const isNight = (r.shift ?? '').toLowerCase().includes('noche');
@@ -474,11 +485,13 @@ export const Supervision: React.FC = () => {
         (r) => r.assetId === asset.id && isRunWithinDays(r, 30) && matchesShift(r)
       );
       let compliancePercent = baseCompliance;
-      let periodDetail = hasCompletedCurrentShift
-        ? `Entregado (${openAssetFindings.length} hallazgo(s))`
-        : nextShiftActive && handoverOmission
-          ? `Omitido en ${handoverReport.windowInfo.previousShift}`
-          : `En curso (${handoverReport.windowInfo.currentShift})`;
+      let periodDetail = stopped
+        ? `Detenida por falla: ${activeFaultDesc}`
+        : hasCompletedCurrentShift
+          ? `Entregado (${openAssetFindings.length} hallazgo(s))`
+          : nextShiftActive && handoverOmission
+            ? `Omitido en ${handoverReport.windowInfo.previousShift}`
+            : `En curso (${handoverReport.windowInfo.currentShift})`;
 
       if (period === 'Semanal') {
         compliancePercent =
@@ -487,7 +500,9 @@ export const Supervision: React.FC = () => {
                 runsWeekly.reduce((acc, r) => acc + r.score, 0) / runsWeekly.length
               )
             : 0;
-        periodDetail = `${runsWeekly.length} registro(s) TPM en últimos 7 días`;
+        periodDetail = stopped
+          ? `Detenida por falla: ${activeFaultDesc} · ${runsWeekly.length} TPM (7d)`
+          : `${runsWeekly.length} registro(s) TPM en últimos 7 días`;
       } else if (period === 'Mensual') {
         compliancePercent =
           runsMonthly.length > 0
@@ -495,7 +510,9 @@ export const Supervision: React.FC = () => {
                 runsMonthly.reduce((acc, r) => acc + r.score, 0) / runsMonthly.length
               )
             : 0;
-        periodDetail = `${runsMonthly.length} registro(s) TPM en últimos 30 días`;
+        periodDetail = stopped
+          ? `Detenida por falla: ${activeFaultDesc} · ${runsMonthly.length} TPM (30d)`
+          : `${runsMonthly.length} registro(s) TPM en últimos 30 días`;
       }
 
       const missingTags: string[] = [];
@@ -503,15 +520,17 @@ export const Supervision: React.FC = () => {
       if (handoverOmission?.missing5s) missingTags.push('Falta 5S');
 
       const overdueLabel =
-        tpmState === 'NO REALIZADO'
-          ? missingTags.length > 0
-            ? `${missingTags.join(' · ')} (${handoverReport.windowInfo.previousShiftLabel})`
-            : `Sin TPM registrado en ${handoverReport.windowInfo.previousShift}`
-          : tpmState === 'Pendiente'
-            ? nextShiftActive
-              ? `Turno actual en curso (${handoverReport.windowInfo.currentShift})`
-              : `En espera de ingreso de ${handoverReport.windowInfo.currentShift}`
-            : undefined;
+        stopped
+          ? `Detenida por falla: ${activeFaultDesc}`
+          : tpmState === 'NO REALIZADO'
+            ? missingTags.length > 0
+              ? `${missingTags.join(' · ')} (${handoverReport.windowInfo.previousShiftLabel})`
+              : `Sin TPM registrado en ${handoverReport.windowInfo.previousShift}`
+            : tpmState === 'Pendiente'
+              ? nextShiftActive
+                ? `Turno actual en curso (${handoverReport.windowInfo.currentShift})`
+                : `En espera de ingreso de ${handoverReport.windowInfo.currentShift}`
+              : undefined;
 
       return {
         asset,
@@ -520,6 +539,7 @@ export const Supervision: React.FC = () => {
         area: asset.area,
         shift: detectedShift,
         tpmState,
+        activeFaultDesc,
         missingTpm: Boolean(handoverOmission?.missingTpm),
         missing5s: Boolean(handoverOmission?.missing5s),
         responsibleName,
@@ -564,10 +584,13 @@ export const Supervision: React.FC = () => {
   const completedCount = filteredRows.filter((r) => r.tpmState === 'Completado').length;
   const findingsCount = filteredRows.filter((r) => r.tpmState === 'Con Hallazgos').length;
   const missedCount = filteredRows.filter((r) => r.tpmState === 'NO REALIZADO').length;
+  const stoppedExemptCount = filteredRows.filter((r) => r.tpmState === 'Detenida por falla').length;
+  const evaluableFilteredRows = filteredRows.filter((r) => r.tpmState !== 'Detenida por falla');
   const overallRate =
-    filteredRows.length > 0
+    evaluableFilteredRows.length > 0
       ? Math.round(
-          filteredRows.reduce((acc, r) => acc + r.compliancePercent, 0) / filteredRows.length
+          evaluableFilteredRows.reduce((acc, r) => acc + r.compliancePercent, 0) /
+            evaluableFilteredRows.length
         )
       : 0;
 
@@ -640,15 +663,11 @@ export const Supervision: React.FC = () => {
       }
 
       if (createEscalationTicket) {
-        const empSuffix =
-          activeAlertAsset.employeeNumber && activeAlertAsset.employeeNumber !== '—'
-            ? ` #${activeAlertAsset.employeeNumber}`
-            : '';
         await createQuickTicket({
           assetId: activeAlertAsset.asset.id,
           category: 'TPM',
           itemTitle: `Omisión de TPM en Entrega de Turno (${activeAlertAsset.shift})`,
-          description: `Seguimiento Supervisor: ${followUpNote.trim()} (Responsable turno: ${activeAlertAsset.responsibleName}${empSuffix}).`,
+          description: `Seguimiento Supervisor: ${followUpNote.trim()}`,
           severity: 'Media',
         });
       }
@@ -1356,16 +1375,6 @@ export const Supervision: React.FC = () => {
                               </div>
 
                               <div className="rounded-md bg-white dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 px-3 py-2 text-xs space-y-1">
-                                <p className="text-slate-700 dark:text-slate-200 font-medium flex items-center gap-1.5">
-                                  <UserCheck className="w-3.5 h-3.5 text-slate-400" />
-                                  Último operador:{' '}
-                                  <strong className="font-semibold">
-                                    {alert.responsibleName}
-                                    {alert.employeeNumber && alert.employeeNumber !== '—'
-                                      ? ` (#${alert.employeeNumber})`
-                                      : ''}
-                                  </strong>
-                                </p>
                                 <p className="text-rose-700 dark:text-rose-300 font-medium flex items-center gap-1.5">
                                   <AlertTriangle className="w-3.5 h-3.5" />
                                   {alert.overdueLabel}
@@ -1387,8 +1396,6 @@ export const Supervision: React.FC = () => {
                                   setActiveAlertAsset({
                                     asset: alert.asset,
                                     shift: alert.shift,
-                                    responsibleName: alert.responsibleName,
-                                    employeeNumber: alert.employeeNumber,
                                     overdueLabel: alert.overdueLabel ?? 'Vencido',
                                   });
                                   setFollowUpNote(loggedFollowUp?.action ?? '');
@@ -1490,6 +1497,12 @@ export const Supervision: React.FC = () => {
                       <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
                       <strong className="font-mono text-slate-900 dark:text-white">{missedCount}</strong> Omitidos
                     </span>
+                    {stoppedExemptCount > 0 && (
+                      <span className="inline-flex items-center gap-1.5 text-rose-700 dark:text-rose-300">
+                        <span className="w-1.5 h-1.5 rounded-full bg-rose-700" />
+                        <strong className="font-mono">{stoppedExemptCount}</strong> Detenidas (Exentas)
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -1576,7 +1589,6 @@ export const Supervision: React.FC = () => {
                         <th className="py-3 px-3.5">Máquina y Área</th>
                         <th className="py-3 px-3.5">Turno</th>
                         <th className="py-3 px-3.5">Estado del TPM</th>
-                        <th className="py-3 px-3.5">Responsable</th>
                         <th className="py-3 px-3.5">Entrega / Detalle</th>
                         <th className="py-3 px-3.5 text-right">Acción</th>
                       </tr>
@@ -1584,7 +1596,7 @@ export const Supervision: React.FC = () => {
                     <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
                       {filteredRows.length === 0 ? (
                         <tr>
-                          <td colSpan={6} className="py-10 px-4 text-center space-y-2">
+                          <td colSpan={5} className="py-10 px-4 text-center space-y-2">
                             <p className="text-sm font-extrabold text-[#0E2A47] dark:text-white">
                               {masterRows.length === 0
                                 ? `Aún no hay máquinas registradas en ${selectedDepartment}.`
@@ -1612,6 +1624,7 @@ export const Supervision: React.FC = () => {
                       ) : (
                         filteredRows.map((row) => {
                           const isMissed = row.tpmState === 'NO REALIZADO';
+                          const isStoppedRow = row.tpmState === 'Detenida por falla';
                           const badgeCls =
                             row.tpmState === 'Completado'
                               ? 'bg-[#74B85B] text-white'
@@ -1619,13 +1632,15 @@ export const Supervision: React.FC = () => {
                                 ? 'bg-[#F59E0B] text-[#0E2A47]'
                                 : row.tpmState === 'Pendiente'
                                   ? 'bg-[#4F7CAC] text-white'
-                                  : 'bg-[#E05252] text-white';
+                                  : isStoppedRow
+                                    ? 'bg-rose-700 text-white'
+                                    : 'bg-[#E05252] text-white';
 
                           return (
                             <tr
                               key={row.asset.id}
                               className={`transition-colors ${
-                                isMissed
+                                isMissed || isStoppedRow
                                   ? 'bg-[#E05252]/10 dark:bg-[#E05252]/15 border-l-4 border-l-[#E05252]'
                                   : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
                               }`}
@@ -1661,29 +1676,16 @@ export const Supervision: React.FC = () => {
                                 <span
                                   className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-black whitespace-nowrap ${badgeCls}`}
                                 >
-                                  {row.tpmState === 'NO REALIZADO' && (
+                                  {(row.tpmState === 'NO REALIZADO' || isStoppedRow) && (
                                     <AlertOctagon className="w-3.5 h-3.5" />
                                   )}
-                                  {row.tpmState}
+                                  {isStoppedRow ? 'Detenida por falla' : row.tpmState}
                                 </span>
-                              </td>
-
-                              <td className="py-3.5 px-4">
-                                <p
-                                  className={`font-extrabold ${
-                                    isMissed
-                                      ? 'text-[#b52b2b] dark:text-red-300'
-                                      : 'text-[#0E2A47] dark:text-white'
-                                  }`}
-                                >
-                                  {row.responsibleName}
-                                </p>
-                                <p className="text-xs font-mono font-bold text-slate-500 dark:text-slate-400">
-                                  {row.employeeNumber && row.employeeNumber !== '—'
-                                    ? `Empleado #${row.employeeNumber}`
-                                    : 'Sin # de empleado'}
-                                  {isMissed ? ' (Responsable asignado)' : ''}
-                                </p>
+                                {isStoppedRow && row.activeFaultDesc && (
+                                  <p className="text-[11px] font-semibold text-rose-700 dark:text-rose-300 mt-1 max-w-xs line-clamp-2">
+                                    Detenida por falla: {row.activeFaultDesc}
+                                  </p>
+                                )}
                               </td>
 
                               <td className="py-3.5 px-4">
@@ -1708,15 +1710,21 @@ export const Supervision: React.FC = () => {
                                     <span>Historial de Máquina</span>
                                   </button>
 
-                                  {isMissed ? (
+                                  {isStoppedRow ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => navigate('/tickets')}
+                                      className="min-h-9 px-3 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold cursor-pointer whitespace-nowrap"
+                                    >
+                                      Ver Hallazgo
+                                    </button>
+                                  ) : isMissed ? (
                                     <button
                                       type="button"
                                       onClick={() => {
                                         setActiveAlertAsset({
                                           asset: row.asset,
                                           shift: row.shift,
-                                          responsibleName: row.responsibleName,
-                                          employeeNumber: row.employeeNumber,
                                           overdueLabel: row.overdueLabel ?? 'Vencido',
                                         });
                                         setFollowUpNote(followUps[row.asset.id]?.action ?? '');
@@ -2346,10 +2354,6 @@ export const Supervision: React.FC = () => {
               <div className="rounded-lg bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 p-3.5 text-xs space-y-1">
                 <p className="font-semibold text-slate-900 dark:text-white">
                   Turno omitido: <span className="text-rose-600 dark:text-rose-400">{activeAlertAsset.shift}</span>
-                </p>
-                <p className="text-slate-600 dark:text-slate-400">
-                  Responsable asignado: <strong>{activeAlertAsset.responsibleName}</strong> (#
-                  {activeAlertAsset.employeeNumber})
                 </p>
                 <p className="text-rose-700 dark:text-rose-300 font-medium">
                   {activeAlertAsset.overdueLabel}

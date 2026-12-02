@@ -20,7 +20,6 @@ import {
 import { useGemba } from '../context/GembaContext';
 import { useTheme } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
-import { ShiftHandoverModal } from './ShiftHandoverModal';
 
 function getPageTitle(pathname: string): { section: string; detail: string } {
   if (pathname === '/') return { section: 'Panel Operativo', detail: 'Resumen de planta' };
@@ -586,9 +585,6 @@ export const Layout: React.FC = () => {
           ))}
         </div>
       </nav>
-
-      {/* Automatic Shift Handover Alarm Modal (Supervisors / Leaders only) */}
-      <ShiftHandoverModal />
     </div>
   );
 };

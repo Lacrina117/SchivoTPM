@@ -8,6 +8,15 @@ import type {
   TpmTemplate,
 } from '../types/database';
 import { PLANT_INCIDENT_CATEGORIES, formatTemplateRevision } from '../types/database';
+import {
+  buildUtf8CsvContent,
+  formatAuditChangePair,
+  formatReportText,
+  translateActionType,
+  translateEntityType,
+  translateRole,
+  translateSeverityValue,
+} from './reportFormatter';
 
 const AVG_CLOUD_EVIDENCE_KB = 92; // Compressed JPEG (<=800px, q=0.70) averages ~92 KB
 
@@ -69,14 +78,6 @@ export interface MonthlyArchiveSummary {
   protectedOpenTicketPhotosCount: number;
   alreadyArchivedRecordsCount: number;
   estimatedEligibleBytes: number;
-}
-
-function escapeCsvCell(value: string | number | boolean | undefined | null): string {
-  const str = String(value ?? '');
-  if (/[",\r\n]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
 }
 
 function triggerDownload(blob: Blob, filename: string): void {
@@ -390,248 +391,214 @@ export function computeMonthlyArchiveSummary(params: {
 function buildAuditsCsv(runs: AuditRun[]): string {
   const headers = [
     'Folio',
-    'Codigo_Documento',
-    'Revision',
-    'Codigo_Maquina',
-    'Maquina',
-    'Area',
+    'Código Documento',
+    'Revisión',
+    'Código Máquina',
+    'Máquina',
+    'Área',
     'Departamento',
     'Plantilla',
-    'Categoria',
+    'Categoría',
     'Operador',
-    'Numero_Empleado',
+    'Número Empleado',
     'Turno',
-    'Fecha_ISO',
+    'Fecha ISO',
     'Completado',
-    'Duracion_Seg',
-    'Cumplimiento_%',
+    'Duración (Seg)',
+    'Cumplimiento (%)',
     'Cumple',
-    'No_Cumple',
-    'NA',
-    'Evidencia_Archivada',
-    'Referencia_Archivo',
+    'No Cumple',
+    'N/A',
+    'Evidencia Archivada',
+    'Referencia Archivo',
     'Activo',
   ];
-  const lines = [
-    headers.join(','),
-    ...runs.map((r) =>
-      [
-        r.id,
-        r.documentCode ?? 'FOR-TPM-01',
-        formatTemplateRevision(r.templateVersion),
-        r.assetCode,
-        r.assetName,
-        r.area,
-        r.department ?? 'Maquinado',
-        r.templateName,
-        r.category,
-        r.operatorName,
-        r.operatorEmployeeNumber ?? '',
-        r.shift,
-        r.createdAtIso ?? '',
-        r.completedAt,
-        r.durationSeconds,
-        r.score,
-        r.cumpleCount,
-        r.noCumpleCount,
-        r.naCount,
-        r.evidenceArchived ? 'Si' : 'No',
-        r.archiveReference ?? '',
-        r.isActive !== false ? 'Si' : 'No',
-      ]
-        .map(escapeCsvCell)
-        .join(',')
-    ),
-  ];
-  return '\uFEFF' + lines.join('\r\n');
+  const rows = runs.map((r) => [
+    r.id,
+    r.documentCode ?? 'FOR-TPM-01',
+    formatTemplateRevision(r.templateVersion),
+    r.assetCode,
+    r.assetName,
+    r.area,
+    r.department ?? 'Maquinado',
+    r.templateName,
+    r.category,
+    r.operatorName,
+    r.operatorEmployeeNumber ?? '',
+    r.shift,
+    r.createdAtIso ?? '',
+    r.completedAt,
+    r.durationSeconds,
+    r.score,
+    r.cumpleCount,
+    r.noCumpleCount,
+    r.naCount,
+    r.evidenceArchived ? 'Sí' : 'No',
+    r.archiveReference ?? '',
+    r.isActive !== false ? 'Sí' : 'No',
+  ]);
+  return buildUtf8CsvContent(headers, rows);
 }
 
 function buildTicketsCsv(tickets: Finding[]): string {
   const headers = [
     'Folio',
-    'Audit_Run_ID',
-    'Codigo_Maquina',
-    'Maquina',
-    'Area',
+    'Código Máquina',
+    'Máquina',
+    'Área',
     'Departamento',
-    'Categoria',
-    'Punto_Evaluado',
-    'Descripcion_Falla',
+    'Categoría',
+    'Punto Evaluado',
+    'Descripción de Falla',
     'Severidad',
+    'Detuvo Máquina',
     'Estatus',
-    'Causa_Raiz',
-    'Reportado_Por',
-    'Asignado_A',
-    'Fecha_Reporte_ISO',
-    'Fecha_Cierre_ISO',
-    'Resuelto_Por',
-    'Tiempo_Respuesta_Min',
-    'Evidencia_Archivada',
-    'Referencia_Archivo',
+    'Causa Raíz',
+    'Reportado Por',
+    'Asignado A',
+    'Fecha Reporte',
+    'Fecha Cierre',
+    'Resuelto Por',
+    'Tiempo Respuesta (Min)',
+    'Evidencia Archivada',
+    'Referencia Archivo',
     'Activo',
   ];
-  const lines = [
-    headers.join(','),
-    ...tickets.map((t) =>
-      [
-        t.id,
-        t.auditRunId ?? '',
-        t.assetCode,
-        t.assetName,
-        t.area,
-        t.department ?? 'Maquinado',
-        t.category,
-        t.itemTitle,
-        t.description,
-        t.severity,
-        t.status,
-        t.rootCause ?? '',
-        t.reportedBy,
-        t.assignedTo ?? '',
-        t.createdAtIso ?? t.createdAt,
-        t.resolvedAtIso ?? t.resolvedAt ?? '',
-        t.resolvedBy ?? '',
-        t.responseMinutes ?? '',
-        t.evidenceArchived ? 'Si' : 'No',
-        t.archiveReference ?? '',
-        t.isActive !== false ? 'Si' : 'No',
-      ]
-        .map(escapeCsvCell)
-        .join(',')
-    ),
-  ];
-  return '\uFEFF' + lines.join('\r\n');
+  const rows = tickets.map((t) => [
+    t.id,
+    t.assetCode,
+    t.assetName,
+    t.area,
+    t.department ?? 'Maquinado',
+    t.category,
+    formatReportText(t.itemTitle, ''),
+    formatReportText(t.description, ''),
+    translateSeverityValue(t.severity),
+    t.stoppedMachine || t.severity === 'Critica' ? 'Sí' : 'No',
+    t.status,
+    formatReportText(t.rootCause, ''),
+    t.reportedBy,
+    t.assignedTo ?? '',
+    t.createdAtIso ?? t.createdAt,
+    t.resolvedAtIso ?? t.resolvedAt ?? '',
+    t.resolvedBy ?? '',
+    t.responseMinutes ?? '',
+    t.evidenceArchived ? 'Sí' : 'No',
+    t.archiveReference ?? '',
+    t.isActive !== false ? 'Sí' : 'No',
+  ]);
+  return buildUtf8CsvContent(headers, rows);
 }
 
 function buildPlantIncidentsCsv(incidents: PlantIncident[]): string {
   const headers = [
     'Folio',
     'Tipo',
-    'Titulo',
+    'Título',
     'Severidad',
     'Estatus',
-    'Quimico_Estado',
-    'Quimico_Nombre',
-    'Impacto_Operativo',
+    'Estado Químico',
+    'Químico Específico',
+    'Impacto Operativo',
     'Departamento',
     'Turno',
-    'Reportado_Por',
-    'Fecha_Inicio_ISO',
-    'Fecha_Cierre_ISO',
-    'Resuelto_Por',
-    'Duracion_Min',
+    'Reportado Por',
+    'Fecha Inicio',
+    'Fecha Cierre',
+    'Resuelto Por',
+    'Duración (Min)',
     'Notas',
-    'Notas_Cierre',
-    'Evidencia_Archivada',
-    'Referencia_Archivo',
+    'Notas Cierre',
+    'Evidencia Archivada',
+    'Referencia Archivo',
   ];
-  const lines = [
-    headers.join(','),
-    ...incidents.map((inc) =>
-      [
-        inc.id,
-        PLANT_INCIDENT_CATEGORIES[inc.type]?.label ?? inc.type,
-        inc.title,
-        inc.severity,
-        inc.status,
-        inc.chemicalStatus ?? '',
-        inc.chemicalName ?? '',
-        inc.operationalImpact,
-        inc.department,
-        inc.shift,
-        inc.reportedBy,
-        inc.createdAtIso,
-        inc.resolvedAtIso ?? '',
-        inc.resolvedBy ?? '',
-        inc.durationMinutes ?? '',
-        inc.notes ?? '',
-        inc.resolutionNotes ?? '',
-        inc.evidenceArchived ? 'Si' : 'No',
-        inc.archiveReference ?? '',
-      ]
-        .map(escapeCsvCell)
-        .join(',')
-    ),
-  ];
-  return '\uFEFF' + lines.join('\r\n');
+  const rows = incidents.map((inc) => [
+    inc.id,
+    PLANT_INCIDENT_CATEGORIES[inc.type]?.label ?? inc.type,
+    formatReportText(inc.title, ''),
+    translateSeverityValue(inc.severity),
+    inc.status,
+    inc.chemicalStatus === 'agotado'
+      ? 'Agotado (Crítico)'
+      : inc.chemicalStatus === 'por_terminarse'
+        ? 'Por terminarse (Preventivo)'
+        : '',
+    inc.chemicalName ?? '',
+    formatReportText(inc.operationalImpact, ''),
+    inc.department,
+    inc.shift,
+    inc.reportedBy,
+    inc.createdAtIso,
+    inc.resolvedAtIso ?? '',
+    inc.resolvedBy ?? '',
+    inc.durationMinutes ?? '',
+    formatReportText(inc.notes, ''),
+    formatReportText(inc.resolutionNotes, ''),
+    inc.evidenceArchived ? 'Sí' : 'No',
+    inc.archiveReference ?? '',
+  ]);
+  return buildUtf8CsvContent(headers, rows);
 }
 
 function buildAuditLogsCsv(logs: AuditLogEntry[]): string {
   const headers = [
-    'ID_Log',
-    'Fecha_Hora_Servidor',
-    'Actor_ID',
-    'Actor_Nombre',
-    'Actor_Rol',
+    'Folio',
+    'Fecha y Hora Servidor',
+    'No. Empleado',
+    'Responsable',
+    'Rol',
     'Departamento',
-    'Accion',
+    'Acción',
     'Entidad',
-    'Entidad_ID',
-    'Motivo_del_Cambio',
-    'Valor_Anterior_JSON',
-    'Valor_Nuevo_JSON',
+    'Motivo del Cambio',
+    'Estado Anterior',
+    'Estado Nuevo',
   ];
-  const lines = [
-    headers.join(','),
-    ...logs.map((log) =>
-      [
-        log.id,
-        log.serverTimestamp,
-        log.actorId,
-        log.actorName,
-        log.actorRole,
-        log.department,
-        log.actionType,
-        log.entityType,
-        log.entityId,
-        log.reason,
-        log.oldValue ? JSON.stringify(log.oldValue) : '',
-        log.newValue ? JSON.stringify(log.newValue) : '',
-      ]
-        .map(escapeCsvCell)
-        .join(',')
-    ),
-  ];
-  return '\uFEFF' + lines.join('\r\n');
+  const rows = logs.map((log) => {
+    const { before, after } = formatAuditChangePair(log);
+    return [
+      log.id,
+      new Date(log.serverTimestamp).toLocaleString('es-MX'),
+      log.actorId,
+      log.actorName,
+      translateRole(log.actorRole),
+      log.department,
+      translateActionType(log.actionType),
+      translateEntityType(log.entityType),
+      formatReportText(log.reason, 'Sin motivo registrado'),
+      before,
+      after,
+    ];
+  });
+  return buildUtf8CsvContent(headers, rows);
 }
 
 function buildElectronicSignaturesCsv(sigs: ElectronicSignatureEntry[]): string {
   const headers = [
-    'ID_Firma',
-    'Fecha_Hora_Firma',
-    'Firmante_Num_Empleado',
-    'Firmante_Nombre',
-    'Firmante_Rol',
+    'Folio Firma',
+    'Fecha y Hora Firma',
+    'Firmante No. Empleado',
+    'Firmante Nombre',
+    'Firmante Rol',
     'Departamento',
-    'Significado_21CFR11',
+    'Significado (21 CFR Part 11)',
     'Entidad',
-    'Entidad_ID',
-    'Referencia_Archivo',
-    'Metodo_Verificacion',
-    'Hash_Integridad',
+    'Referencia Archivo',
+    'Método Verificación',
   ];
-  const lines = [
-    headers.join(','),
-    ...sigs.map((s) =>
-      [
-        s.id,
-        s.signedAt,
-        s.signerEmployeeNumber,
-        s.signerName,
-        s.signerRole,
-        s.department,
-        s.meaning,
-        s.entityType,
-        s.entityId,
-        s.archiveReference ?? '',
-        s.verificationMethod,
-        s.recordHash ?? '',
-      ]
-        .map(escapeCsvCell)
-        .join(',')
-    ),
-  ];
-  return '\uFEFF' + lines.join('\r\n');
+  const rows = sigs.map((s) => [
+    s.id,
+    new Date(s.signedAt).toLocaleString('es-MX'),
+    s.signerEmployeeNumber,
+    s.signerName,
+    translateRole(s.signerRole),
+    s.department,
+    formatReportText(s.meaning, ''),
+    translateEntityType(s.entityType),
+    s.archiveReference ?? '',
+    s.verificationMethod === 'offline_verifier' ? 'Verificación offline' : 'Contraseña verificada (bcrypt)',
+  ]);
+  return buildUtf8CsvContent(headers, rows);
 }
 
 async function fetchImageAsBlob(src: string, maxRetries = 2): Promise<Blob | null> {

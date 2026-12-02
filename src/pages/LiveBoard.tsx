@@ -21,6 +21,8 @@ import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import {
   DEPARTMENTS,
   PLANT_INCIDENT_CATEGORIES,
+  getAssetActiveFaultText,
+  isAssetStopped,
   type Asset,
   type Department,
   type Finding,
@@ -33,6 +35,7 @@ import {
 } from '../utils/shiftHandoverCheck';
 import {
   formatElapsedClock,
+  getElapsedMsSince,
   getIncidentElapsedSeconds,
 } from '../components/PlantIncidentLiveTimer';
 
@@ -90,6 +93,7 @@ interface MachineLiveCardModel {
   warningTicket?: Finding;
   missedPreviousShift: boolean;
   downtimeStartIso?: string;
+  activeFaultText?: string;
 }
 
 export const LiveBoard: React.FC = () => {
@@ -115,8 +119,6 @@ export const LiveBoard: React.FC = () => {
   );
   const [lastUpdatedAt, setLastUpdatedAt] = useState<Date>(() => new Date());
 
-  // Fallback timestamps for machines manually set to "Con Falla" without an open critical ticket timestamp
-  const manualFaultDetectedAtRef = useRef<Map<string, string>>(new Map());
   const refreshInFlightRef = useRef(false);
 
   // Determine department filter from URL (?area=maquinado or ?departamento=...) respecting supervisor scope
@@ -313,9 +315,8 @@ export const LiveBoard: React.FC = () => {
 
   // Build sorted high-contrast machine card models
   const machineCards = useMemo<MachineLiveCardModel[]>(() => {
-    const nowIso = now.toISOString();
-
     const cards = scopedAssets.map<MachineLiveCardModel>((asset) => {
+      const stopped = isAssetStopped(asset);
       const assetRunsCurrentShift = scopedAuditRuns.filter(
         (r) => r.assetId === asset.id && isRunInCurrentShift(r, now)
       );
@@ -326,43 +327,44 @@ export const LiveBoard: React.FC = () => {
         (f) => f.assetId === asset.id && f.status !== 'Resuelto' && (f.status as string) !== 'Cerrado'
       );
 
-      // Pick oldest open critical ticket so downtime reflects full uninterrupted stoppage duration
-      const criticalTickets = openTickets
-        .filter((f) => f.severity === 'Critica')
-        .sort((a, b) => Date.parse(a.createdAtIso ?? '') - Date.parse(b.createdAtIso ?? ''));
-      const criticalTicket = criticalTickets[0];
+      // Pick oldest open stopping/critical ticket so downtime reflects full uninterrupted stoppage duration
+      const stoppingTickets = openTickets
+        .filter((f) => Boolean(f.stoppedMachine) || f.severity === 'Critica')
+        .sort((a, b) => {
+          const ta = a.createdAtIso ? new Date(a.createdAtIso).getTime() : Number.MAX_SAFE_INTEGER;
+          const tb = b.createdAtIso ? new Date(b.createdAtIso).getTime() : Number.MAX_SAFE_INTEGER;
+          return ta - tb;
+        });
+      const criticalTicket = stoppingTickets[0];
 
       const warningTicket =
-        openTickets.find((f) => f.severity === 'Media') ??
-        openTickets.find((f) => f.severity === 'Leve');
+        openTickets.find((f) => !f.stoppedMachine && f.severity === 'Media') ??
+        openTickets.find((f) => !f.stoppedMachine && f.severity === 'Leve');
 
+      const isCriticalStopped = stopped || Boolean(criticalTicket);
+      // Stopped machines are strictly EXEMPT from TPM and never marked as missed
       const missedPreviousShift =
-        !hasTpmThisShift && handoverOmittedAssetIds.has(asset.id);
+        !isCriticalStopped && !hasTpmThisShift && handoverOmittedAssetIds.has(asset.id);
 
       let visualState: CardVisualState = 'operational';
-      if (asset.status === 'Con Falla' || Boolean(criticalTicket)) {
+      if (isCriticalStopped) {
         visualState = 'critical';
       } else if (asset.status === 'Advertencia' || Boolean(warningTicket) || missedPreviousShift) {
         visualState = 'warning';
       }
 
-      let downtimeStartIso: string | undefined;
-      if (visualState === 'critical') {
-        if (criticalTicket?.createdAtIso) {
-          downtimeStartIso = criticalTicket.createdAtIso;
-          manualFaultDetectedAtRef.current.delete(asset.id);
-        } else {
-          const existingStart = manualFaultDetectedAtRef.current.get(asset.id);
-          if (existingStart) {
-            downtimeStartIso = existingStart;
-          } else {
-            manualFaultDetectedAtRef.current.set(asset.id, nowIso);
-            downtimeStartIso = nowIso;
-          }
-        }
-      } else {
-        manualFaultDetectedAtRef.current.delete(asset.id);
-      }
+      // ALWAYS anchor downtime strictly to the persisted DB timestamp (downtime_started_at || ticket.created_at)
+      // NEVER use an in-memory counter or mount-time fallback that resets to 0 on reload.
+      const downtimeStartIso = isCriticalStopped
+        ? asset.downtimeStartedAt ||
+          criticalTicket?.createdAtIso ||
+          openTickets[0]?.createdAtIso ||
+          undefined
+        : undefined;
+
+      const activeFaultText = isCriticalStopped
+        ? getAssetActiveFaultText(asset, openTickets)
+        : undefined;
 
       let latestShiftRunTime: string | undefined;
       if (latestShiftRun?.createdAtIso) {
@@ -386,6 +388,7 @@ export const LiveBoard: React.FC = () => {
         warningTicket,
         missedPreviousShift,
         downtimeStartIso,
+        activeFaultText,
       };
     });
 
@@ -402,10 +405,11 @@ export const LiveBoard: React.FC = () => {
     });
   }, [scopedAssets, scopedAuditRuns, scopedFindings, handoverOmittedAssetIds, now]);
 
-  // Shift KPI Metrics
+  // Shift KPI Metrics — stopped machines are excluded from TPM compliance denominator (exempt from TPM)
   const shiftInfo = useMemo(() => getCurrentShiftBounds(now), [now]);
-  const totalMachines = machineCards.length;
-  const tpmCoveredCount = machineCards.filter((c) => c.hasTpmThisShift).length;
+  const evaluableMachines = machineCards.filter((c) => c.visualState !== 'critical');
+  const totalMachines = evaluableMachines.length;
+  const tpmCoveredCount = evaluableMachines.filter((c) => c.hasTpmThisShift).length;
   const shiftCompliancePct =
     totalMachines > 0 ? Math.round((tpmCoveredCount / totalMachines) * 100) : 0;
 
@@ -668,15 +672,18 @@ export const LiveBoard: React.FC = () => {
                 const { asset, visualState } = card;
 
                 if (visualState === 'critical') {
-                  const downtimeSecs = card.downtimeStartIso
-                    ? getIncidentElapsedSeconds(card.downtimeStartIso, now.getTime())
-                    : 0;
+                  const elapsedMs = getElapsedMsSince(
+                    card.downtimeStartIso,
+                    now.getTime()
+                  );
+                  const downtimeSecs = Math.floor(elapsedMs / 1000);
                   const faultHeadline =
                     card.criticalTicket?.itemTitle ||
-                    'Falla Crítica / Máquina en Paro';
+                    'Detenida por falla';
                   const faultDetail =
+                    card.activeFaultText ||
                     card.criticalTicket?.description ||
-                    'Equipo reportado con falla crítica. Requiere atención inmediata de mantenimiento.';
+                    'Equipo fuera de servicio. Requiere atención de Mantenimiento.';
 
                   return (
                     <article
@@ -684,13 +691,13 @@ export const LiveBoard: React.FC = () => {
                       className="rounded-2xl bg-gradient-to-b from-rose-950/90 via-[#230B14] to-[#16080E] border-2 live-card-critical-pulse p-5 flex flex-col justify-between gap-4 min-h-[250px]"
                     >
                       <div className="space-y-3">
-                        <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
                           <span className="font-mono text-sm font-bold text-rose-300 tracking-wide">
                             {asset.code}
                           </span>
                           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-600 text-white text-xs font-black uppercase tracking-wider shadow-sm">
                             <OctagonAlert className="w-3.5 h-3.5" />
-                            Con Falla
+                            Detenida · Paro
                           </span>
                         </div>
 
@@ -703,30 +710,28 @@ export const LiveBoard: React.FC = () => {
                             {activeDeptFilter === 'Toda la Planta' && asset.department
                               ? ` · ${asset.department}`
                               : ''}
+                            {' · Exenta de TPM'}
                           </p>
                         </div>
 
                         <div className="rounded-xl bg-black/40 border border-rose-500/35 p-3 space-y-1">
                           <p className="text-xs font-extrabold uppercase tracking-wider text-rose-300">
-                            Problema Reportado
-                          </p>
-                          <p className="text-sm sm:text-base font-bold text-white leading-snug line-clamp-2">
                             {faultHeadline}
                           </p>
-                          <p className="text-xs text-rose-100/80 line-clamp-2">
+                          <p className="text-sm font-bold text-white leading-snug line-clamp-3">
                             {faultDetail}
                           </p>
                         </div>
                       </div>
 
-                      {/* Large Live Downtime Chronometer */}
+                      {/* Large Live Downtime Chronometer (persisted DB timestamp) */}
                       <div className="rounded-xl bg-rose-950/90 border border-rose-500/50 px-4 py-3 flex items-center justify-between gap-2">
                         <div>
                           <p className="text-[10.5px] font-bold uppercase tracking-widest text-rose-300">
                             Tiempo Muerto
                           </p>
                           <p className="font-mono text-3xl font-black tabular-nums text-white leading-none mt-1">
-                            {formatElapsedClock(downtimeSecs)}
+                            {card.downtimeStartIso ? formatElapsedClock(downtimeSecs) : '--:--:--'}
                           </p>
                         </div>
                         <Clock className="w-7 h-7 text-rose-400 shrink-0 animate-pulse" />
