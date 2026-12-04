@@ -1,3 +1,9 @@
+import {
+  isSafeRasterImageDataUrl,
+  validateImageBlobForUpload,
+  validateImageFile,
+} from './fileValidator';
+
 export interface CompressedImageResult {
   dataUrl: string;
   sizeKB: number;
@@ -56,6 +62,11 @@ export async function compressImageFile(
   maxWidth = DEFAULT_MAX_WIDTH,
   quality = DEFAULT_QUALITY
 ): Promise<CompressedImageResult> {
+  const validation = await validateImageFile(file);
+  if (!validation.ok) {
+    throw new Error(validation.error ?? 'Archivo de imagen inválido.');
+  }
+
   const originalSizeKB = Math.max(1, Math.round(file.size / 1024));
   const objectUrl = URL.createObjectURL(file);
 
@@ -79,6 +90,10 @@ export async function compressImageDataUrl(
       throw new Error(`No se pudo descargar la imagen (${response.status}).`);
     }
     const blob = await response.blob();
+    const validation = await validateImageBlobForUpload(blob);
+    if (!validation.ok) {
+      throw new Error(validation.error ?? 'La imagen remota no es un formato raster válido.');
+    }
     const originalSizeKB = Math.max(1, Math.round(blob.size / 1024));
     const objectUrl = URL.createObjectURL(blob);
     try {
@@ -87,6 +102,10 @@ export async function compressImageDataUrl(
     } finally {
       URL.revokeObjectURL(objectUrl);
     }
+  }
+
+  if (!isSafeRasterImageDataUrl(sourceDataUrl)) {
+    throw new Error('Formato de imagen no permitido. Solo se aceptan imágenes JPG, PNG o WebP.');
   }
 
   const originalSizeKB = estimateDataUrlSizeKB(sourceDataUrl);

@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, RefreshCw, ShieldCheck } from 'lucide-react';
+import { safeLogger } from '../utils/safeLogger';
 
 interface AppErrorBoundaryState {
   hasError: boolean;
@@ -35,7 +36,7 @@ export class AppErrorBoundary extends React.Component<
   }
 
   componentDidCatch(error: unknown, info: React.ErrorInfo): void {
-    console.error('[Schivo 360 ErrorBoundary]', error, info.componentStack);
+    safeLogger.error('[Schivo 360 ErrorBoundary]', error, info.componentStack);
   }
 
   handleReload = (): void => {
@@ -80,7 +81,7 @@ export class AppErrorBoundary extends React.Component<
             offline. Recarga la aplicación para continuar operando normalmente.
           </p>
 
-          {this.state.errorMessage && (
+          {import.meta.env.DEV && this.state.errorMessage && (
             <div className="rounded-xl border border-slate-700 bg-slate-900/70 px-3.5 py-2.5 text-xs font-mono text-slate-300 break-words">
               Detalle técnico: {this.state.errorMessage}
             </div>

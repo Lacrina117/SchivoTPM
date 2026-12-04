@@ -33,9 +33,15 @@ import {
   isAssetStopped,
   tpmTemplateToAuditTemplate,
 } from '../types/database';
-import { INITIAL_USER_PROFILES, PLANT_OFFICIAL_NAME } from '../data/mockUsers';
+import { PLANT_OFFICIAL_NAME } from '../data/mockUsers';
 import { ensureDatabaseSeeded, offlineDb } from './offlineDb';
 import { getShiftHoursLabel } from '../utils/shiftHandoverCheck';
+import {
+  isSafeRasterImageDataUrl,
+  validateImageBlobForUpload,
+} from '../utils/fileValidator';
+import { safeLogger } from '../utils/safeLogger';
+import { formatZodError, loginCredentialsSchema } from '../utils/validationSchemas';
 
 const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() ?? '';
 const supabaseAnonKey =
@@ -47,14 +53,73 @@ export const isSupabaseConfigured = Boolean(
   supabaseUrl && supabaseAnonKey && supabaseUrl.startsWith('http')
 );
 
+const AUTH_STORAGE_KEY_REF = 'schivo_tpm_auth_user_v1';
+
+function readInitialSessionToken(): string | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const raw = window.localStorage.getItem(AUTH_STORAGE_KEY_REF);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { sessionToken?: unknown };
+    if (typeof parsed?.sessionToken === 'string' && parsed.sessionToken.trim().length >= 32) {
+      return parsed.sessionToken.trim();
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return null;
+}
+
+let activeSessionToken: string | null = readInitialSessionToken();
+
+export function setActiveSessionToken(token: string | null | undefined): void {
+  const clean = typeof token === 'string' ? token.trim() : '';
+  activeSessionToken = clean.length >= 32 ? clean : null;
+}
+
+export function getActiveSessionToken(): string | null {
+  return activeSessionToken;
+}
+
+const sessionAwareFetch: typeof fetch = (input, init) => {
+  const token = activeSessionToken;
+  if (!token) {
+    return fetch(input, init);
+  }
+  const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+  if (!headers.has('x-schivo-session')) {
+    headers.set('x-schivo-session', token);
+  }
+  return fetch(input, { ...init, headers });
+};
+
 export const supabase: SupabaseClient | null = isSupabaseConfigured
   ? createClient(supabaseUrl, supabaseAnonKey, {
       auth: {
         persistSession: true,
         autoRefreshToken: true,
       },
+      global: {
+        fetch: sessionAwareFetch,
+      },
     })
   : null;
+
+/**
+ * Emits a zero-data realtime refresh signal to `/tablero-en-vivo` monitors.
+ * No operational data is transmitted over broadcast; subscribers re-fetch via RLS-protected REST.
+ */
+export function notifyLiveBoardRefresh(): void {
+  if (!supabase || !activeSessionToken) return;
+  try {
+    const channel = supabase.channel('schivo-live-board-broadcast');
+    void channel.httpSend('sync', { ts: Date.now() }).catch(() => {
+      // Best-effort notification; LiveBoard also runs a 30s authenticated polling loop
+    });
+  } catch {
+    // Ignore broadcast failures
+  }
+}
 
 function normalizeDepartment(raw: unknown): Department {
   if (typeof raw === 'string' && (DEPARTMENTS as string[]).includes(raw)) {
@@ -122,31 +187,51 @@ export async function uploadEvidencePhoto(
   folderPath: string
 ): Promise<string | undefined> {
   if (!dataUrl) return undefined;
-  if (!supabase || !dataUrl.startsWith('data:')) {
+  if (!dataUrl.startsWith('data:')) {
+    return dataUrl;
+  }
+
+  // Zero Trust: Strictly block SVG/HTML/JS or non-raster data URLs before touching Storage
+  if (!isSafeRasterImageDataUrl(dataUrl)) {
+    safeLogger.warn('[Schivo 360 Security] Blocked non-raster image data URL before upload');
+    return undefined;
+  }
+
+  if (!supabase) {
     return dataUrl;
   }
 
   try {
-    const { blob, ext } = await dataUrlToBlob(dataUrl);
-    const fileName = `${folderPath}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+    const { blob } = await dataUrlToBlob(dataUrl);
+    const validation = await validateImageBlobForUpload(blob);
+    if (!validation.ok || !validation.detectedMime || !validation.ext) {
+      safeLogger.warn('[Schivo 360 Security] Blocked upload with invalid magic bytes', validation.error);
+      return undefined;
+    }
+
+    const safeFolder = folderPath
+      .replace(/\.\./g, '')
+      .replace(/^\/+|\/+$/g, '')
+      .replace(/[^a-zA-Z0-9/_-]/g, '_');
+    const fileName = `${safeFolder}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${validation.ext}`;
 
     const { error } = await supabase.storage
       .from(EVIDENCE_BUCKET)
       .upload(fileName, blob, {
-        contentType: blob.type || 'image/jpeg',
+        contentType: validation.detectedMime,
         cacheControl: '3600',
         upsert: true,
       });
 
     if (error) {
-      console.warn('[Schivo 360 Storage fallback]', error.message);
+      safeLogger.warn('[Schivo 360 Storage fallback]', error.message);
       return dataUrl;
     }
 
     const { data } = supabase.storage.from(EVIDENCE_BUCKET).getPublicUrl(fileName);
     return data?.publicUrl || dataUrl;
   } catch (err) {
-    console.warn('[Schivo 360 Storage fallback]', err);
+    safeLogger.warn('[Schivo 360 Storage fallback]', err);
     return dataUrl;
   }
 }
@@ -291,7 +376,7 @@ export const supabaseService = {
       }
 
       if (error) {
-        console.warn('[Schivo 360 audit_runs sync error]', error.message);
+        safeLogger.warn('[Schivo 360 audit_runs sync error]', error.message);
         return {
           run: { ...run, answers: uploadedAnswers, synced: false },
           result: { mode: 'supabase', ok: false, error: error.message },
@@ -385,7 +470,7 @@ export const supabaseService = {
       }
 
       if (error) {
-        console.warn('[Schivo 360 tickets sync error]', error.message);
+        safeLogger.warn('[Schivo 360 tickets sync error]', error.message);
         return {
           ticket: { ...ticket, photoDataUrl: beforeUrl, afterPhotoDataUrl: afterUrl, synced: false },
           result: { mode: 'supabase', ok: false, error: error.message },
@@ -473,7 +558,7 @@ export const supabaseService = {
       }
 
       if (error) {
-        console.warn('[Schivo 360 plant_incidents sync error]', error.message);
+        safeLogger.warn('[Schivo 360 plant_incidents sync error]', error.message);
         return {
           incident: { ...incident, photoDataUrl: uploadedPhotoUrl, synced: false },
           result: { mode: 'supabase', ok: false, error: error.message },
@@ -667,7 +752,7 @@ export const supabaseService = {
           .eq('template_id', enrichedTemplate.id);
 
         if (delErr) {
-          console.warn('[Schivo 360 tpm_template_items delete]', delErr.message);
+          safeLogger.warn('[Schivo 360 tpm_template_items delete]', delErr.message);
         }
 
         if (uploadedItems.length > 0) {
@@ -917,12 +1002,12 @@ export const supabaseService = {
 
   /**
    * Verifies the signer's password against bcrypt on Supabase (21 CFR Part 11).
-   * Uses `verify_electronic_signature` RPC and falls back to `authenticate_employee` (also bcrypt)
-   * if the dedicated RPC hasn't been executed yet, or local offline verifier if disconnected.
+   * Zero Trust: bound strictly to the authenticated server session token (`x-schivo-session`).
    */
   async verifyElectronicSignature(
     employeeNumber: string,
-    password: string
+    password: string,
+    sessionToken?: string
   ): Promise<{
     ok: boolean;
     method: 'bcrypt_password' | 'offline_verifier';
@@ -939,113 +1024,57 @@ export const supabaseService = {
       };
     }
 
-    if (supabase && typeof navigator !== 'undefined' && navigator.onLine) {
-      try {
-        const { data, error } = await supabase.rpc('verify_electronic_signature', {
-          p_employee_number: cleanEmp,
-          p_password: cleanPwd,
-        });
+    if (!supabase) {
+      return {
+        ok: false,
+        method: 'bcrypt_password',
+        error: 'La firma electrónica 21 CFR Part 11 requiere verificación en servidor Supabase.',
+      };
+    }
 
-        if (!error && data) {
-          const payload = data as { ok?: boolean; verified_at?: string; error?: string };
-          if (payload.ok) {
-            return {
-              ok: true,
-              method: 'bcrypt_password',
-              verifiedAt: payload.verified_at ?? new Date().toISOString(),
-            };
-          }
-          return {
-            ok: false,
-            method: 'bcrypt_password',
-            error: payload.error ?? 'Contraseña incorrecta. Firma electrónica rechazada.',
-          };
-        }
-
-        if (error && /function|signature|does not exist|schema cache/i.test(error.message)) {
-          const authRes = await supabase.rpc('authenticate_employee', {
-            p_employee_number: cleanEmp,
-            p_password: cleanPwd,
-          });
-          if (!authRes.error && authRes.data) {
-            const payload = authRes.data as { ok?: boolean; session_token?: string; error_code?: string };
-            if (payload.ok) {
-              if (payload.session_token) {
-                void supabase.rpc('logout_employee_session', {
-                  p_session_token: payload.session_token,
-                });
-              }
-              return {
-                ok: true,
-                method: 'bcrypt_password',
-                verifiedAt: new Date().toISOString(),
-              };
-            }
-            return {
-              ok: false,
-              method: 'bcrypt_password',
-              error: 'Contraseña incorrecta. Firma electrónica rechazada.',
-            };
-          }
-        }
-      } catch (err) {
-        console.warn('[Schivo 360 verifyElectronicSignature fallback]', err);
-      }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return {
+        ok: false,
+        method: 'bcrypt_password',
+        error: 'Se requiere conexión a internet para validar la firma electrónica en servidor.',
+      };
     }
 
     try {
-      await ensureDatabaseSeeded();
-      const localProfile = await offlineDb.profiles.get(cleanEmp);
-      if (localProfile) {
-        if (localProfile.active === false || localProfile.isActive === false) {
-          return {
-            ok: false,
-            method: 'offline_verifier',
-            error: 'La cuenta se encuentra desactivada. Firma electrónica rechazada.',
-          };
-        }
-        if (localProfile.offlineVerifier) {
-          const expected = await computeOfflineVerifier(cleanEmp, cleanPwd);
-          if (expected === localProfile.offlineVerifier) {
-            return {
-              ok: true,
-              method: 'offline_verifier',
-              verifiedAt: new Date().toISOString(),
-            };
-          }
-          return {
-            ok: false,
-            method: 'offline_verifier',
-            error: 'Contraseña incorrecta. Firma electrónica rechazada.',
-          };
-        }
-        // Plaintext local demo password allowed ONLY when Supabase is NOT configured
-        if (!supabase && localProfile.password && localProfile.password === cleanPwd) {
+      const effectiveToken = sessionToken ?? activeSessionToken ?? null;
+      const { data, error } = await supabase.rpc('verify_electronic_signature', {
+        p_employee_number: cleanEmp,
+        p_password: cleanPwd,
+        p_session_token: effectiveToken,
+      });
+
+      if (!error && data) {
+        const payload = data as { ok?: boolean; verified_at?: string; error?: string };
+        if (payload.ok) {
           return {
             ok: true,
-            method: 'offline_verifier',
-            verifiedAt: new Date().toISOString(),
+            method: 'bcrypt_password',
+            verifiedAt: payload.verified_at ?? new Date().toISOString(),
           };
         }
+        return {
+          ok: false,
+          method: 'bcrypt_password',
+          error: payload.error ?? 'Credenciales inválidas. Firma electrónica rechazada.',
+        };
       }
-      if (!supabase) {
-        const fallbackUser = INITIAL_USER_PROFILES.find((u) => u.employeeNumber === cleanEmp);
-        if (fallbackUser && fallbackUser.password === cleanPwd) {
-          return {
-            ok: true,
-            method: 'offline_verifier',
-            verifiedAt: new Date().toISOString(),
-          };
-        }
+
+      if (error) {
+        safeLogger.warn('[Schivo 360 verifyElectronicSignature error]', error.message);
       }
-    } catch {
-      // Fall through to error
+    } catch (err) {
+      safeLogger.warn('[Schivo 360 verifyElectronicSignature error]', err);
     }
 
     return {
       ok: false,
       method: 'bcrypt_password',
-      error: 'No se pudo verificar la contraseña. Revisa tu conexión o credenciales.',
+      error: 'No se pudo verificar la firma electrónica en servidor. Revisa tu conexión o sesión.',
     };
   },
 
@@ -1089,7 +1118,7 @@ export const supabaseService = {
         if (error) {
           failedCount += batch.length;
           lastError = error.message;
-          console.warn('[Schivo 360 Storage purge batch error]', error.message);
+          safeLogger.warn('[Schivo 360 Storage purge batch error]', error.message);
         } else {
           removedCount += batch.length;
         }
@@ -1232,10 +1261,44 @@ export const supabaseService = {
     }
   },
 
-  async logoutSession(sessionToken?: string): Promise<void> {
-    if (!supabase || !sessionToken) return;
+  async validateSession(
+    sessionToken?: string
+  ): Promise<{ ok: boolean; profile?: UserProfileRecord; networkError?: boolean }> {
+    if (!supabase) return { ok: true };
+    const token = sessionToken?.trim() || activeSessionToken;
+    if (!token || token.length < 32) {
+      return { ok: false };
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return { ok: true, networkError: true };
+    }
     try {
-      await supabase.rpc('logout_employee_session', { p_session_token: sessionToken });
+      const { data, error } = await supabase.rpc('validate_employee_session', {
+        p_session_token: token,
+      });
+      if (error) {
+        // Network/5xx errors should not forcibly kick out an offline shop-floor operator mid-shift
+        if (/fetch|network|timeout|Failed to fetch/i.test(error.message)) {
+          return { ok: true, networkError: true };
+        }
+        return { ok: false };
+      }
+      const payload = data as { ok?: boolean; profile?: Record<string, unknown> } | null;
+      if (payload?.ok && payload.profile) {
+        return { ok: true, profile: mapProfileRow(payload.profile) };
+      }
+      return { ok: false };
+    } catch {
+      return { ok: true, networkError: true };
+    }
+  },
+
+  async logoutSession(sessionToken?: string): Promise<void> {
+    const token = sessionToken?.trim() || activeSessionToken;
+    setActiveSessionToken(null);
+    if (!supabase || !token) return;
+    try {
+      await supabase.rpc('logout_employee_session', { p_session_token: token });
     } catch {
       // Best-effort revocation
     }
@@ -1323,7 +1386,7 @@ export const supabaseService = {
         error = retry.error;
       }
       if (error) {
-        console.warn('[Schivo 360 deleteProfileRemote]', error.message);
+        safeLogger.warn('[Schivo 360 deleteProfileRemote]', error.message);
         return { mode: 'supabase', ok: false, error: error.message };
       }
       const payload = data as { ok?: boolean; error?: string } | null;
@@ -1332,7 +1395,7 @@ export const supabaseService = {
       }
       return { mode: 'supabase', ok: true };
     } catch (err) {
-      console.warn('[Schivo 360 deleteProfileRemote]', err);
+      safeLogger.warn('[Schivo 360 deleteProfileRemote]', err);
       return {
         mode: 'supabase',
         ok: false,
@@ -1354,7 +1417,7 @@ export const supabaseService = {
     auditLogs?: AuditLogEntry[];
     electronicSignatures?: ElectronicSignatureEntry[];
   }> {
-    if (!supabase) return { pulled: false };
+    if (!supabase || !activeSessionToken) return { pulled: false };
     try {
       const [
         profRes,
@@ -1369,7 +1432,7 @@ export const supabaseService = {
         logsRes,
         esigRes,
       ] = await Promise.all([
-        supabase.rpc('list_profiles_public'),
+        supabase.rpc('list_profiles_public', { p_session_token: activeSessionToken }),
         supabase.from('assets').select('*').order('code'),
         supabase.from('templates').select('*'),
         supabase.from('tpm_templates').select('*').order('name'),
@@ -1757,15 +1820,17 @@ export const supabaseService = {
         electronicSignatures,
       };
     } catch (err) {
-      console.warn('[Schivo 360 pullCloudSnapshot fallback]', err);
+      safeLogger.warn('[Schivo 360 pullCloudSnapshot fallback]', err);
       return { pulled: false };
     }
   },
 
   /**
-   * Authenticates an employee server-side via Supabase `authenticate_employee` RPC (pgcrypto bcrypt).
-   * Passwords NEVER travel back to the client or persist in plaintext in IndexedDB.
-   * When completely offline, falls back to a salted SHA-256 `offlineVerifier` cached on successful login.
+   * Zero Trust server-side authentication via Supabase `authenticate_employee` RPC (pgcrypto bcrypt).
+   * - Validates inputs with Zod before touching network.
+   * - Enforces server-side rate limiting & 5-attempt brute-force lockout.
+   * - Returns generic errors to eliminate user/role/department enumeration.
+   * - NEVER stores passwords, password hashes, or offline verifiers in Dexie.js or localStorage.
    */
   async authenticateEmployee(params: {
     employeeNumber: string;
@@ -1773,169 +1838,99 @@ export const supabaseService = {
     expectedRoleGroup: 'maquinista' | 'supervisor';
     department: Department;
   }): Promise<{ user: AuthUser | null; error?: string; source: 'supabase' | 'local-fallback' }> {
-    const cleanEmp = params.employeeNumber.trim().replace(/^#/, '');
-    const cleanPwd = params.password.trim();
-
-    if (!cleanEmp) {
-      return { user: null, error: 'Ingresa tu número de empleado.', source: 'local-fallback' };
+    const parsed = loginCredentialsSchema.safeParse({
+      employeeNumber: params.employeeNumber,
+      password: params.password,
+      department: params.department,
+    });
+    if (!parsed.success) {
+      return {
+        user: null,
+        error: formatZodError(parsed.error),
+        source: 'local-fallback',
+      };
     }
-    if (!cleanPwd) {
-      return { user: null, error: 'La contraseña es obligatoria.', source: 'local-fallback' };
-    }
 
+    const { employeeNumber: cleanEmp, password: cleanPwd, department } = parsed.data;
     await ensureDatabaseSeeded();
 
-    let foundProfile: UserProfileRecord | null = null;
-    let sessionToken: string | undefined;
-    let source: 'supabase' | 'local-fallback' = 'local-fallback';
-    let remoteAuthoritativeLookup = false;
-    let serverPasswordVerified = false;
-
-    if (supabase) {
-      try {
-        const { data, error } = await supabase.rpc('authenticate_employee', {
-          p_employee_number: cleanEmp,
-          p_password: cleanPwd,
-        });
-
-        if (!error && data && typeof data === 'object') {
-          remoteAuthoritativeLookup = true;
-          source = 'supabase';
-          const res = data as {
-            ok?: boolean;
-            error_code?: string;
-            session_token?: string;
-            profile?: Record<string, unknown>;
-          };
-
-          if (res.ok && res.profile) {
-            foundProfile = mapProfileRow(res.profile);
-            sessionToken = typeof res.session_token === 'string' ? res.session_token : undefined;
-            serverPasswordVerified = true;
-            // Cache safe profile + salted SHA-256 verifier (NEVER plaintext password) for offline resilience
-            const offlineVerifier = await computeOfflineVerifier(cleanEmp, cleanPwd);
-            await offlineDb.profiles.put({ ...foundProfile, offlineVerifier });
-          } else if (res.error_code === 'invalid_password') {
-            return {
-              user: null,
-              error:
-                'Contraseña incorrecta. Verifica tus credenciales o solicita un restablecimiento a tu Líder.',
-              source,
-            };
-          } else if (res.error_code === 'inactive') {
-            // Soft-deactivate cached local profile (no physical delete) and reject login clearly
-            const cached = await offlineDb.profiles.get(cleanEmp);
-            if (cached) {
-              await offlineDb.profiles.put({
-                ...cached,
-                active: false,
-                isActive: false,
-              });
-            }
-            return {
-              user: null,
-              error: `La cuenta del empleado #${cleanEmp} se encuentra desactivada. Contacta a tu Líder o Gerencia.`,
-              source,
-            };
-          } else if (res.error_code === 'not_found') {
-            // Authoritatively absent in Supabase: remove any stale local copy
-            await offlineDb.profiles.delete(cleanEmp);
-          }
-        }
-      } catch (err) {
-        console.warn('[Schivo 360 Auth offline fallback]', err);
-      }
+    if (!supabase) {
+      return {
+        user: null,
+        error: 'El servidor de autenticación (Supabase) no está configurado en este entorno.',
+        source: 'local-fallback',
+      };
     }
 
-    // Offline fallback ONLY when Supabase is unavailable or not configured
-    if (!foundProfile && !remoteAuthoritativeLookup) {
-      const localFound = await offlineDb.profiles.get(cleanEmp);
-      if (localFound) {
-        foundProfile = localFound;
-      } else if (!supabase) {
-        const localCount = await offlineDb.profiles.count();
-        if (localCount === 0) {
-          foundProfile =
-            INITIAL_USER_PROFILES.find((p) => p.employeeNumber === cleanEmp) ?? null;
-        }
-      }
-    }
-
-    if (!foundProfile || foundProfile.active === false || foundProfile.isActive === false) {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
       return {
         user: null,
         error:
-          foundProfile && (foundProfile.active === false || foundProfile.isActive === false)
-            ? `La cuenta del empleado #${cleanEmp} se encuentra desactivada. Contacta a tu Líder o Gerencia.`
-            : params.expectedRoleGroup === 'maquinista'
-              ? `El operador #${cleanEmp} no está registrado. Solicita a tu Líder de Área que te dé de alta.`
-              : `No se encontró el Supervisor / Líder #${cleanEmp}. Verifica tu número de empleado.`,
-        source,
+          'Se requiere conexión a internet para iniciar sesión de forma segura. Las sesiones activas continúan operando offline.',
+        source: 'local-fallback',
       };
     }
 
-    const isSuperAdmin = foundProfile.role === 'super_admin';
-    const isElevated =
-      isSuperAdmin || foundProfile.role === 'supervisor' || foundProfile.role === 'admin';
+    try {
+      const { data, error } = await supabase.rpc('authenticate_employee', {
+        p_employee_number: cleanEmp,
+        p_password: cleanPwd,
+        p_expected_role_group: params.expectedRoleGroup,
+        p_department: department,
+      });
 
-    // 1. Validate password offline using salted SHA-256 verifier (or demo password only when Supabase is unconfigured)
-    if (!serverPasswordVerified) {
-      const candidateVerifier = await computeOfflineVerifier(cleanEmp, cleanPwd);
-      const matchesVerifier = Boolean(
-        foundProfile.offlineVerifier && foundProfile.offlineVerifier === candidateVerifier
-      );
-      const matchesLocalDev = Boolean(
-        !supabase && foundProfile.password && cleanPwd === foundProfile.password
-      );
-      if (!matchesVerifier && !matchesLocalDev) {
+      if (error || !data || typeof data !== 'object') {
+        safeLogger.warn('[Schivo 360 Auth error]', error?.message);
         return {
           user: null,
-          error: !foundProfile.offlineVerifier && supabase
-            ? 'Sin conexión a internet. Inicia sesión al menos una vez con conexión para habilitar acceso offline en este dispositivo.'
-            : 'Contraseña incorrecta. Verifica tus credenciales o solicita un restablecimiento a tu Líder.',
-          source,
+          error: 'No se pudo verificar el acceso en el servidor. Intenta nuevamente.',
+          source: 'supabase',
         };
       }
-    }
 
-    // 2. Validate role tab
-    if (params.expectedRoleGroup === 'supervisor' && !isElevated) {
+      const res = data as {
+        ok?: boolean;
+        error_code?: string;
+        error?: string;
+        session_token?: string;
+        profile?: Record<string, unknown>;
+      };
+
+      if (!res.ok || !res.profile || typeof res.session_token !== 'string') {
+        return {
+          user: null,
+          error: res.error || 'Credenciales inválidas o acceso no autorizado.',
+          source: 'supabase',
+        };
+      }
+
+      const foundProfile = mapProfileRow(res.profile);
+      const sessionToken = res.session_token;
+      setActiveSessionToken(sessionToken);
+
+      // Persist ONLY non-sensitive directory metadata in Dexie (ZERO passwords, ZERO hashes, ZERO tokens)
+      const { active: _act, ...safeUser } = foundProfile;
+      await offlineDb.profiles.put(foundProfile);
+
+      const isSuperAdmin = foundProfile.role === 'super_admin';
+      const userDept = foundProfile.department ?? 'Maquinado';
+
+      return {
+        user: {
+          ...safeUser,
+          department: userDept,
+          activeDepartment: isSuperAdmin ? department : userDept,
+          sessionToken,
+        },
+        source: 'supabase',
+      };
+    } catch (err) {
+      safeLogger.warn('[Schivo 360 Auth network error]', err);
       return {
         user: null,
-        error: `El empleado #${cleanEmp} (${foundProfile.name}) tiene rol Operador / Maquinista. Ingresa en la pestaña "Operador / Maquinista".`,
-        source,
+        error: 'Error de conexión al validar credenciales en servidor. Verifica la red Wi-Fi.',
+        source: 'supabase',
       };
     }
-
-    if (params.expectedRoleGroup === 'maquinista' && isElevated) {
-      return {
-        user: null,
-        error: isSuperAdmin
-          ? `El usuario #${cleanEmp} (${foundProfile.name}) es Admin Principal. Ingresa en la pestaña "Supervisor / Líder".`
-          : `El empleado #${cleanEmp} (${foundProfile.name}) es Supervisor / Líder. Ingresa en la pestaña "Supervisor / Líder".`,
-        source,
-      };
-    }
-
-    // 3. Validate department (Admin Principal has universal free access to any department)
-    const userDept = foundProfile.department ?? 'Maquinado';
-    if (!isSuperAdmin && userDept !== params.department) {
-      return {
-        user: null,
-        error: `El empleado #${cleanEmp} (${foundProfile.name}) pertenece al departamento de ${userDept}, no a ${params.department}. Selecciona tu departamento correcto.`,
-        source,
-      };
-    }
-
-    const { password: _pwd, offlineVerifier: _ver, active: _act, ...safeUser } = foundProfile;
-    return {
-      user: {
-        ...safeUser,
-        department: userDept,
-        activeDepartment: isSuperAdmin ? params.department : userDept,
-        ...(sessionToken ? { sessionToken } : {}),
-      },
-      source,
-    };
   },
 };

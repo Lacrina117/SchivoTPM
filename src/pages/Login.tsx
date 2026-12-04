@@ -276,6 +276,7 @@ export const Login: React.FC = () => {
                   type="text"
                   inputMode="numeric"
                   autoComplete="username"
+                  maxLength={32}
                   required
                   value={employeeNumber}
                   onChange={(e) => {
@@ -349,6 +350,7 @@ export const Login: React.FC = () => {
                     id="user-password-input"
                     type={showPassword ? 'text' : 'password'}
                     autoComplete="current-password"
+                    maxLength={128}
                     required
                     value={password}
                     onChange={(e) => {

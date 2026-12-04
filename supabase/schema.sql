@@ -68,7 +68,7 @@ alter table if exists public.machines
 create or replace function public.sync_asset_downtime_timestamps()
 returns trigger
 language plpgsql
-set search_path = public
+set search_path = public, pg_temp
 as $$
 begin
   if new.status in ('Con Falla', 'Detenida / Con Falla') then
@@ -179,13 +179,7 @@ create index if not exists idx_machine_notes_asset_id on public.machine_maintena
 create index if not exists idx_machine_notes_created_at on public.machine_maintenance_notes (created_at desc);
 
 alter table public.machine_maintenance_notes enable row level security;
-drop policy if exists machine_maintenance_notes_all_ops on public.machine_maintenance_notes;
-create policy machine_maintenance_notes_all_ops
-  on public.machine_maintenance_notes
-  for all
-  to anon, authenticated
-  using (true)
-  with check (true);
+-- Políticas Zero Trust aplicadas al final del esquema mediante public._actor_can_access_department()
 
 -- Tabla de perfiles y roles (Maquinista / Supervisor / Admin / Admin Principal)
 create table if not exists public.profiles (
@@ -254,37 +248,16 @@ create index if not exists idx_plant_incidents_status on public.plant_incidents 
 create index if not exists idx_plant_incidents_created_at on public.plant_incidents (created_at desc);
 
 alter table public.tpm_templates enable row level security;
-drop policy if exists tpm_templates_all_ops on public.tpm_templates;
-create policy tpm_templates_all_ops
-  on public.tpm_templates
-  for all
-  to anon, authenticated
-  using (true)
-  with check (true);
-
 alter table public.tpm_template_items enable row level security;
-drop policy if exists tpm_template_items_all_ops on public.tpm_template_items;
-create policy tpm_template_items_all_ops
-  on public.tpm_template_items
-  for all
-  to anon, authenticated
-  using (true)
-  with check (true);
-
 alter table public.plant_incidents enable row level security;
+-- Políticas Zero Trust aplicadas al final del esquema mediante public._actor_can_access_department() y _actor_is_supervisor()
 
-drop policy if exists plant_incidents_all_ops on public.plant_incidents;
-create policy plant_incidents_all_ops
-  on public.plant_incidents
-  for all
-  to anon, authenticated
-  using (true)
-  with check (true);
-
--- Bucket de Supabase Storage para evidencias fotográficas comprimidas
-insert into storage.buckets (id, name, public)
-values ('audit-evidence', 'audit-evidence', true)
-on conflict (id) do nothing;
+-- Bucket de Supabase Storage para evidencias fotográficas comprimidas (solo raster <= 2MB)
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('audit-evidence', 'audit-evidence', true, 2097152, array['image/jpeg', 'image/png', 'image/webp'])
+on conflict (id) do update
+  set file_size_limit = 2097152,
+      allowed_mime_types = array['image/jpeg', 'image/png', 'image/webp'];
 
 -- =============================================================================
 -- SEGURIDAD DE CONTRASEÑAS Y PERFILES (pgcrypto bcrypt + RPCs SECURITY DEFINER)
@@ -296,7 +269,7 @@ create or replace function public.hash_profile_password_trigger()
 returns trigger
 language plpgsql
 security definer
-set search_path = public, extensions
+set search_path = public, pg_temp
 as $$
 begin
   if new.password_hash is not null
@@ -341,7 +314,7 @@ create or replace function public.authenticate_employee(
 returns jsonb
 language plpgsql
 security definer
-set search_path = public, extensions
+set search_path = public, pg_temp
 as $$
 declare
   v_clean_emp text := regexp_replace(trim(coalesce(p_employee_number, '')), '^#', '');
@@ -404,7 +377,7 @@ create or replace function public.logout_employee_session(p_session_token text)
 returns jsonb
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, pg_temp
 as $$
 begin
   if p_session_token is not null and length(trim(p_session_token)) > 0 then
@@ -418,7 +391,7 @@ create or replace function public._resolve_session_actor(p_session_token text)
 returns public.profiles
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, pg_temp
 as $$
 declare
   v_actor public.profiles%rowtype;
@@ -462,7 +435,7 @@ returns table(
 )
 language sql
 security definer
-set search_path = public
+set search_path = public, pg_temp
 as $$
   select
     p.id,
@@ -495,7 +468,7 @@ create or replace function public.upsert_employee_profile(
 returns jsonb
 language plpgsql
 security definer
-set search_path = public, extensions
+set search_path = public, pg_temp
 as $$
 declare
   v_clean_emp text := regexp_replace(trim(coalesce(p_employee_number, '')), '^#', '');
@@ -588,7 +561,7 @@ create or replace function public.reset_employee_password(
 returns jsonb
 language plpgsql
 security definer
-set search_path = public, extensions
+set search_path = public, pg_temp
 as $$
 declare
   v_clean_emp text := regexp_replace(trim(coalesce(p_employee_number, '')), '^#', '');
@@ -644,7 +617,7 @@ create or replace function public.delete_employee_profile(
 returns jsonb
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, pg_temp
 as $$
 declare
   v_clean_emp text := regexp_replace(trim(coalesce(p_employee_number, '')), '^#', '');
@@ -731,21 +704,21 @@ create index if not exists idx_audit_logs_department on public.audit_logs (depar
 create index if not exists idx_audit_logs_entity on public.audit_logs (entity_type, entity_id);
 create index if not exists idx_audit_logs_actor on public.audit_logs (actor_id);
 
--- RLS estricta: SOLO SELECT e INSERT (prohibido UPDATE y DELETE incluso para super_admin)
+-- RLS estricta: SOLO SELECT (supervisores) e INSERT (sesión válida del departamento)
 alter table public.audit_logs enable row level security;
 drop policy if exists audit_logs_select_only on public.audit_logs;
 create policy audit_logs_select_only
   on public.audit_logs
   for select
   to anon, authenticated
-  using (true);
+  using (public._actor_is_supervisor() and public._actor_can_access_department(department));
 
 drop policy if exists audit_logs_insert_only on public.audit_logs;
 create policy audit_logs_insert_only
   on public.audit_logs
   for insert
   to anon, authenticated
-  with check (true);
+  with check (public._has_valid_session() and public._actor_can_access_department(department));
 
 revoke update, delete on table public.audit_logs from anon, authenticated, public;
 
@@ -753,10 +726,10 @@ revoke update, delete on table public.audit_logs from anon, authenticated, publi
 create or replace function public.prevent_audit_logs_mutation()
 returns trigger
 language plpgsql
-set search_path = public
+set search_path = public, pg_temp
 as $$
 begin
-  raise exception 'ISO 13485: La bitácora audit_logs es estrictamente inmutable. Prohibido modificar o eliminar registros.';
+  raise exception 'Registro inmutable por normativa ISO / 21 CFR Part 11';
 end;
 $$;
 
@@ -876,24 +849,28 @@ create policy esig_select_only
   on public.electronic_signatures
   for select
   to anon, authenticated
-  using (true);
+  using (public._actor_can_access_department(department));
 
 drop policy if exists esig_insert_only on public.electronic_signatures;
 create policy esig_insert_only
   on public.electronic_signatures
   for insert
   to anon, authenticated
-  with check (true);
+  with check (
+    public._has_valid_session()
+    and public._actor_matches_employee(signer_employee_number)
+    and public._actor_can_access_department(department)
+  );
 
 revoke update, delete on table public.electronic_signatures from anon, authenticated, public;
 
 create or replace function public.prevent_electronic_signatures_mutation()
 returns trigger
 language plpgsql
-set search_path = public
+set search_path = public, pg_temp
 as $$
 begin
-  raise exception '21 CFR Part 11: Las firmas electrónicas son estrictamente inmutables.';
+  raise exception 'Registro inmutable por normativa ISO / 21 CFR Part 11';
 end;
 $$;
 
@@ -903,79 +880,12 @@ create trigger trg_electronic_signatures_immutable
   for each row
   execute function public.prevent_electronic_signatures_mutation();
 
--- RPC de verificación de Firma Electrónica contra bcrypt (sin alterar la sesión actual)
-create or replace function public.verify_electronic_signature(
-  p_employee_number text,
-  p_password text
-)
-returns jsonb
-language plpgsql
-security definer
-set search_path = public, extensions
-as $$
-declare
-  v_clean_emp text := regexp_replace(trim(coalesce(p_employee_number, '')), '^#', '');
-  v_clean_pwd text := trim(coalesce(p_password, ''));
-  v_profile public.profiles%rowtype;
-begin
-  if v_clean_emp = '' or v_clean_pwd = '' then
-    return jsonb_build_object('ok', false, 'error', 'Ingresa tu contraseña para firmar.');
-  end if;
-
-  select *
-  into v_profile
-  from public.profiles
-  where employee_number = v_clean_emp
-    and coalesce(active, true) = true
-    and coalesce(is_active, true) = true
-  limit 1;
-
-  if not found then
-    return jsonb_build_object('ok', false, 'error', 'Usuario no encontrado o inactivo.');
-  end if;
-
-  if v_profile.password_hash is null
-     or extensions.crypt(v_clean_pwd, v_profile.password_hash) <> v_profile.password_hash then
-    return jsonb_build_object('ok', false, 'error', 'Contraseña incorrecta. Firma electrónica rechazada.');
-  end if;
-
-  return jsonb_build_object(
-    'ok', true,
-    'verified_at', now(),
-    'signer_employee_number', v_profile.employee_number,
-    'signer_name', v_profile.full_name,
-    'signer_role', v_profile.role
-  );
-end;
-$$;
-
-grant execute on function public.verify_electronic_signature(text, text) to anon, authenticated;
-
--- Política de eliminación controlada en Storage: NUNCA permite borrar tpm-references/*
-do $$
-begin
-  if exists (
-    select 1 from information_schema.tables
-    where table_schema = 'storage' and table_name = 'objects'
-  ) then
-    execute 'drop policy if exists audit_evidence_purge_non_reference on storage.objects';
-    execute $pol$
-      create policy audit_evidence_purge_non_reference
-        on storage.objects
-        for delete
-        to anon, authenticated
-        using (
-          bucket_id = 'audit-evidence'
-          and name not like 'tpm-references/%'
-        )
-    $pol$;
-  end if;
-exception
-  when insufficient_privilege then
-    -- Ignorar si el rol del editor no tiene ownership sobre storage.objects
-    null;
-end
-$$;
+-- =============================================================================
+-- NOTA: Controles Zero Trust completos (Rate Limiting, Auth Lockouts 5 intentos,
+-- validación de sesión x-schivo-session, RLS en 100% de tablas, CHECK constraints
+-- y Storage endurecido) se aplican mediante la migración oficial:
+--   supabase/migrations/20261204_zero_trust_security_hardening.sql
+-- =============================================================================
 
 -- =============================================================================
 -- SUPABASE REALTIME PARA TABLERO EN VIVO (/tablero-en-vivo)

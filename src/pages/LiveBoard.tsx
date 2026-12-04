@@ -222,7 +222,10 @@ export const LiveBoard: React.FC = () => {
         'audits',
         'plant_incidents',
       ];
-      const nextChannel = supabase.channel('schivo-live-board-realtime');
+      const nextChannel = supabase.channel('schivo-live-board-broadcast');
+      nextChannel.on('broadcast', { event: 'sync' }, () => {
+        scheduleDebouncedRefresh();
+      });
       for (const tableName of tablesToWatch) {
         nextChannel.on(
           'postgres_changes',

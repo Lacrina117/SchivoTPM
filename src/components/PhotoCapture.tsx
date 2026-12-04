@@ -40,8 +40,12 @@ export const PhotoCapture: React.FC<PhotoCaptureProps> = ({
       setMetaInfo(
         `${compressed.width}×${compressed.height}px · ${compressed.sizeKB} KB JPEG (antes ${compressed.originalSizeKB} KB)`
       );
-    } catch {
-      setErrorMsg('No se pudo comprimir la fotografía. Intenta con otra imagen (JPG, PNG o WebP).');
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error && err.message
+          ? err.message
+          : 'No se pudo procesar la fotografía. Usa únicamente imágenes reales JPG, PNG o WebP.'
+      );
     } finally {
       setIsCompressing(false);
     }
@@ -69,7 +73,7 @@ export const PhotoCapture: React.FC<PhotoCaptureProps> = ({
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/*"
+        accept="image/jpeg,image/png,image/webp"
         onChange={handleFileChange}
         className="hidden"
       />

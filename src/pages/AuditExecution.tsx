@@ -32,6 +32,7 @@ import {
   type Severity,
 } from '../types';
 import { VoiceInput } from '../components/VoiceInput';
+import { safeLogger } from '../utils/safeLogger';
 import { PhotoCapture } from '../components/PhotoCapture';
 import { ReferenceImageModal } from '../components/ReferenceImageModal';
 import { exportAuditRunToPdf } from '../utils/reportExporter';
@@ -377,7 +378,7 @@ export const AuditExecution: React.FC = () => {
       setCompletedSummary({ run: savedRun, createdFindings });
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch (err) {
-      console.error('[Schivo 360 AuditExecution save error]', err);
+      safeLogger.error('[Schivo 360 AuditExecution save error]', err);
       const isQuota =
         err instanceof Error && /quota|storage|disk/i.test(err.name + ' ' + err.message);
       setValidationError(

@@ -94,8 +94,12 @@ const ReferenceImagePicker: React.FC<ReferenceImagePickerProps> = ({
       setCompressionMeta(
         `${compressed.width}×${compressed.height}px · ${compressed.sizeKB} KB JPEG (antes ${compressed.originalSizeKB} KB)`
       );
-    } catch {
-      setErrorMsg('No se pudo comprimir la imagen seleccionada. Intenta con otra fotografía.');
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error && err.message
+          ? err.message
+          : 'No se pudo procesar la imagen seleccionada. Usa únicamente JPG, PNG o WebP.'
+      );
     } finally {
       setIsCompressing(false);
     }
@@ -120,14 +124,14 @@ const ReferenceImagePicker: React.FC<ReferenceImagePickerProps> = ({
       <input
         ref={galleryInputRef}
         type="file"
-        accept="image/*"
+        accept="image/jpeg,image/png,image/webp"
         onChange={handleSelectedFile}
         className="hidden"
       />
       <input
         ref={cameraInputRef}
         type="file"
-        accept="image/*"
+        accept="image/jpeg,image/png,image/webp"
         capture="environment"
         onChange={handleSelectedFile}
         className="hidden"

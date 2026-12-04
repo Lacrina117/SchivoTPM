@@ -5,10 +5,9 @@ export type { UserProfileRecord };
 export const PLANT_OFFICIAL_NAME = 'Schivo Manufacturing Mexico SA de CV';
 
 /**
- * Perfiles iniciales (Mock / arranque local y pruebas inmediatas):
- * - Admin Principal (`super_admin`): #0001 / schivo2026 (y #3100 / 0117) — acceso libre a todos los departamentos
- * - Supervisores de Maquinado: #9001 / admin123, #9002 / lider123
- * - Operadores de Maquinado: #1001 / 1234, #1002 / 1234, #1003 / 1234
+ * Directorio de referencia para entorno local sin Supabase.
+ * SEGURIDAD ZERO TRUST: Nunca almacenar contraseñas en texto plano ni hashes en el código fuente.
+ * La autenticación de producción se valida exclusivamente en servidor vía Supabase (`pgcrypto` bcrypt).
  */
 export const INITIAL_USER_PROFILES: UserProfileRecord[] = [
   {
@@ -21,21 +20,8 @@ export const INITIAL_USER_PROFILES: UserProfileRecord[] = [
     shiftHours: 'Turno Día (7:00 AM - 7:00 PM)',
     department: 'Maquinado',
     plant: PLANT_OFFICIAL_NAME,
-    password: 'schivo2026',
     active: true,
-  },
-  {
-    id: 'usr-3100',
-    employeeNumber: '3100',
-    name: 'Admin',
-    role: 'super_admin',
-    title: 'Admin',
-    shift: 'Turno Día',
-    shiftHours: 'Turno Día (7:00 AM - 7:00 PM)',
-    department: 'Maquinado',
-    plant: PLANT_OFFICIAL_NAME,
-    password: '0117',
-    active: true,
+    isActive: true,
   },
   {
     id: 'usr-9001',
@@ -48,22 +34,8 @@ export const INITIAL_USER_PROFILES: UserProfileRecord[] = [
     department: 'Maquinado',
     area: 'GROB 350',
     plant: PLANT_OFFICIAL_NAME,
-    password: 'admin123',
     active: true,
-  },
-  {
-    id: 'usr-9002',
-    employeeNumber: '9002',
-    name: 'Jefe de Turno Noche',
-    role: 'supervisor',
-    title: 'Líder de Producción Nocturno',
-    shift: 'Turno Noche',
-    shiftHours: 'Turno Noche (7:00 PM - 7:00 AM)',
-    department: 'Maquinado',
-    area: 'GROB 350',
-    plant: PLANT_OFFICIAL_NAME,
-    password: 'lider123',
-    active: true,
+    isActive: true,
   },
   {
     id: 'usr-1001',
@@ -76,36 +48,8 @@ export const INITIAL_USER_PROFILES: UserProfileRecord[] = [
     department: 'Maquinado',
     area: 'GROB 350',
     plant: PLANT_OFFICIAL_NAME,
-    password: '1234',
     active: true,
-  },
-  {
-    id: 'usr-1002',
-    employeeNumber: '1002',
-    name: 'Luis Hernández',
-    role: 'maquinista',
-    title: 'Operador de Maquinado',
-    shift: 'Turno Día',
-    shiftHours: 'Turno Día (7:00 AM - 7:00 PM)',
-    department: 'Maquinado',
-    area: 'Nakamura-Tome',
-    plant: PLANT_OFFICIAL_NAME,
-    password: '1234',
-    active: true,
-  },
-  {
-    id: 'usr-1003',
-    employeeNumber: '1003',
-    name: 'Miguel Ángel Torres',
-    role: 'maquinista',
-    title: 'Operador de Maquinado',
-    shift: 'Turno Noche',
-    shiftHours: 'Turno Noche (7:00 PM - 7:00 AM)',
-    department: 'Maquinado',
-    area: 'GROB 350',
-    plant: PLANT_OFFICIAL_NAME,
-    password: '1234',
-    active: true,
+    isActive: true,
   },
 ];
 

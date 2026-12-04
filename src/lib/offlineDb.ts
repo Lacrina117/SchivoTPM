@@ -285,9 +285,67 @@ export async function loadAllTpmTemplatesFromDb(): Promise<TpmTemplate[]> {
 const CLEAN_SLATE_KEY = 'schivo_production_clean_slate_v3';
 const OPERATIONAL_CLEAN_RESET_KEY = 'schivo360_clean_reset_v1';
 const PROFILES_SEED_V2_KEY = 'schivo_profiles_multidept_seed_v1';
-const STRIP_PLAINTEXT_PWD_KEY = 'schivo_strip_plaintext_passwords_v1';
+const STRIP_SENSITIVE_FIELDS_KEY = 'schivo_strip_sensitive_fields_v2';
 const TPM_SAMPLE_SEED_KEY = 'schivo_tpm_templates_sample_v1';
 let seedPromise: Promise<void> | null = null;
+
+/**
+ * Strips any legacy password, password_hash, offlineVerifier, or sessionToken fields
+ * from Dexie.js `profiles` records so IndexedDB NEVER retains credentials or hashes.
+ */
+export async function scrubSensitiveCredentialsFromDexie(): Promise<void> {
+  try {
+    const cachedProfiles = await offlineDb.profiles.toArray();
+    for (const prof of cachedProfiles) {
+      const raw = prof as unknown as Record<string, unknown>;
+      if (
+        'password' in raw ||
+        'password_hash' in raw ||
+        'offlineVerifier' in raw ||
+        'sessionToken' in raw
+      ) {
+        const {
+          password: _p,
+          password_hash: _ph,
+          offlineVerifier: _ov,
+          sessionToken: _st,
+          ...safeProf
+        } = raw;
+        await offlineDb.profiles.put(safeProf as unknown as UserProfileRecord);
+      }
+    }
+  } catch {
+    // Ignore storage access errors during scrub
+  }
+}
+
+/**
+ * Clears all sensitive session/auth/draft state from browser memory on logout
+ * while strictly preserving unsynced offline operational queues in Dexie.js.
+ */
+export async function clearSensitiveLocalSessionArtifacts(): Promise<void> {
+  try {
+    localStorage.removeItem('schivo_tpm_auth_user_v1');
+    const draftKeys: string[] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('schivo_audit_draft_v1_')) {
+        draftKeys.push(k);
+      }
+    }
+    draftKeys.forEach((k) => localStorage.removeItem(k));
+  } catch {
+    // Ignore storage cleanup errors
+  }
+
+  try {
+    sessionStorage.clear();
+  } catch {
+    // Ignore sessionStorage cleanup errors
+  }
+
+  await scrubSensitiveCredentialsFromDexie();
+}
 
 export async function ensureDatabaseSeeded(): Promise<void> {
   if (!seedPromise) {
@@ -413,17 +471,11 @@ export async function ensureDatabaseSeeded(): Promise<void> {
         localStorage.setItem(OPERATIONAL_CLEAN_RESET_KEY, 'true');
       }
 
-      // Security scrub: remove any legacy plaintext passwords cached in IndexedDB
-      const alreadyStripped = localStorage.getItem(STRIP_PLAINTEXT_PWD_KEY) === 'true';
+      // Zero Trust security scrub: strip any legacy passwords, hashes, verifiers or tokens in IndexedDB
+      const alreadyStripped = localStorage.getItem(STRIP_SENSITIVE_FIELDS_KEY) === 'true';
       if (!alreadyStripped) {
-        const cachedProfiles = await offlineDb.profiles.toArray();
-        for (const prof of cachedProfiles) {
-          if (prof.password) {
-            const { password: _removed, ...safeProf } = prof;
-            await offlineDb.profiles.put(safeProf);
-          }
-        }
-        localStorage.setItem(STRIP_PLAINTEXT_PWD_KEY, 'true');
+        await scrubSensitiveCredentialsFromDexie();
+        localStorage.setItem(STRIP_SENSITIVE_FIELDS_KEY, 'true');
       }
 
       // Migrate any existing legacy `templates` rows into `tpmTemplates` + `tpmTemplateItems`

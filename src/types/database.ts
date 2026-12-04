@@ -64,10 +64,7 @@ export interface SoftDeleteMetadata {
 }
 
 export interface UserProfileRecord extends AuthUser, SoftDeleteMetadata {
-  /** Legacy / local-dev-only; never persisted in plaintext for Supabase-backed profiles */
-  password?: string;
-  /** Salted SHA-256 verifier used strictly for offline fallback on tablets without Wi-Fi */
-  offlineVerifier?: string;
+  /** Zero Trust: Passwords and credential hashes are NEVER stored in client state or Dexie.js */
   active?: boolean;
 }
 

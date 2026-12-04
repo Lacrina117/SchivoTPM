@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { AlertTriangle, FileCheck2, ShieldAlert, X } from 'lucide-react';
+import { auditReasonSchema } from '../utils/validationSchemas';
 
 export interface ChangeReasonModalProps {
   isOpen: boolean;
@@ -40,14 +41,15 @@ export const ChangeReasonModal: React.FC<ChangeReasonModalProps> = ({
 
   if (!isOpen) return null;
 
+  const parsed = auditReasonSchema.safeParse(reason);
   const trimmed = reason.trim();
-  const isValid = trimmed.length >= MIN_REASON_LEN;
+  const isValid = parsed.success;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setTouched(true);
-    if (!isValid || isSubmitting) return;
-    await onConfirm(trimmed);
+    if (!parsed.success || isSubmitting) return;
+    await onConfirm(parsed.data);
   };
 
   return (
@@ -171,6 +173,7 @@ export const ChangeReasonModal: React.FC<ChangeReasonModalProps> = ({
             <textarea
               id="change-reason-textarea"
               rows={3}
+              maxLength={500}
               value={reason}
               onChange={(e) => setReason(e.target.value)}
               onBlur={() => setTouched(true)}

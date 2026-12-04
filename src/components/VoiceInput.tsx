@@ -135,9 +135,10 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
 
         if (finalChunk.trim()) {
           const currentBase = baseValueRef.current.trim();
-          const nextText = currentBase
+          const combined = currentBase
             ? `${currentBase} ${finalChunk.trim()}`
             : finalChunk.trim();
+          const nextText = combined.slice(0, 2000);
           baseValueRef.current = nextText;
           onChangeRef.current(nextText);
         }
@@ -215,6 +216,7 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
 
       <textarea
         rows={3}
+        maxLength={2000}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}

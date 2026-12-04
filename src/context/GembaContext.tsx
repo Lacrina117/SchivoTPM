@@ -67,6 +67,18 @@ import {
   isPeriodClosed,
 } from '../utils/archiveExporter';
 import { getCurrentShiftBounds, getShiftHoursLabel } from '../utils/shiftHandoverCheck';
+import { safeLogger } from '../utils/safeLogger';
+import {
+  archivePurgeSchema,
+  assetInputSchema,
+  createEmployeeSchema,
+  formatZodError,
+  machineNoteSchema,
+  resetPasswordSchema,
+  resolveTicketSchema,
+  ticketInputSchema,
+  updateEmployeeSchema,
+} from '../utils/validationSchemas';
 import { useAuth } from './AuthContext';
 
 export interface ResolveTicketPayload {
@@ -600,19 +612,9 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       ],
       async () => {
         if (cloud.profiles && cloud.profiles.length > 0) {
-          const existingLocal = await offlineDb.profiles.toArray();
-          const verifierByEmp = new Map<string, string>();
-          for (const lp of existingLocal) {
-            if (lp.offlineVerifier) {
-              verifierByEmp.set(lp.employeeNumber, lp.offlineVerifier);
-            }
-          }
-          const mergedProfiles = cloud.profiles.map((cp) => {
-            const localVerifier = verifierByEmp.get(cp.employeeNumber);
-            return localVerifier ? { ...cp, offlineVerifier: localVerifier } : cp;
-          });
+          // Zero Trust: NEVER store passwords, hashes, or offline verifiers in Dexie.js
           await offlineDb.profiles.clear();
-          await offlineDb.profiles.bulkPut(mergedProfiles);
+          await offlineDb.profiles.bulkPut(cloud.profiles);
         }
         if (cloud.assets) {
           const pendingLinksList = await offlineDb.pendingAssetLinks.toArray();
@@ -868,7 +870,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         initialPullDoneRef.current = true;
         await syncService.emitStatus();
       } catch (err) {
-        console.warn('[Schivo 360 init fallback]', err);
+        safeLogger.warn('[Schivo 360 init fallback]', err);
       } finally {
         setIsReady(true);
       }
@@ -917,7 +919,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
       return;
     }
-    const { password: _pwd, offlineVerifier: _ver, active: _act, ...safeUser } = latest;
+    const { active: _act, ...safeUser } = latest;
     syncActiveUserProfile(safeUser);
   }, [profiles, user, syncActiveUserProfile, logout]);
 
@@ -1329,14 +1331,24 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const createQuickTicket: GembaContextValue['createQuickTicket'] = async (payload) => {
-    const asset = await offlineDb.assets.get(payload.assetId);
+    const validated = ticketInputSchema.safeParse({
+      assetId: payload.assetId,
+      category: payload.category,
+      itemTitle: payload.itemTitle || 'Falla reportada en piso',
+      description: payload.description,
+      severity: payload.severity,
+      stopMachine: payload.stopMachine,
+    });
+    if (!validated.success) return null;
+
+    const asset = await offlineDb.assets.get(validated.data.assetId);
     if (!asset) return null;
 
     const nowLabel = formatNowTime();
     const nowIso = new Date().toISOString();
-    const shouldStopMachine = payload.stopMachine ?? payload.severity === 'Critica';
-    const cleanDescription = payload.description.trim();
-    const cleanTitle = payload.itemTitle.trim() || 'Falla reportada en piso';
+    const shouldStopMachine = validated.data.stopMachine ?? validated.data.severity === 'Critica';
+    const cleanDescription = validated.data.description;
+    const cleanTitle = validated.data.itemTitle;
 
     const ticket: Finding = {
       id: generateShortId('HAL'),
@@ -1514,6 +1526,18 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const resolveFinding: GembaContextValue['resolveFinding'] = async (findingId, payload, reason) => {
+    const validatedResolve = resolveTicketSchema.safeParse({
+      rootCause: payload.rootCause,
+      signaturePassword: payload.signaturePassword,
+    });
+    if (!validatedResolve.success) {
+      return {
+        ok: false,
+        error: formatZodError(validatedResolve.error),
+        assetRestoredToOperational: false,
+      };
+    }
+
     const existing = await offlineDb.tickets.get(findingId);
     if (!existing) {
       return { ok: false, error: 'Hallazgo no encontrado.', assetRestoredToOperational: false };
@@ -1561,7 +1585,8 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
       const sigCheck = await supabaseService.verifyElectronicSignature(
         user.employeeNumber,
-        payload.signaturePassword
+        payload.signaturePassword,
+        user.sessionToken
       );
       if (!sigCheck.ok) {
         return {
@@ -2170,15 +2195,16 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!canUserViewMachineHistory(user) || !user) {
       return { ok: false, error: 'Sin permisos para registrar notas técnicas en el expediente.' };
     }
-    const asset = await offlineDb.assets.get(payload.assetId);
+    const parsedNote = machineNoteSchema.safeParse(payload);
+    if (!parsedNote.success) {
+      return { ok: false, error: formatZodError(parsedNote.error) };
+    }
+    const asset = await offlineDb.assets.get(parsedNote.data.assetId);
     if (!asset) {
       return { ok: false, error: 'Máquina no encontrada.' };
     }
-    const cleanTitle = payload.title.trim();
-    const cleanContent = payload.content.trim();
-    if (!cleanTitle || cleanContent.length < 4) {
-      return { ok: false, error: 'Ingresa un título y descripción técnica (mín. 4 caracteres).' };
-    }
+    const cleanTitle = parsedNote.data.title;
+    const cleanContent = parsedNote.data.content;
 
     const nowIso = new Date().toISOString();
     const note: MachineMaintenanceNote = {
@@ -2325,7 +2351,19 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       };
     }
 
-    const normalizedCode = input.code.trim().toUpperCase();
+    const parsedAsset = assetInputSchema.safeParse({
+      code: input.code,
+      name: input.name,
+      model: input.model,
+      area: input.area,
+      department: input.department,
+      operator: input.operator,
+    });
+    if (!parsedAsset.success) {
+      return { ok: false, error: formatZodError(parsedAsset.error) };
+    }
+
+    const normalizedCode = parsedAsset.data.code;
     const slug = normalizedCode
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
@@ -2938,43 +2976,36 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
       return { ok: false, error: 'Se requiere conexión a internet para dar de alta personal.' };
     }
-    const cleanEmp = payload.employeeNumber.trim().replace(/^#/, '');
-    const cleanPwd = payload.password.trim();
-    if (!cleanEmp || !payload.name.trim()) {
-      return { ok: false, error: 'Ingresa el número de empleado y nombre completo.' };
+    const parsedEmp = createEmployeeSchema.safeParse(payload);
+    if (!parsedEmp.success) {
+      return { ok: false, error: formatZodError(parsedEmp.error) };
     }
-    if (!cleanPwd || cleanPwd.length < 4) {
-      return {
-        ok: false,
-        error: 'La contraseña es obligatoria para todo el personal (mínimo 4 caracteres).',
-      };
-    }
+    const cleanEmp = parsedEmp.data.employeeNumber;
+    const cleanPwd = parsedEmp.data.password;
 
     const existing = await offlineDb.profiles.get(cleanEmp);
     if (existing && existing.active !== false && existing.isActive !== false) {
       return { ok: false, error: `Ya existe un empleado activo con el número #${cleanEmp}.` };
     }
 
-    const offlineVerifier = await computeOfflineVerifier(cleanEmp, cleanPwd);
+    // Zero Trust: NEVER store passwords or credential hashes in Dexie.js
     const record: UserProfileRecord = {
       id: `usr-${cleanEmp}`,
       employeeNumber: cleanEmp,
-      name: payload.name.trim(),
-      role: payload.role,
+      name: parsedEmp.data.name,
+      role: parsedEmp.data.role,
       title:
-        payload.title?.trim() ||
-        (payload.role === 'super_admin'
+        parsedEmp.data.title ||
+        (parsedEmp.data.role === 'super_admin'
           ? 'Admin Principal'
-          : payload.role === 'maquinista'
-            ? `Operador de ${payload.department}`
-            : `Supervisor / Líder de ${payload.department}`),
-      shift: payload.shift,
-      shiftHours: getShiftHoursLabel(payload.shift),
-      department: payload.department,
-      area: payload.area?.trim() || undefined,
+          : parsedEmp.data.role === 'maquinista'
+            ? `Operador de ${parsedEmp.data.department}`
+            : `Supervisor / Líder de ${parsedEmp.data.department}`),
+      shift: parsedEmp.data.shift,
+      shiftHours: getShiftHoursLabel(parsedEmp.data.shift),
+      department: parsedEmp.data.department,
+      area: parsedEmp.data.area || undefined,
       plant: PLANT_OFFICIAL_NAME,
-      offlineVerifier,
-      ...(isSupabaseConfigured ? {} : { password: cleanPwd }),
       active: true,
       isActive: true,
     };
@@ -3025,34 +3056,33 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
       return { ok: false, error: 'Se requiere conexión a internet para editar personal.' };
     }
-    const existing = await offlineDb.profiles.get(payload.employeeNumber);
-    if (!existing) {
-      return { ok: false, error: `No se encontró el usuario #${payload.employeeNumber}.` };
+    const parsedUpdate = updateEmployeeSchema.safeParse(payload);
+    if (!parsedUpdate.success) {
+      return { ok: false, error: formatZodError(parsedUpdate.error) };
     }
-    if (!payload.name.trim()) {
-      return { ok: false, error: 'El nombre completo es obligatorio.' };
+    const existing = await offlineDb.profiles.get(parsedUpdate.data.employeeNumber);
+    if (!existing) {
+      return { ok: false, error: `No se encontró el usuario #${parsedUpdate.data.employeeNumber}.` };
     }
 
-    const { password: _legacyPwd, ...safeExisting } = existing;
     const updated: UserProfileRecord = {
-      ...safeExisting,
-      ...(isSupabaseConfigured ? {} : { password: _legacyPwd }),
-      name: payload.name.trim(),
-      role: payload.role,
-      shift: payload.shift,
-      shiftHours: getShiftHoursLabel(payload.shift),
-      department: payload.department,
+      ...existing,
+      name: parsedUpdate.data.name,
+      role: parsedUpdate.data.role,
+      shift: parsedUpdate.data.shift,
+      shiftHours: getShiftHoursLabel(parsedUpdate.data.shift),
+      department: parsedUpdate.data.department,
       area:
-        payload.area !== undefined
-          ? payload.area.trim() || undefined
+        parsedUpdate.data.area !== undefined
+          ? parsedUpdate.data.area || undefined
           : existing.area,
       title:
-        payload.title?.trim() ||
-        (payload.role === 'super_admin'
+        parsedUpdate.data.title ||
+        (parsedUpdate.data.role === 'super_admin'
           ? 'Admin Principal'
-          : payload.role === 'maquinista'
-            ? `Operador de ${payload.department}`
-            : `Supervisor / Líder de ${payload.department}`),
+          : parsedUpdate.data.role === 'maquinista'
+            ? `Operador de ${parsedUpdate.data.department}`
+            : `Supervisor / Líder de ${parsedUpdate.data.department}`),
       active: true,
       isActive: true,
     };
@@ -3110,33 +3140,24 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (isSupabaseConfigured && !syncService.isEffectivelyOnline()) {
       return { ok: false, error: 'Se requiere conexión a internet para restablecer contraseñas.' };
     }
-    const cleanPwd = newPassword.trim();
-    if (!cleanPwd || cleanPwd.length < 4) {
-      return { ok: false, error: 'La nueva contraseña debe tener al menos 4 caracteres.' };
+    const parsedReset = resetPasswordSchema.safeParse({ employeeNumber, newPassword });
+    if (!parsedReset.success) {
+      return { ok: false, error: formatZodError(parsedReset.error) };
     }
-    const existing = await offlineDb.profiles.get(employeeNumber);
+    const cleanEmp = parsedReset.data.employeeNumber;
+    const cleanPwd = parsedReset.data.newPassword;
+    const existing = await offlineDb.profiles.get(cleanEmp);
     if (!existing) {
-      return { ok: false, error: `No se encontró el empleado #${employeeNumber}.` };
+      return { ok: false, error: `No se encontró el empleado #${cleanEmp}.` };
     }
-
-    const offlineVerifier = await computeOfflineVerifier(employeeNumber, cleanPwd);
-    const { password: _legacyPwd, ...safeExisting } = existing;
-    const updated: UserProfileRecord = {
-      ...safeExisting,
-      offlineVerifier,
-      ...(isSupabaseConfigured ? {} : { password: cleanPwd }),
-    };
-    await offlineDb.profiles.put(updated);
 
     if (syncService.isEffectivelyOnline()) {
       const syncRes = await supabaseService.resetProfilePassword(
-        employeeNumber,
+        cleanEmp,
         cleanPwd,
         user?.sessionToken
       );
       if (!syncRes.ok) {
-        await offlineDb.profiles.put(existing);
-        await refreshFromDb();
         return {
           ok: false,
           error: syncRes.error ?? 'Error de conexión al restablecer en Supabase.',
@@ -3259,15 +3280,14 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       };
     }
 
-    const cleanRef = params.archiveReference.trim();
-    if (cleanRef.length < 8) {
-      return {
-        ok: false,
-        error: 'Especifica la ubicación o nombre oficial donde se guardó el archivo .zip.',
-      };
+    const parsedArchive = archivePurgeSchema.safeParse(params);
+    if (!parsedArchive.success) {
+      return { ok: false, error: formatZodError(parsedArchive.error) };
     }
 
-    if (!isPeriodClosed(params.year, params.month)) {
+    const cleanRef = parsedArchive.data.archiveReference;
+
+    if (!isPeriodClosed(parsedArchive.data.year, parsedArchive.data.month)) {
       return {
         ok: false,
         error: 'Solo se permite liberar fotos de meses cerrados (no del mes en curso o futuro).',
@@ -3276,7 +3296,8 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const sigCheck = await supabaseService.verifyElectronicSignature(
       user.employeeNumber,
-      params.password
+      parsedArchive.data.password,
+      user.sessionToken
     );
     if (!sigCheck.ok) {
       return {

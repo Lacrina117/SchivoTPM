@@ -534,8 +534,10 @@ export function formatReportText(value: unknown, fallback = '—'): string {
 }
 
 /**
- * Excel-safe CSV cell serializer:
+ * Excel-safe CSV cell serializer with Formula Injection protection (OWASP A03 / CWE-1236):
  * - Replaces internal line breaks (\r\n, \r, \n) with " | " so rows/columns NEVER break in Excel.
+ * - Neutralizes CSV/Excel Formula Injection by prefixing `'` whenever a cell begins with
+ *   `=`, `+`, `-`, `@`, tab (`\t`), or carriage return (`\r`).
  * - Escapes internal double quotes (" -> "").
  * - Wraps EVERY cell in double quotes.
  */
@@ -545,7 +547,8 @@ export function sanitizeCsvCell(value: string | number | boolean | undefined | n
     .replace(/\r\n|\r|\n/g, ' | ')
     .replace(/\s*\|\s*(\|\s*)+/g, ' | ')
     .trim();
-  const escaped = singleLine.replace(/"/g, '""');
+  const formulaSafe = /^[=+\-@\t\r]/.test(singleLine) ? `'${singleLine}` : singleLine;
+  const escaped = formulaSafe.replace(/"/g, '""');
   return `"${escaped}"`;
 }
 

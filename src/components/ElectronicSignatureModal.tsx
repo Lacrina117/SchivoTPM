@@ -148,6 +148,7 @@ export const ElectronicSignatureModal: React.FC<ElectronicSignatureModalProps> =
               id="archive-reference-input"
               type="text"
               required
+              maxLength={300}
               value={archiveReference}
               onChange={(e) => setArchiveReference(e.target.value)}
               placeholder={`Ej. Servidor Planta / Respaldos / Schivo360_Archivo_${periodKey}.zip`}
@@ -182,6 +183,7 @@ export const ElectronicSignatureModal: React.FC<ElectronicSignatureModalProps> =
                   id="esig-password-input"
                   type={showPassword ? 'text' : 'password'}
                   required
+                  maxLength={128}
                   autoComplete="current-password"
                   value={password}
                   onChange={(e) => {

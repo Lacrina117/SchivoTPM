@@ -23,6 +23,7 @@ import { useGemba } from '../context/GembaContext';
 import { useAuth } from '../context/AuthContext';
 import { offlineDb } from '../lib/offlineDb';
 import { StationQuickGrid } from '../components/StationQuickGrid';
+import { qrPayloadSchema } from '../utils/validationSchemas';
 import {
   PLANT_AREAS,
   getAssetActiveFaultText,
@@ -36,10 +37,12 @@ import {
 const READER_ELEMENT_ID = 'gembaflow-qr-reader';
 
 function normalizeScannedCode(rawText: string): string {
-  const cleaned = rawText.trim().replace(/^gf:\/\//i, '');
+  const parsed = qrPayloadSchema.safeParse(rawText);
+  const safeRaw = parsed.success ? parsed.data : rawText.slice(0, 200).trim();
+  const cleaned = safeRaw.replace(/^gf:\/\//i, '');
   const parts = cleaned.split('/').filter(Boolean);
   const candidate = parts.length > 0 ? parts[parts.length - 1] : cleaned;
-  return candidate.trim().toUpperCase();
+  return candidate.replace(/[^a-zA-Z0-9._\-\s]/g, '').trim().toUpperCase().slice(0, 64);
 }
 
 export const Scan: React.FC = () => {

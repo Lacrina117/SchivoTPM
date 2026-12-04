@@ -8,7 +8,8 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "typecheck": "tsc -b"
+    "typecheck": "tsc -b",
+    "security:audit": "node scripts/security-audit.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.119.2",
@@ -23,7 +24,8 @@
     "react-dom": "^19.3.1",
     "react-is": "^19.3.1",
     "react-router-dom": "^7.18.7",
-    "recharts": "^3.11.2"
+    "recharts": "^3.11.2",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",

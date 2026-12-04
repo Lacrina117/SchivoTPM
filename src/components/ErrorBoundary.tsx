@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { safeLogger } from '../utils/safeLogger';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -23,7 +24,7 @@ export class ErrorBoundary extends React.Component<
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
-    console.error('[Schivo 360 ErrorBoundary]', error, info.componentStack);
+    safeLogger.error('[Schivo 360 ErrorBoundary]', error, info.componentStack);
   }
 
   handleReload = () => {
@@ -49,7 +50,7 @@ export class ErrorBoundary extends React.Component<
                   Tus datos guardados en la base de datos y en almacenamiento local están seguros.
                   Presiona el botón para continuar.
                 </p>
-                {this.state.errorMessage && (
+                {import.meta.env.DEV && this.state.errorMessage && (
                   <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 bg-[#ECEFF1] dark:bg-slate-950 rounded-lg px-3 py-2 break-words mt-2">
                     {this.state.errorMessage}
                   </p>

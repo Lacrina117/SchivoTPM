@@ -1,5 +1,6 @@
 import { offlineDb, putTpmTemplateInDb } from './offlineDb';
-import { isSupabaseConfigured, supabaseService } from './supabase';
+import { isSupabaseConfigured, notifyLiveBoardRefresh, supabaseService } from './supabase';
+import { safeLogger } from '../utils/safeLogger';
 
 export interface SyncStatusSnapshot {
   pendingAuditsCount: number;
@@ -228,7 +229,7 @@ class OfflineSyncService {
               ok: result.ok,
             };
           } catch (err) {
-            console.warn('[Schivo 360 syncTpmTemplate isolated error]', rec.id, err);
+            safeLogger.warn('[Schivo 360 syncTpmTemplate isolated error]', rec.id, err);
             return {
               id: rec.id,
               queuedAt: rec.createdAt,
@@ -265,7 +266,7 @@ class OfflineSyncService {
               activeFaultDescription: res.activeFaultDescription,
             };
           } catch (err) {
-            console.warn('[Schivo 360 syncAsset isolated error]', rec.id, err);
+            safeLogger.warn('[Schivo 360 syncAsset isolated error]', rec.id, err);
             return { id: rec.id, queuedAt: rec.createdAt, ok: false };
           }
         })
@@ -300,7 +301,7 @@ class OfflineSyncService {
             const { run, result } = await supabaseService.syncAuditRun(rec.payload);
             return { id: rec.id, queuedAt: rec.createdAt, run, ok: result.ok };
           } catch (err) {
-            console.warn('[Schivo 360 syncAuditRun isolated error]', rec.id, err);
+            safeLogger.warn('[Schivo 360 syncAuditRun isolated error]', rec.id, err);
             return { id: rec.id, queuedAt: rec.createdAt, run: rec.payload, ok: false };
           }
         })
@@ -312,7 +313,7 @@ class OfflineSyncService {
             const { ticket, result } = await supabaseService.syncTicket(rec.payload);
             return { id: rec.id, queuedAt: rec.createdAt, ticket, ok: result.ok };
           } catch (err) {
-            console.warn('[Schivo 360 syncTicket isolated error]', rec.id, err);
+            safeLogger.warn('[Schivo 360 syncTicket isolated error]', rec.id, err);
             return { id: rec.id, queuedAt: rec.createdAt, ticket: rec.payload, ok: false };
           }
         })
@@ -324,7 +325,7 @@ class OfflineSyncService {
             const { incident, result } = await supabaseService.syncPlantIncident(rec.payload);
             return { id: rec.id, queuedAt: rec.createdAt, incident, ok: result.ok };
           } catch (err) {
-            console.warn('[Schivo 360 syncPlantIncident isolated error]', rec.id, err);
+            safeLogger.warn('[Schivo 360 syncPlantIncident isolated error]', rec.id, err);
             return { id: rec.id, queuedAt: rec.createdAt, incident: rec.payload, ok: false };
           }
         })
@@ -361,7 +362,7 @@ class OfflineSyncService {
               ok: result.ok,
             };
           } catch (err) {
-            console.warn('[Schivo 360 syncMachineNote isolated error]', rec.id, err);
+            safeLogger.warn('[Schivo 360 syncMachineNote isolated error]', rec.id, err);
             return {
               id: rec.id,
               queuedAt: rec.createdAt,
@@ -379,7 +380,7 @@ class OfflineSyncService {
             const { entry, result } = await supabaseService.insertAuditLog(rec.payload);
             return { id: rec.id, queuedAt: rec.createdAt, entry, ok: result.ok };
           } catch (err) {
-            console.warn('[Schivo 360 insertAuditLog isolated error]', rec.id, err);
+            safeLogger.warn('[Schivo 360 insertAuditLog isolated error]', rec.id, err);
             return { id: rec.id, queuedAt: rec.createdAt, entry: rec.payload, ok: false };
           }
         })
@@ -391,7 +392,7 @@ class OfflineSyncService {
             const { sig, result } = await supabaseService.insertElectronicSignature(rec.payload);
             return { id: rec.id, queuedAt: rec.createdAt, sig, ok: result.ok };
           } catch (err) {
-            console.warn('[Schivo 360 insertElectronicSignature isolated error]', rec.id, err);
+            safeLogger.warn('[Schivo 360 insertElectronicSignature isolated error]', rec.id, err);
             return { id: rec.id, queuedAt: rec.createdAt, sig: rec.payload, ok: false };
           }
         })
@@ -533,6 +534,7 @@ class OfflineSyncService {
 
       if (syncedCount > 0) {
         this.lastSyncedAt = formatClockNow();
+        notifyLiveBoardRefresh();
       }
       this.lastSyncSummary =
         failedCount > 0

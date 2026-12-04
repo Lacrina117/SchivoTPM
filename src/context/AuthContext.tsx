@@ -6,11 +6,17 @@ import {
   canUserViewMachineHistory,
   canUserViewPlantIncidents,
 } from '../types/database';
-import { supabaseService } from '../lib/supabase';
+import {
+  isSupabaseConfigured,
+  setActiveSessionToken,
+  supabaseService,
+} from '../lib/supabase';
+import { clearSensitiveLocalSessionArtifacts } from '../lib/offlineDb';
 import { getShiftHoursLabel } from '../utils/shiftHandoverCheck';
 
 const AUTH_STORAGE_KEY = 'schivo_tpm_auth_user_v1';
 const INACTIVITY_TIMEOUT_MS = 45 * 60 * 1000; // 45 minutos en pantallas interactivas
+const SERVER_SESSION_REVALIDATE_MS = 5 * 60 * 1000; // Re-validación Zero Trust cada 5 min
 
 export function isLiveBoardPath(pathname?: string): boolean {
   const path =
@@ -60,6 +66,14 @@ function loadPersistedUser(): AuthUser | null {
     const raw = localStorage.getItem(AUTH_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as AuthUser;
+    // Zero Trust: when Supabase is configured, reject any persisted session missing a server sessionToken
+    if (
+      isSupabaseConfigured &&
+      (typeof parsed?.sessionToken !== 'string' || parsed.sessionToken.trim().length < 32)
+    ) {
+      localStorage.removeItem(AUTH_STORAGE_KEY);
+      return null;
+    }
     if (parsed && parsed.employeeNumber && parsed.name && parsed.role) {
       const dept = normalizeDept(parsed.department);
       const activeDept = normalizeDept(parsed.activeDepartment ?? dept);
@@ -77,9 +91,14 @@ function loadPersistedUser(): AuthUser | null {
 }
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [user, setUser] = useState<AuthUser | null>(loadPersistedUser);
+  const [user, setUser] = useState<AuthUser | null>(() => {
+    const initial = loadPersistedUser();
+    setActiveSessionToken(initial?.sessionToken ?? null);
+    return initial;
+  });
 
   useEffect(() => {
+    setActiveSessionToken(user?.sessionToken ?? null);
     try {
       if (user) {
         localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(user));
@@ -91,11 +110,91 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [user]);
 
-  // Multi-tab session sync: logging out or switching accounts in one tab updates all open tabs
+  const logout = useCallback(() => {
+    setUser((prev) => {
+      if (prev?.sessionToken) {
+        void supabaseService.logoutSession(prev.sessionToken);
+      } else {
+        setActiveSessionToken(null);
+      }
+      return null;
+    });
+    void clearSensitiveLocalSessionArtifacts();
+  }, []);
+
+  // Zero Trust: Server-side session verification on mount, storage tamper, reconnect & periodic heartbeat.
+  // Never trusts localStorage role/department; always overwrites with authoritative server profile or forces logout.
+  const verifyServerSession = useCallback(async () => {
+    if (!isSupabaseConfigured || !user?.sessionToken) return;
+    const result = await supabaseService.validateSession(user.sessionToken);
+    if (!result.ok) {
+      logout();
+      return;
+    }
+    if (result.profile) {
+      const serverProf = result.profile;
+      const serverDept = normalizeDept(serverProf.department);
+      setUser((prev) => {
+        if (!prev || prev.sessionToken !== user.sessionToken) return prev;
+        const nextActiveDept =
+          serverProf.role === 'super_admin' ? prev.activeDepartment ?? serverDept : serverDept;
+        const nextShiftHours = normalizeShiftHours(serverProf.shift);
+        if (
+          prev.employeeNumber === serverProf.employeeNumber &&
+          prev.name === serverProf.name &&
+          prev.role === serverProf.role &&
+          prev.department === serverDept &&
+          prev.activeDepartment === nextActiveDept &&
+          prev.shift === serverProf.shift &&
+          prev.shiftHours === nextShiftHours &&
+          prev.title === serverProf.title &&
+          (prev.area ?? undefined) === (serverProf.area ?? undefined)
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          id: serverProf.id,
+          employeeNumber: serverProf.employeeNumber,
+          name: serverProf.name,
+          role: serverProf.role,
+          title: serverProf.title,
+          shift: serverProf.shift,
+          shiftHours: nextShiftHours,
+          department: serverDept,
+          activeDepartment: nextActiveDept,
+          area: serverProf.area,
+        };
+      });
+    }
+  }, [user?.sessionToken, logout]);
+
+  useEffect(() => {
+    if (!user?.sessionToken || !isSupabaseConfigured) return;
+    void verifyServerSession();
+
+    const intervalId = window.setInterval(() => {
+      void verifyServerSession();
+    }, SERVER_SESSION_REVALIDATE_MS);
+
+    const handleOnline = () => {
+      void verifyServerSession();
+    };
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [user?.sessionToken, verifyServerSession]);
+
+  // Multi-tab session sync & anti-tamper: re-validates with server whenever storage changes
   useEffect(() => {
     const handleStorage = (event: StorageEvent) => {
       if (event.key !== AUTH_STORAGE_KEY) return;
-      setUser(loadPersistedUser());
+      const next = loadPersistedUser();
+      setActiveSessionToken(next?.sessionToken ?? null);
+      setUser(next);
     };
     window.addEventListener('storage', handleStorage);
     return () => window.removeEventListener('storage', handleStorage);
@@ -113,6 +212,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       department,
     });
     if (res.user) {
+      setActiveSessionToken(res.user.sessionToken ?? null);
       setUser(res.user);
       return { ok: true };
     }
@@ -131,6 +231,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       department,
     });
     if (res.user) {
+      setActiveSessionToken(res.user.sessionToken ?? null);
       setUser(res.user);
       return { ok: true };
     }
@@ -177,18 +278,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
   }, []);
 
-  const logout = useCallback(() => {
-    setUser((prev) => {
-      if (prev?.sessionToken) {
-        void supabaseService.logoutSession(prev.sessionToken);
-      }
-      return null;
-    });
-  }, []);
-
   // Cierre de sesión automático por inactividad — EXENTO estrictamente en `/tablero-en-vivo`
   // para que la TV / monitor de piso permanezca encendido durante todo el turno sin cerrarse.
-  // Usa reloj de pared (`Date.now()`) para detectar inactividad incluso si la tablet entra en reposo.
   useEffect(() => {
     if (!user || typeof window === 'undefined') return;
 
@@ -249,7 +340,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     document.addEventListener('visibilitychange', handleResumeCheck);
     window.addEventListener('focus', handleResumeCheck);
 
-    // Also periodically verify pathname changes from SPA history.pushState & wall-clock drift
     const routeCheckInterval = window.setInterval(() => {
       if (isLiveBoardPath()) {
         lastActivityAt = Date.now();
