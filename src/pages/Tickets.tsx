@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
   Ban,
@@ -16,6 +17,7 @@ import {
   OctagonAlert,
   Plus,
   ShieldCheck,
+  Siren,
   Tag,
   UserCheck,
   Wrench,
@@ -42,7 +44,8 @@ import {
 } from '../types';
 
 export const Tickets: React.FC = () => {
-  const { user, isSuperAdmin, isSupervisor } = useAuth();
+  const navigate = useNavigate();
+  const { user, isSuperAdmin, isSupervisor, canReportPlantIncidents } = useAuth();
   const {
     findings: allFindings,
     assets,
@@ -324,6 +327,18 @@ export const Tickets: React.FC = () => {
             <Plus className="w-4 h-4 stroke-[2.5]" />
             <span>+ Nuevo Hallazgo / Reportar Falla</span>
           </button>
+
+          {canReportPlantIncidents && (
+            <button
+              type="button"
+              onClick={() => navigate('/incidencias-planta')}
+              title="Reportar apagón, falta de agua, combustible de montacargas o falta de químico"
+              className="h-10 px-4 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-xs sm:text-sm flex items-center gap-1.5 shadow-sm cursor-pointer transition-colors"
+            >
+              <Siren className="w-4 h-4 shrink-0" />
+              <span>Reportar Incidencia de Planta</span>
+            </button>
+          )}
 
           <button
             type="button"

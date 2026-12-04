@@ -1942,7 +1942,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return {
         ok: false,
         error:
-          'Solo los Líderes (Supervisores) de Maquinado o Calidad pueden reportar incidencias generales de planta.',
+          'Solo los Líderes (Supervisores) y Administradores pueden reportar incidencias generales de planta.',
       };
     }
 
@@ -1991,7 +1991,10 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       status: 'Activo',
       chemicalStatus,
       chemicalName,
-      department: user.department,
+      department:
+        user.role === 'super_admin'
+          ? user.activeDepartment ?? user.department
+          : user.department,
       shift: autoShift,
       reportedBy: `${user.name} (#${user.employeeNumber})`,
       reportedByEmployeeNumber: user.employeeNumber,

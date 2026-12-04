@@ -505,24 +505,24 @@ export interface PlantIncident extends SoftDeleteMetadata, EvidenceArchiveMetada
 }
 
 /**
- * STRICT PERMISSION: ONLY users with role `supervisor` (Líder) in `Maquinado` or `Calidad`
- * can see and access the "Reportar Problema de Planta" button/form.
+ * STRICT PERMISSION: ONLY Leaders (`supervisor`) and Administrators (`admin`, `super_admin`)
+ * can see and access the "Reportar Problema / Incidencia de Planta" button/form.
+ * Strictly hidden from operators (`maquinista`).
  */
 export function canUserReportPlantIncidents(user: Pick<AuthUser, 'role' | 'department'> | null): boolean {
   if (!user) return false;
   return (
-    user.role === 'supervisor' &&
-    PLANT_INCIDENT_ALLOWED_DEPARTMENTS.includes(user.department)
+    user.role === 'super_admin' ||
+    user.role === 'admin' ||
+    user.role === 'supervisor'
   );
 }
 
 /**
- * STRICT VISIBILITY: Leaders (`supervisor`) of `Maquinado` or `Calidad`, plus `super_admin`
+ * STRICT VISIBILITY: Leaders (`supervisor`) and Administrators (`admin`, `super_admin`)
  * can view, filter, and track/close plant incidents in `/supervision`.
  */
 export function canUserViewPlantIncidents(user: Pick<AuthUser, 'role' | 'department'> | null): boolean {
-  if (!user) return false;
-  if (user.role === 'super_admin') return true;
   return canUserReportPlantIncidents(user);
 }
 

@@ -151,7 +151,17 @@ export const PlantIncidents: React.FC = () => {
         <div className="space-y-1">
           <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400">
             <ShieldAlert className="w-3.5 h-3.5" />
-            <span>Incidencias de Planta · Líder {user.department}</span>
+            <span>
+              Incidencias de Planta ·{' '}
+              {user.role === 'super_admin'
+                ? 'Admin Principal'
+                : user.role === 'admin'
+                  ? 'Admin'
+                  : 'Líder'}{' '}
+              {user.role === 'super_admin'
+                ? user.activeDepartment ?? user.department
+                : user.department}
+            </span>
           </div>
           <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-[-0.025em]">
             Reportar Problema de Planta
