@@ -5,17 +5,25 @@ import {
   AlertTriangle,
   CalendarDays,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   CloudOff,
   Droplets,
+  Eye,
+  EyeOff,
   FileSpreadsheet,
   Filter,
+  Flame,
   FlaskConical,
   Fuel,
   Image as ImageIcon,
+  KeyRound,
+  Lock,
   PlayCircle,
   Plus,
   ShieldAlert,
+  ShieldCheck,
   Wrench,
   X,
   Zap,
@@ -24,9 +32,11 @@ import { useAuth } from '../context/AuthContext';
 import { useGemba } from '../context/GembaContext';
 import {
   PLANT_INCIDENT_CATEGORY_LIST,
+  isAssetMechanicalFault,
   type PlantIncident,
   type PlantIncidentStatus,
   type PlantIncidentType,
+  type PowerOutageWarmupChoice,
   type SupervisionDepartmentFilter,
 } from '../types/database';
 import { exportPlantIncidentsToCsv } from '../utils/reportExporter';
@@ -108,7 +118,7 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
 }) => {
   const navigate = useNavigate();
   const { user, isSuperAdmin, canReportPlantIncidents } = useAuth();
-  const { plantIncidents, updatePlantIncidentStatus, resolvePlantIncident } = useGemba();
+  const { assets, plantIncidents, updatePlantIncidentStatus, resolvePlantIncident } = useGemba();
 
   const [typeFilter, setTypeFilter] = useState<'Todas' | PlantIncidentType>('Todas');
   const [statusFilter, setStatusFilter] = useState<'Todos' | PlantIncidentStatus>('Todos');
@@ -116,6 +126,14 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
 
   const [closingIncident, setClosingIncident] = useState<PlantIncident | null>(null);
   const [resolutionNotes, setResolutionNotes] = useState('');
+  const [signaturePassword, setSignaturePassword] = useState('');
+  const [showSignaturePassword, setShowSignaturePassword] = useState(false);
+  const [batchWarmupChoice, setBatchWarmupChoice] = useState<PowerOutageWarmupChoice | ''>('');
+  const [perMachineWarmupOverrides, setPerMachineWarmupOverrides] = useState<
+    Record<string, PowerOutageWarmupChoice>
+  >({});
+  const [showPerMachineChoices, setShowPerMachineChoices] = useState(false);
+  const [closeModalError, setCloseModalError] = useState<string | null>(null);
   const [isProcessingId, setIsProcessingId] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; title: string } | null>(null);
 
@@ -145,17 +163,61 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
   const resolvedInPeriodCount = filteredIncidents.filter((i) => i.status === 'Resuelto').length;
 
   useEffect(() => {
-    if (activeCount === 0) return;
+    if (activeCount === 0 && !closingIncident) return;
     const id = window.setInterval(() => setNowTick(Date.now()), 1000);
     return () => window.clearInterval(id);
-  }, [activeCount]);
+  }, [activeCount, closingIncident]);
+
+  const closingAffectedMachines = useMemo(() => {
+    if (!closingIncident || closingIncident.type !== 'apagon_luz') return [];
+    return assets
+      .filter(
+        (a) =>
+          a.status === 'Detenida por Planta' &&
+          a.activePlantIncidentId === closingIncident.id
+      )
+      .sort((a, b) => a.code.localeCompare(b.code, 'es', { numeric: true }));
+  }, [assets, closingIncident]);
+
+  const closingProtectedMechanicalMachines = useMemo(() => {
+    if (!closingIncident || closingIncident.type !== 'apagon_luz') return [];
+    return assets.filter(
+      (a) => (a.department ?? 'Maquinado') === 'Maquinado' && isAssetMechanicalFault(a)
+    );
+  }, [assets, closingIncident]);
+
+  const closingElapsedMinutesExact = useMemo(() => {
+    if (!closingIncident) return 0;
+    const anchorIso = closingIncident.startedAtIso ?? closingIncident.createdAtIso;
+    return getIncidentElapsedSeconds(anchorIso, nowTick) / 60;
+  }, [closingIncident, nowTick]);
+
+  const closingPowerRule = useMemo<
+    'under_40' | 'supervisor_40_60' | 'mandatory_over_60' | null
+  >(() => {
+    if (!closingIncident || closingIncident.type !== 'apagon_luz') return null;
+    if (closingElapsedMinutesExact < 40) return 'under_40';
+    if (closingElapsedMinutesExact <= 60) return 'supervisor_40_60';
+    return 'mandatory_over_60';
+  }, [closingIncident, closingElapsedMinutesExact]);
+
+  const openCloseModal = (inc: PlantIncident) => {
+    setClosingIncident(inc);
+    setResolutionNotes('');
+    setSignaturePassword('');
+    setShowSignaturePassword(false);
+    setBatchWarmupChoice('');
+    setPerMachineWarmupOverrides({});
+    setShowPerMachineChoices(false);
+    setCloseModalError(null);
+  };
 
   const totalDowntimeSeconds = useMemo(() => {
     return filteredIncidents.reduce((acc, inc) => {
       if (inc.status === 'Resuelto') {
         return acc + (inc.durationSeconds ?? (inc.durationMinutes ?? 0) * 60);
       }
-      return acc + getIncidentElapsedSeconds(inc.createdAtIso, nowTick);
+      return acc + getIncidentElapsedSeconds(inc.startedAtIso ?? inc.createdAtIso, nowTick);
     }, 0);
   }, [filteredIncidents, nowTick]);
 
@@ -176,20 +238,60 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
   const handleConfirmResolve = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!closingIncident) return;
+    setCloseModalError(null);
+
+    const isPowerOutage = closingIncident.type === 'apagon_luz';
+    if (isPowerOutage) {
+      if (closingPowerRule === 'supervisor_40_60') {
+        const missingAny =
+          closingAffectedMachines.length > 0
+            ? closingAffectedMachines.some((m) => {
+                const choice = perMachineWarmupOverrides[m.id] ?? batchWarmupChoice;
+                return choice !== 'operate' && choice !== 'warmup';
+              })
+            : batchWarmupChoice !== 'operate' && batchWarmupChoice !== 'warmup';
+        if (missingAny) {
+          setCloseModalError(
+            'Duración entre 40 y 60 minutos: selecciona la decisión de Warm-Up (Operar directo o Enviar a Warm-Up) antes de firmar.'
+          );
+          return;
+        }
+      }
+      if (signaturePassword.trim().length < 4) {
+        setCloseModalError(
+          'Ingresa tu contraseña personal para completar la Firma Electrónica (21 CFR Part 11).'
+        );
+        return;
+      }
+    }
+
     setIsProcessingId(closingIncident.id);
     try {
       const res = await resolvePlantIncident(closingIncident.id, {
         resolutionNotes,
         resolvedBy: user ? `${user.name} (#${user.employeeNumber})` : undefined,
+        signaturePassword: isPowerOutage ? signaturePassword.trim() : undefined,
+        warmupDecisions:
+          isPowerOutage && closingPowerRule === 'supervisor_40_60'
+            ? {
+                default: batchWarmupChoice || undefined,
+                overrides: perMachineWarmupOverrides,
+              }
+            : undefined,
       });
       if (res.ok && res.incident) {
+        const summarySuffix = res.decisionSummary ? ` · ${res.decisionSummary}` : '';
         onNotify?.(
-          `Incidencia ${closingIncident.id} cerrada. Tiempo total de afectación: ${formatDurationHuman(res.incident.durationSeconds)}.`
+          `Incidencia ${closingIncident.id} cerrada. Tiempo total de afectación: ${formatDurationHuman(res.incident.durationSeconds)}${summarySuffix}.`
         );
         setClosingIncident(null);
         setResolutionNotes('');
+        setSignaturePassword('');
+        setBatchWarmupChoice('');
+        setPerMachineWarmupOverrides({});
+        setCloseModalError(null);
       } else if (res.error) {
-        onNotify?.(res.error);
+        setCloseModalError(res.error);
       }
     } finally {
       setIsProcessingId(null);
@@ -603,10 +705,7 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
                       <button
                         type="button"
                         disabled={isProcessingId === inc.id}
-                        onClick={() => {
-                          setClosingIncident(inc);
-                          setResolutionNotes('');
-                        }}
+                        onClick={() => openCloseModal(inc)}
                         className="min-h-11 px-4 rounded-xl bg-[#74B85B] hover:bg-[#5ea145] disabled:opacity-60 text-white font-black text-xs sm:text-sm inline-flex items-center gap-2 cursor-pointer transition-colors"
                       >
                         <PlayCircle className="w-4 h-4" />
@@ -628,49 +727,270 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
       {/* Resolve Plant Incident Modal */}
       {closingIncident && (
         <div
-          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
           onClick={() => setClosingIncident(null)}
         >
           <div
-            className="max-w-lg w-full rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800 shadow-2xl overflow-hidden"
+            className="max-w-xl w-full my-auto rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200/90 dark:border-slate-800 shadow-2xl overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-5 py-4 bg-[#091626] text-white flex items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm sm:text-base font-bold tracking-tight">Cerrar Incidencia de Planta</h3>
-                <p className="text-xs text-slate-400 mt-0.5">
+              <div className="min-w-0">
+                <h3 className="text-sm sm:text-base font-bold tracking-tight flex items-center gap-2">
+                  {closingIncident.type === 'apagon_luz' && (
+                    <Zap className="w-4 h-4 text-amber-400 shrink-0" />
+                  )}
+                  <span>
+                    {closingIncident.type === 'apagon_luz'
+                      ? 'Cerrar Falla Eléctrica y Definir Recuperación'
+                      : 'Cerrar Incidencia de Planta'}
+                  </span>
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5 truncate">
                   <span className="font-mono">{closingIncident.id}</span> · {closingIncident.title}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setClosingIncident(null)}
-                className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer transition-colors"
+                className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer transition-colors shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleConfirmResolve} className="p-5 space-y-4">
+            <form onSubmit={handleConfirmResolve} className="p-5 space-y-4 max-h-[82vh] overflow-y-auto">
               <div className="rounded-lg bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 p-3.5 flex items-center justify-between gap-3">
                 <div>
                   <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                    Duración de afectación a registrar
+                    Duración de afectación (validada en servidor)
                   </p>
                   <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
-                    Inicio: {formatDateTimeShort(closingIncident.createdAtIso, closingIncident.createdAt)}
+                    Inicio:{' '}
+                    {formatDateTimeShort(
+                      closingIncident.startedAtIso ?? closingIncident.createdAtIso,
+                      closingIncident.createdAt
+                    )}
                   </p>
                 </div>
                 <PlantIncidentLiveTimer
-                  createdAtIso={closingIncident.createdAtIso}
+                  createdAtIso={closingIncident.startedAtIso ?? closingIncident.createdAtIso}
                   highlight={closingIncident.type === 'apagon_luz'}
                 />
               </div>
 
+              {/* Power Outage Duration Rules (<40m / 40-60m / >60m) */}
               {closingIncident.type === 'apagon_luz' && (
-                <div className="rounded-lg bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 px-3.5 py-2.5 text-xs font-medium text-amber-800 dark:text-amber-200">
-                  Recuerda: tras restablecer energía, las máquinas CNC requieren de 1 a 2 horas de
-                  warm-up antes de recuperar productividad nominal.
+                <div className="space-y-3">
+                  {closingPowerRule === 'under_40' && (
+                    <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/35 border border-emerald-300 dark:border-emerald-700/60 p-3.5 space-y-1">
+                      <p className="text-xs font-extrabold uppercase tracking-wider text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
+                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                        Duración menor a 40 min — Sin Warm-Up requerido
+                      </p>
+                      <p className="text-xs text-emerald-900/90 dark:text-emerald-100/90 leading-relaxed">
+                        Al confirmar con tu Firma Electrónica,{' '}
+                        <strong>
+                          {closingAffectedMachines.length > 0
+                            ? `${closingAffectedMachines.length} máquina(s) en "Detenida por Planta"`
+                            : 'todas las máquinas CNC en "Detenida por Planta"'}
+                        </strong>{' '}
+                        regresarán automáticamente a estado <strong>Operativa</strong> y cerrarán
+                        su registro de tiempo muerto eléctrico.
+                      </p>
+                    </div>
+                  )}
+
+                  {closingPowerRule === 'supervisor_40_60' && (
+                    <div className="rounded-xl bg-amber-50/90 dark:bg-amber-950/30 border-2 border-amber-400 dark:border-amber-600/70 p-4 space-y-3">
+                      <div className="space-y-1">
+                        <p className="text-xs font-extrabold uppercase tracking-wider text-amber-900 dark:text-amber-300 flex items-center gap-1.5">
+                          <AlertTriangle className="w-4 h-4 shrink-0" />
+                          Duración entre 40 y 60 min — Decisión obligatoria del Líder/Supervisor
+                        </p>
+                        <p className="text-xs text-amber-900/90 dark:text-amber-100/90 leading-relaxed">
+                          Selecciona cómo se recuperarán las{' '}
+                          <strong>
+                            {closingAffectedMachines.length > 0
+                              ? `${closingAffectedMachines.length} máquina(s) CNC`
+                              : 'máquinas CNC'}
+                          </strong>{' '}
+                          afectadas por esta falla eléctrica antes de emitir tu Firma Electrónica:
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setBatchWarmupChoice('operate');
+                            setCloseModalError(null);
+                          }}
+                          className={`text-left rounded-xl p-3.5 border-2 transition-all cursor-pointer ${
+                            batchWarmupChoice === 'operate'
+                              ? 'bg-emerald-600 border-emerald-700 text-white shadow-sm'
+                              : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 hover:border-emerald-400'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2">
+                            <PlayCircle className="w-4 h-4 shrink-0" />
+                            <span className="text-xs sm:text-sm font-extrabold">
+                              Opción A — Poner en Operación (Empezar a maquinar sin Warm-Up)
+                            </span>
+                          </div>
+                          <p
+                            className={`text-[11px] mt-1 ${
+                              batchWarmupChoice === 'operate'
+                                ? 'text-emerald-50'
+                                : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            Las máquinas regresan directamente a Operativa y queda registrado bajo
+                            tu nombre que autorizaste arranque directo.
+                          </p>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setBatchWarmupChoice('warmup');
+                            setCloseModalError(null);
+                          }}
+                          className={`text-left rounded-xl p-3.5 border-2 transition-all cursor-pointer ${
+                            batchWarmupChoice === 'warmup'
+                              ? 'bg-amber-500 border-amber-600 text-slate-950 shadow-sm'
+                              : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 hover:border-amber-400'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2">
+                            <Flame className="w-4 h-4 shrink-0" />
+                            <span className="text-xs sm:text-sm font-extrabold">
+                              Opción B — Enviar a Warm-Up
+                            </span>
+                          </div>
+                          <p
+                            className={`text-[11px] mt-1 ${
+                              batchWarmupChoice === 'warmup'
+                                ? 'text-slate-900/90 font-medium'
+                                : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            Las máquinas pasan a &ldquo;En Warm-Up&rdquo; manteniendo el cronómetro
+                            de tiempo muerto corriendo sin reinicio hasta que cada operador confirme
+                            el término del calentamiento.
+                          </p>
+                        </button>
+                      </div>
+
+                      {closingAffectedMachines.length > 0 && (
+                        <div className="pt-1 border-t border-amber-300/60 dark:border-amber-700/50">
+                          <button
+                            type="button"
+                            onClick={() => setShowPerMachineChoices((prev) => !prev)}
+                            className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-900 dark:text-amber-300 hover:underline cursor-pointer"
+                          >
+                            {showPerMachineChoices ? (
+                              <ChevronUp className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            )}
+                            <span>
+                              Personalizar decisión máquina por máquina (
+                              {closingAffectedMachines.length} equipo(s))
+                            </span>
+                          </button>
+
+                          {showPerMachineChoices && (
+                            <div className="mt-2.5 space-y-2 max-h-44 overflow-y-auto pr-1">
+                              {closingAffectedMachines.map((machine) => {
+                                const effectiveChoice =
+                                  perMachineWarmupOverrides[machine.id] ?? batchWarmupChoice;
+                                return (
+                                  <div
+                                    key={machine.id}
+                                    className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-3 py-2 flex items-center justify-between gap-2"
+                                  >
+                                    <div className="min-w-0">
+                                      <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                                        {machine.name}
+                                      </p>
+                                      <p className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                                        {machine.code} · {machine.area}
+                                      </p>
+                                    </div>
+                                    <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-0.5 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setPerMachineWarmupOverrides((prev) => ({
+                                            ...prev,
+                                            [machine.id]: 'operate',
+                                          }));
+                                          setCloseModalError(null);
+                                        }}
+                                        className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                                          effectiveChoice === 'operate'
+                                            ? 'bg-emerald-600 text-white'
+                                            : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                                        }`}
+                                      >
+                                        Operar
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setPerMachineWarmupOverrides((prev) => ({
+                                            ...prev,
+                                            [machine.id]: 'warmup',
+                                          }));
+                                          setCloseModalError(null);
+                                        }}
+                                        className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                                          effectiveChoice === 'warmup'
+                                            ? 'bg-amber-500 text-slate-950'
+                                            : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                                        }`}
+                                      >
+                                        Warm-Up
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {closingPowerRule === 'mandatory_over_60' && (
+                    <div className="rounded-xl bg-orange-50 dark:bg-orange-950/35 border-2 border-orange-400 dark:border-orange-600/70 p-3.5 space-y-1.5">
+                      <p className="text-xs font-extrabold uppercase tracking-wider text-orange-800 dark:text-orange-300 flex items-center gap-1.5">
+                        <Flame className="w-4 h-4 shrink-0" />
+                        Duración mayor a 60 min — Warm-Up Obligatorio Automático
+                      </p>
+                      <p className="text-xs text-orange-950/90 dark:text-orange-100/90 leading-relaxed">
+                        Sin opción a omitir (forzado por servidor). Al firmar el cierre, las{' '}
+                        <strong>
+                          {closingAffectedMachines.length > 0
+                            ? `${closingAffectedMachines.length} máquina(s)`
+                            : 'todas las máquinas CNC'}
+                        </strong>{' '}
+                        en &ldquo;Detenida por Planta&rdquo; pasarán automáticamente a{' '}
+                        <strong>En Warm-Up</strong> y el cronómetro de tiempo muerto continuará
+                        corriendo sin interrupción hasta que cada operador confirme el término.
+                      </p>
+                    </div>
+                  )}
+
+                  {closingProtectedMechanicalMachines.length > 0 && (
+                    <div className="rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-3 py-2 text-[11px] text-slate-600 dark:text-slate-300">
+                      <strong>Equipos protegidos con Tarjeta Roja mecánica:</strong>{' '}
+                      {closingProtectedMechanicalMachines.map((m) => m.name).join(', ')} (permanecen
+                      en <strong>Con Falla</strong> sin modificarse).
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -679,13 +999,74 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
                   Acción realizada / Nota de cierre (Opcional)
                 </label>
                 <textarea
-                  rows={3}
+                  rows={2}
                   value={resolutionNotes}
                   onChange={(e) => setResolutionNotes(e.target.value)}
-                  placeholder="Ej. Suministro restablecido, cisterna llena, tanque de gas cambiado o químico surtido..."
+                  placeholder="Ej. Suministro eléctrico estabilizado por CFE / subestación verificada..."
                   className="w-full p-3 rounded-lg bg-white dark:bg-slate-900/90 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none focus:border-[#0E2A47] dark:focus:border-[#2E75B6] resize-none"
                 />
               </div>
+
+              {/* Mandatory 21 CFR Part 11 Electronic Signature for Power Outage Closure */}
+              {closingIncident.type === 'apagon_luz' && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2.5 dark:border-slate-800 dark:bg-slate-950/60">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="inline-flex items-center gap-1.5 font-bold text-slate-800 dark:text-slate-200">
+                      <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                      Firma Electrónica: {user?.name ?? 'Líder'} (#{user?.employeeNumber ?? '—'})
+                    </span>
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[#0E2A47] px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase text-[#92C020]">
+                      <KeyRound className="w-3 h-3" />
+                      21 CFR Part 11
+                    </span>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="outage-esig-password"
+                      className="flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wider text-slate-700 dark:text-slate-200"
+                    >
+                      <Lock className="w-3.5 h-3.5 text-slate-500" />
+                      Re-ingresa tu Contraseña para Firmar el Cierre{' '}
+                      <span className="text-rose-500">*</span>
+                    </label>
+                    <div className="relative">
+                      <input
+                        id="outage-esig-password"
+                        type={showSignaturePassword ? 'text' : 'password'}
+                        required
+                        maxLength={128}
+                        autoComplete="current-password"
+                        value={signaturePassword}
+                        onChange={(e) => {
+                          setSignaturePassword(e.target.value);
+                          setCloseModalError(null);
+                        }}
+                        placeholder="Contraseña personal del Líder / Supervisor"
+                        className="w-full rounded-lg border border-slate-300 bg-white py-2.5 pl-3.5 pr-10 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#2E75B6] focus:outline-none focus:ring-2 focus:ring-[#2E75B6]/20 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowSignaturePassword((prev) => !prev)}
+                        aria-label={showSignaturePassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        {showSignaturePassword ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {closeModalError && (
+                <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-700 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-300">
+                  {closeModalError}
+                </div>
+              )}
 
               <div className="flex items-center gap-2 pt-1">
                 <button
@@ -697,12 +1078,24 @@ export const PlantIncidentsPanel: React.FC<PlantIncidentsPanelProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={isProcessingId === closingIncident.id}
+                  disabled={
+                    isProcessingId === closingIncident.id ||
+                    (closingIncident.type === 'apagon_luz' &&
+                      (signaturePassword.trim().length < 4 ||
+                        (closingPowerRule === 'supervisor_40_60' &&
+                          closingAffectedMachines.length > 0 &&
+                          closingAffectedMachines.some((m) => {
+                            const c = perMachineWarmupOverrides[m.id] ?? batchWarmupChoice;
+                            return c !== 'operate' && c !== 'warmup';
+                          }))))
+                  }
                   className="flex-1 h-10 rounded-lg bg-[#0E2A47] hover:bg-[#163B63] dark:bg-[#2E75B6] dark:hover:bg-[#24629B] disabled:opacity-50 text-white font-semibold text-sm cursor-pointer transition-colors"
                 >
                   {isProcessingId === closingIncident.id
-                    ? 'Guardando cierre...'
-                    : 'Confirmar Cierre y Guardar Duración'}
+                    ? 'Validando firma y aplicando...'
+                    : closingIncident.type === 'apagon_luz'
+                      ? 'Firmar y Confirmar Cierre Eléctrico'
+                      : 'Confirmar Cierre y Guardar Duración'}
                 </button>
               </div>
             </form>

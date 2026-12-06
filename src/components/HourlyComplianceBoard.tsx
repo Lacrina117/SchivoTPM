@@ -3,6 +3,8 @@ import { MessageSquarePlus, Moon, Plus, Sun, X } from 'lucide-react';
 import { useGemba } from '../context/GembaContext';
 import {
   getAssetActiveFaultText,
+  isAssetInWarmup,
+  isAssetPlantStopped,
   isAssetStopped,
   type ShiftName,
   type SupervisionDepartmentFilter,
@@ -328,23 +330,57 @@ export const HourlyComplianceBoard: React.FC<HourlyComplianceBoardProps> = ({
                       </div>
                       {stopped && faultDesc && (
                         <div
-                          title={`Detenida por falla: ${faultDesc}`}
-                          className="text-[10px] font-bold text-rose-600 dark:text-rose-400 truncate max-w-44 mt-0.5"
+                          title={`${
+                            isAssetInWarmup(asset)
+                              ? 'En Warm-Up'
+                              : isAssetPlantStopped(asset)
+                                ? 'Paro eléctrico'
+                                : 'Detenida por falla'
+                          }: ${faultDesc}`}
+                          className={`text-[10px] font-bold truncate max-w-44 mt-0.5 ${
+                            isAssetInWarmup(asset)
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-rose-600 dark:text-rose-400'
+                          }`}
                         >
-                          Detenida por falla: {faultDesc}
+                          {isAssetInWarmup(asset)
+                            ? `En Warm-Up: ${faultDesc}`
+                            : isAssetPlantStopped(asset)
+                              ? 'Paro por falla eléctrica'
+                              : `Detenida por falla: ${faultDesc}`}
                         </div>
                       )}
                     </td>
                     {stopped && cells.every((c) => c === 'stopped') ? (
                       <td colSpan={SHIFT_HOURS.length} className="p-0">
                         <div
-                          title={`Detenida por falla: ${faultDesc ?? 'Fuera de servicio'} (Exenta de TPM)`}
-                          className="h-9 px-3 rounded-lg bg-rose-950/90 dark:bg-rose-950/80 border border-rose-500/50 text-rose-100 flex items-center justify-between gap-2 text-[11px] font-bold"
+                          title={`${
+                            isAssetInWarmup(asset)
+                              ? 'En Warm-Up'
+                              : isAssetPlantStopped(asset)
+                                ? 'Paro por falla eléctrica'
+                                : 'Detenida por falla'
+                          }: ${faultDesc ?? 'Fuera de servicio'} (Exenta de TPM)`}
+                          className={`h-9 px-3 rounded-lg border flex items-center justify-between gap-2 text-[11px] font-bold ${
+                            isAssetInWarmup(asset)
+                              ? 'bg-amber-950/85 border-amber-500/60 text-amber-100'
+                              : 'bg-rose-950/90 dark:bg-rose-950/80 border-rose-500/50 text-rose-100'
+                          }`}
                         >
                           <span className="truncate">
-                            Detenida por falla: {faultDesc}
+                            {isAssetInWarmup(asset)
+                              ? `En Warm-Up: ${faultDesc}`
+                              : isAssetPlantStopped(asset)
+                                ? `Paro por falla eléctrica: ${faultDesc}`
+                                : `Detenida por falla: ${faultDesc}`}
                           </span>
-                          <span className="px-2 py-0.5 rounded bg-rose-600 text-white text-[10px] font-extrabold uppercase shrink-0">
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-extrabold uppercase shrink-0 ${
+                              isAssetInWarmup(asset)
+                                ? 'bg-amber-500 text-slate-950'
+                                : 'bg-rose-600 text-white'
+                            }`}
+                          >
                             Exenta de TPM
                           </span>
                         </div>

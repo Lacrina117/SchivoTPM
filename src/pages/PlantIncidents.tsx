@@ -22,6 +22,7 @@ import {
   PLANT_INCIDENT_CATEGORIES,
   PLANT_INCIDENT_CATEGORY_LIST,
   getChemicalIncidentImpact,
+  isAssetMechanicalFault,
   type ChemicalStockStatus,
   type PlantIncidentType,
 } from '../types/database';
@@ -46,7 +47,14 @@ function getCategoryIcon(type: PlantIncidentType) {
 export const PlantIncidents: React.FC = () => {
   const navigate = useNavigate();
   const { user, canReportPlantIncidents } = useAuth();
-  const { plantIncidents, createPlantIncident, isOnline } = useGemba();
+  const { assets, plantIncidents, createPlantIncident, isOnline } = useGemba();
+
+  const machiningShutdownPreview = useMemo(() => {
+    const machining = assets.filter((a) => (a.department ?? 'Maquinado') === 'Maquinado');
+    const willStop = machining.filter((a) => !isAssetMechanicalFault(a));
+    const protectedFaults = machining.filter((a) => isAssetMechanicalFault(a));
+    return { willStop, protectedFaults };
+  }, [assets]);
 
   const [selectedType, setSelectedType] = useState<PlantIncidentType | null>(null);
   const [chemicalStatus, setChemicalStatus] = useState<ChemicalStockStatus>('agotado');
@@ -59,6 +67,8 @@ export const PlantIncidents: React.FC = () => {
     id: string;
     title: string;
     offline: boolean;
+    affectedMachinesCount?: number;
+    protectedFaultMachinesCount?: number;
   } | null>(null);
 
   const [clockTick, setClockTick] = useState(() => Math.floor(Date.now() / 30000));
@@ -133,6 +143,8 @@ export const PlantIncidents: React.FC = () => {
         id: res.incident.id,
         title: res.incident.title,
         offline: !res.incident.synced,
+        affectedMachinesCount: res.affectedMachinesCount,
+        protectedFaultMachinesCount: res.protectedFaultMachinesCount,
       });
       setSelectedType(null);
       setChemicalStatus('agotado');
@@ -202,6 +214,16 @@ export const PlantIncidents: React.FC = () => {
                   ? 'Guardada localmente (Offline). Se sincronizará automáticamente con Supabase al reconectar.'
                   : 'Sincronizada en tiempo real con Supervisión y Gerencia.'}
               </p>
+              {createdNotice.affectedMachinesCount !== undefined && (
+                <p className="text-xs font-extrabold text-rose-700 dark:text-rose-300 mt-1">
+                  Paro masivo ejecutado: {createdNotice.affectedMachinesCount} máquina(s) CNC
+                  pasaron a &ldquo;Detenida por Planta&rdquo;
+                  {createdNotice.protectedFaultMachinesCount &&
+                  createdNotice.protectedFaultMachinesCount > 0
+                    ? ` · ${createdNotice.protectedFaultMachinesCount} equipo(s) con Tarjeta Roja mecánica protegidos sin cambios.`
+                    : '.'}
+                </p>
+              )}
             </div>
           </div>
           <button
@@ -401,11 +423,22 @@ export const PlantIncidents: React.FC = () => {
                 </div>
                 <p className="text-xs sm:text-sm font-bold leading-snug">{activeImpactText}</p>
                 {selectedType === 'apagon_luz' && (
-                  <p className="text-xs font-extrabold flex items-center gap-1.5 pt-0.5">
-                    <Clock className="w-3.5 h-3.5" />
-                    Al enviar este reporte iniciará automáticamente el cronómetro del apagón hasta
-                    que se marque como estabilizado/resuelto.
-                  </p>
+                  <div className="space-y-1 pt-0.5">
+                    <p className="text-xs font-extrabold flex items-center gap-1.5">
+                      <Clock className="w-3.5 h-3.5 shrink-0" />
+                      Paro masivo automático: {machiningShutdownPreview.willStop.length} máquina(s)
+                      CNC activas de Maquinado pasarán automáticamente a &ldquo;Detenida por
+                      Planta&rdquo; con cronómetro continuo.
+                    </p>
+                    {machiningShutdownPreview.protectedFaults.length > 0 && (
+                      <p className="text-[11px] font-semibold opacity-90">
+                        Protección activa: {machiningShutdownPreview.protectedFaults.length}{' '}
+                        equipo(s) con Tarjeta Roja mecánica (
+                        {machiningShutdownPreview.protectedFaults.map((m) => m.name).join(', ')})
+                        permanecerán intactos en &ldquo;Con Falla&rdquo;.
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
             </div>

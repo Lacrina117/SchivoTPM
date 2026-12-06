@@ -11,6 +11,7 @@ import {
   Cpu,
   FileDown,
   FileText,
+  Flame,
   History,
   Image as ImageIcon,
   Plus,
@@ -20,6 +21,7 @@ import {
   Trash2,
   Wrench,
   X,
+  Zap,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useGemba } from '../context/GembaContext';
@@ -27,17 +29,22 @@ import { ArchivedEvidenceCard } from '../components/ArchivedEvidenceCard';
 import { ReferenceImageModal } from '../components/ReferenceImageModal';
 import { exportMachineDossierToPdf } from '../utils/reportExporter';
 import {
+  translateWarmupRequirement,
+  translateWarmupStatus,
+} from '../utils/reportFormatter';
+import {
   MAINTENANCE_NOTE_TYPES,
   formatTemplateRevision,
   resolveAssetTemplateId,
   type AuditRun,
   type Finding,
   type MachineMaintenanceNote,
+  type MachinePowerDowntimeLog,
   type MaintenanceNoteType,
 } from '../types/database';
 
 type PeriodFilter = '30d' | '90d' | 'all';
-type EventTypeFilter = 'all' | 'findings' | 'audits' | 'notes';
+type EventTypeFilter = 'all' | 'findings' | 'power' | 'audits' | 'notes';
 
 interface RecurringFaultAlert {
   key: string;
@@ -48,6 +55,13 @@ interface RecurringFaultAlert {
 
 type TimelineEntry =
   | { kind: 'finding'; id: string; timestampMs: number; formattedDate: string; data: Finding }
+  | {
+      kind: 'power';
+      id: string;
+      timestampMs: number;
+      formattedDate: string;
+      data: MachinePowerDowntimeLog;
+    }
   | { kind: 'audit'; id: string; timestampMs: number; formattedDate: string; data: AuditRun }
   | {
       kind: 'note';
@@ -124,6 +138,50 @@ function normalizeFaultGroupKey(title: string): { key: string; display: string }
   return { key, display };
 }
 
+function computePowerLogMinutes(
+  log: MachinePowerDowntimeLog,
+  nowMs: number
+): { outageMinutes: number; warmupMinutes: number; totalMinutes: number; isLive: boolean } {
+  const startMs = getTimestampMs(log.outageStartedAt);
+  const resolvedMs = getTimestampMs(log.outageResolvedAt);
+  const warmupStartMs = getTimestampMs(log.warmupStartedAt || log.outageResolvedAt);
+
+  if (!log.outageResolvedAt) {
+    // Still in active outage
+    const liveOutage = startMs > 0 ? Math.max(0, Math.round((nowMs - startMs) / 60000)) : log.outageMinutes;
+    return { outageMinutes: liveOutage, warmupMinutes: 0, totalMinutes: liveOutage, isLive: true };
+  }
+
+  if (log.warmupStatus === 'pending') {
+    // Outage ended, machine currently in Warm-Up
+    const outageMins =
+      log.outageMinutes > 0
+        ? log.outageMinutes
+        : startMs > 0 && resolvedMs >= startMs
+          ? Math.max(0, Math.round((resolvedMs - startMs) / 60000))
+          : 0;
+    const liveWarmup =
+      warmupStartMs > 0 ? Math.max(0, Math.round((nowMs - warmupStartMs) / 60000)) : 0;
+    const total = Math.max(
+      outageMins + liveWarmup,
+      startMs > 0 ? Math.round((nowMs - startMs) / 60000) : outageMins + liveWarmup
+    );
+    return {
+      outageMinutes: outageMins,
+      warmupMinutes: liveWarmup,
+      totalMinutes: total,
+      isLive: true,
+    };
+  }
+
+  return {
+    outageMinutes: log.outageMinutes,
+    warmupMinutes: log.warmupMinutes,
+    totalMinutes: Math.max(log.totalDowntimeMinutes, log.outageMinutes + log.warmupMinutes),
+    isLive: false,
+  };
+}
+
 export const MachineHistory: React.FC = () => {
   const { assetId } = useParams<{ assetId: string }>();
   const navigate = useNavigate();
@@ -134,6 +192,7 @@ export const MachineHistory: React.FC = () => {
     findings,
     auditRuns,
     machineNotes,
+    machinePowerDowntimeLogs,
     addMachineNote,
     deleteMachineNote,
   } = useGemba();
@@ -207,6 +266,11 @@ export const MachineHistory: React.FC = () => {
     return machineNotes.filter((n) => n.assetId === asset.id);
   }, [machineNotes, asset]);
 
+  const machinePowerLogsAll = useMemo(() => {
+    if (!asset) return [];
+    return machinePowerDowntimeLogs.filter((l) => l.machineId === asset.id);
+  }, [machinePowerDowntimeLogs, asset]);
+
   // Period cutoff
   const periodCutoffMs = useMemo(() => {
     if (period === '30d') return nowMs - 30 * 24 * 60 * 60 * 1000;
@@ -245,6 +309,14 @@ export const MachineHistory: React.FC = () => {
     });
   }, [machineNotesAll, periodCutoffMs]);
 
+  const periodPowerLogs = useMemo(() => {
+    if (periodCutoffMs === 0) return machinePowerLogsAll;
+    return machinePowerLogsAll.filter((l) => {
+      const ts = getTimestampMs(l.outageStartedAt);
+      return ts === 0 || ts >= periodCutoffMs;
+    });
+  }, [machinePowerLogsAll, periodCutoffMs]);
+
   // 4 Equipment Health KPIs
   const healthKpis = useMemo(() => {
     const totalFindings = periodFindings.length;
@@ -253,11 +325,25 @@ export const MachineHistory: React.FC = () => {
       (f) => f.status !== 'Resuelto' && (f.status as string) !== 'Cerrado'
     );
 
-    // Accumulated downtime: real sum of minutes on critical faults in period
+    // Accumulated mechanical downtime: real sum of minutes on critical faults in period
     const criticalDowntimeMinutes = criticalFindings.reduce((sum, f) => {
       const mins = computeFindingRepairMinutes(f, nowMs);
       return sum + (mins ?? 0);
     }, 0);
+
+    // Accumulated external electrical / warm-up downtime from machine_power_downtime_logs
+    const powerTotals = periodPowerLogs.reduce(
+      (acc, log) => {
+        const calc = computePowerLogMinutes(log, nowMs);
+        acc.outage += calc.outageMinutes;
+        acc.warmup += calc.warmupMinutes;
+        acc.total += calc.totalMinutes;
+        return acc;
+      },
+      { outage: 0, warmup: 0, total: 0 }
+    );
+
+    const combinedDowntimeMinutes = criticalDowntimeMinutes + powerTotals.total;
 
     // MTTR: mean time to repair on resolved findings (or findings with recorded responseMinutes)
     const repairDurations: number[] = [];
@@ -283,12 +369,18 @@ export const MachineHistory: React.FC = () => {
       criticalCount: criticalFindings.length,
       nonCriticalCount: totalFindings - criticalFindings.length,
       openCount: openFindings.length,
-      downtimeMinutes: criticalDowntimeMinutes,
-      downtimeLabel: formatMinutesHuman(criticalDowntimeMinutes),
+      mechanicalDowntimeMinutes: criticalDowntimeMinutes,
+      mechanicalDowntimeLabel: formatMinutesHuman(criticalDowntimeMinutes),
+      powerOutageMinutes: powerTotals.outage,
+      powerWarmupMinutes: powerTotals.warmup,
+      powerTotalMinutes: powerTotals.total,
+      powerDowntimeLabel: formatMinutesHuman(powerTotals.total),
+      downtimeMinutes: combinedDowntimeMinutes,
+      downtimeLabel: formatMinutesHuman(combinedDowntimeMinutes),
       mttrMinutes,
       mttrLabel: mttrMinutes !== null ? formatMinutesHuman(mttrMinutes) : 'Sin cierres',
     };
-  }, [periodFindings, nowMs]);
+  }, [periodFindings, periodPowerLogs, nowMs]);
 
   // Automatic Repetitive Fault Detection: 3+ occurrences of same point/fault in the last 30 days
   const recurringFaultAlerts = useMemo<RecurringFaultAlert[]>(() => {
@@ -349,6 +441,16 @@ export const MachineHistory: React.FC = () => {
       });
     }
 
+    for (const p of periodPowerLogs) {
+      entries.push({
+        kind: 'power',
+        id: `power-${p.id}`,
+        timestampMs: getTimestampMs(p.outageStartedAt),
+        formattedDate: formatFullDateTime(p.outageStartedAt),
+        data: p,
+      });
+    }
+
     for (const n of periodNotes) {
       entries.push({
         kind: 'note',
@@ -363,13 +465,14 @@ export const MachineHistory: React.FC = () => {
       if (b.timestampMs !== a.timestampMs) return b.timestampMs - a.timestampMs;
       return b.id.localeCompare(a.id);
     });
-  }, [periodFindings, periodAudits, periodNotes]);
+  }, [periodFindings, periodPowerLogs, periodAudits, periodNotes]);
 
   // Apply keyword search + type filter
   const filteredTimeline = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return fullTimeline.filter((entry) => {
       if (typeFilter === 'findings' && entry.kind !== 'finding') return false;
+      if (typeFilter === 'power' && entry.kind !== 'power') return false;
       if (typeFilter === 'audits' && entry.kind !== 'audit') return false;
       if (typeFilter === 'notes' && entry.kind !== 'note') return false;
 
@@ -386,6 +489,17 @@ export const MachineHistory: React.FC = () => {
           (f.resolvedBy ?? '').toLowerCase().includes(q) ||
           f.severity.toLowerCase().includes(q) ||
           f.status.toLowerCase().includes(q)
+        );
+      }
+      if (entry.kind === 'power') {
+        const p = entry.data;
+        return (
+          p.plantIncidentId.toLowerCase().includes(q) ||
+          'electrico apagon luz warm-up warmup'.includes(q) ||
+          translateWarmupRequirement(p.warmupRequirement).toLowerCase().includes(q) ||
+          translateWarmupStatus(p.warmupStatus).toLowerCase().includes(q) ||
+          (p.warmupDecisionByName ?? '').toLowerCase().includes(q) ||
+          (p.completedByName ?? '').toLowerCase().includes(q)
         );
       }
       if (entry.kind === 'audit') {
@@ -456,6 +570,8 @@ export const MachineHistory: React.FC = () => {
         criticalFindings: healthKpis.criticalCount,
         openFindings: healthKpis.openCount,
         downtimeLabel: healthKpis.downtimeLabel,
+        powerDowntimeLabel:
+          healthKpis.powerTotalMinutes > 0 ? healthKpis.powerDowntimeLabel : undefined,
         mttrLabel: healthKpis.mttrLabel,
       },
       recurringAlerts: recurringFaultAlerts.map((a) => ({
@@ -474,6 +590,26 @@ export const MachineHistory: React.FC = () => {
               ? isResolved
                 ? formatMinutesHuman(mins)
                 : `En curso (${formatMinutesHuman(mins)})`
+              : '—',
+        };
+      }),
+      powerEvents: periodPowerLogs.map((log) => {
+        const calc = computePowerLogMinutes(log, nowMs);
+        return {
+          formattedDate: formatFullDateTime(log.outageStartedAt),
+          incidentId: log.plantIncidentId,
+          outageMinutes: calc.outageMinutes,
+          warmupRequirementLabel: translateWarmupRequirement(log.warmupRequirement),
+          supervisorDecisionBy: log.warmupDecisionByName
+            ? `${log.warmupDecisionByName}${log.warmupDecisionById ? ` (#${log.warmupDecisionById})` : ''}`
+            : 'Regla automática',
+          warmupStatusLabel: translateWarmupStatus(log.warmupStatus),
+          warmupMinutes: calc.warmupMinutes,
+          totalDowntimeMinutes: calc.totalMinutes,
+          completedBy: log.completedByName
+            ? `${log.completedByName}${log.completedById ? ` (#${log.completedById})` : ''}`
+            : log.warmupStatus === 'pending'
+              ? 'En curso'
               : '—',
         };
       }),
@@ -519,7 +655,7 @@ export const MachineHistory: React.FC = () => {
           dot: 'bg-emerald-500',
           text: 'text-emerald-700 dark:text-emerald-400',
         }
-      : asset.status === 'Advertencia'
+      : asset.status === 'Advertencia' || asset.status === 'En Warm-Up'
         ? {
             badge: 'bg-amber-50 dark:bg-amber-500/15 border-amber-200 dark:border-amber-500/30 text-amber-800 dark:text-amber-300',
             dot: 'bg-amber-500',
@@ -708,7 +844,12 @@ export const MachineHistory: React.FC = () => {
               {healthKpis.downtimeLabel}
             </p>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Paro real acumulado por fallas críticas ({periodLabel.toLowerCase()})
+              Mecánico: <strong className="font-mono text-slate-700 dark:text-slate-200">{healthKpis.mechanicalDowntimeLabel}</strong>
+              {' · '}
+              Eléctrico / Warm-Up:{' '}
+              <strong className="font-mono text-amber-700 dark:text-amber-400">
+                {healthKpis.powerDowntimeLabel}
+              </strong>
             </p>
           </div>
 
@@ -955,6 +1096,11 @@ export const MachineHistory: React.FC = () => {
                 count: periodFindings.length,
               },
               {
+                id: 'power',
+                label: 'Paros Eléctricos / Warm-Up',
+                count: periodPowerLogs.length,
+              },
+              {
                 id: 'audits',
                 label: 'Auditorías TPM/5S',
                 count: periodAudits.length,
@@ -1023,6 +1169,126 @@ export const MachineHistory: React.FC = () => {
         ) : (
           <div className="relative pl-6 sm:pl-8 space-y-4 before:content-[''] before:absolute before:left-2.5 sm:before:left-3 before:top-2 before:bottom-2 before:w-0.5 before:bg-slate-200 dark:before:bg-slate-800">
             {filteredTimeline.map((entry) => {
+              if (entry.kind === 'power') {
+                const p = entry.data;
+                const calc = computePowerLogMinutes(p, nowMs);
+                const isPendingWarmup = p.warmupStatus === 'pending';
+                const isOngoingOutage = !p.outageResolvedAt;
+
+                return (
+                  <article
+                    key={entry.id}
+                    className={`relative rounded-xl border p-4 sm:p-5 space-y-3 ${
+                      isOngoingOutage
+                        ? 'bg-rose-50/60 dark:bg-rose-950/25 border-rose-300 dark:border-rose-500/50'
+                        : isPendingWarmup
+                          ? 'bg-amber-50/70 dark:bg-amber-950/25 border-amber-300 dark:border-amber-500/50'
+                          : 'bg-slate-50/60 dark:bg-slate-900/50 border-slate-200/90 dark:border-slate-800'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`absolute -left-[22px] sm:-left-[28px] top-5 w-4 h-4 rounded-full ring-4 ring-white dark:ring-[#0F1928] ${
+                        isOngoingOutage
+                          ? 'bg-rose-600'
+                          : isPendingWarmup
+                            ? 'bg-amber-500'
+                            : 'bg-orange-500'
+                      }`}
+                    />
+
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-orange-100 dark:bg-orange-500/20 text-orange-800 dark:text-orange-300 text-[11px] font-bold">
+                            <Zap className="w-3 h-3" />
+                            Causa Externa · Falla Eléctrica / Warm-Up
+                          </span>
+                          <span className="font-mono text-xs font-semibold text-slate-500 dark:text-slate-400">
+                            {p.plantIncidentId}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                              isOngoingOutage
+                                ? 'bg-rose-600 text-white'
+                                : isPendingWarmup
+                                  ? 'bg-amber-500 text-slate-950'
+                                  : 'bg-emerald-100 dark:bg-emerald-500/20 text-emerald-800 dark:text-emerald-300'
+                            }`}
+                          >
+                            {isOngoingOutage
+                              ? 'Apagón en curso'
+                              : translateWarmupStatus(p.warmupStatus)}
+                          </span>
+                        </div>
+                        <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
+                          Paro Masivo por Falla Eléctrica ({translateWarmupRequirement(p.warmupRequirement)})
+                        </h3>
+                      </div>
+
+                      <div className="text-right shrink-0">
+                        <p className="font-mono text-xs font-semibold text-slate-500 dark:text-slate-400">
+                          {entry.formattedDate}
+                        </p>
+                        <p className="inline-flex items-center gap-1 text-xs font-mono font-extrabold text-amber-700 dark:text-amber-400 mt-0.5">
+                          <Clock className="w-3.5 h-3.5" />
+                          Total: {formatMinutesHuman(calc.totalMinutes)}
+                          {calc.isLive ? ' (en vivo)' : ''}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Breakdown Grid: Outage vs Supervisor Decision vs Warm-Up */}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                      <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3 py-2">
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                          1. Tiempo de Apagón
+                        </p>
+                        <p className="font-mono text-sm font-extrabold text-rose-600 dark:text-rose-400 mt-0.5">
+                          {formatMinutesHuman(calc.outageMinutes)}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          {p.outageResolvedAt
+                            ? `Restablecida: ${formatFullDateTime(p.outageResolvedAt)}`
+                            : 'Energía pendiente'}
+                        </p>
+                      </div>
+
+                      <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3 py-2">
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                          2. Decisión Supervisor
+                        </p>
+                        <p className="font-bold text-slate-800 dark:text-slate-200 mt-0.5">
+                          {translateWarmupStatus(p.warmupStatus)}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          {p.warmupDecisionByName
+                            ? `${p.warmupDecisionByName}${p.warmupDecisionById ? ` (#${p.warmupDecisionById})` : ''}`
+                            : 'Pendiente de cierre'}
+                        </p>
+                      </div>
+
+                      <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3 py-2">
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                          <Flame className="w-3 h-3 text-amber-500" />
+                          3. Tiempo de Warm-Up
+                        </p>
+                        <p className="font-mono text-sm font-extrabold text-amber-700 dark:text-amber-400 mt-0.5">
+                          {formatMinutesHuman(calc.warmupMinutes)}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          {p.completedByName
+                            ? `Liberó: ${p.completedByName}${p.completedById ? ` (#${p.completedById})` : ''}`
+                            : isPendingWarmup
+                              ? 'Calentando en curso'
+                              : 'Sin Warm-Up'}
+                        </p>
+                      </div>
+                    </div>
+                  </article>
+                );
+              }
+
               if (entry.kind === 'finding') {
                 const f = entry.data;
                 const isCritical = f.severity === 'Critica';

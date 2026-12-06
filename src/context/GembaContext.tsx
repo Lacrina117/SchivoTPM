@@ -15,14 +15,17 @@ import type {
   Finding,
   FindingStatus,
   MachineMaintenanceNote,
+  MachinePowerDowntimeLog,
   MaintenanceNoteType,
   PlantArea,
   PlantIncident,
   PlantIncidentStatus,
   PlantIncidentType,
+  PowerOutageWarmupChoice,
   ShiftName,
   TpmTemplate,
   UserRole,
+  WarmupRequirement,
   WeeklyCompliancePoint,
 } from '../types';
 import {
@@ -32,6 +35,9 @@ import {
   canUserViewMachineHistory,
   canUserViewPlantIncidents,
   getChemicalIncidentImpact,
+  isAssetInWarmup,
+  isAssetMechanicalFault,
+  isAssetPlantStopped,
   isAssetStopped,
   resolveAssetTemplateId,
   tpmTemplateToAuditTemplate,
@@ -132,6 +138,13 @@ export interface CreatePlantIncidentPayload {
 export interface ResolvePlantIncidentPayload {
   resolutionNotes?: string;
   resolvedBy?: string;
+  /** Personal password for 21 CFR Part 11 electronic signature (required when closing power outages) */
+  signaturePassword?: string;
+  /** Supervisor Warm-Up decision for 40-60 min power outages */
+  warmupDecisions?: {
+    default?: PowerOutageWarmupChoice;
+    overrides?: Record<string, PowerOutageWarmupChoice>;
+  };
 }
 
 export interface CreateMachineNotePayload {
@@ -153,6 +166,7 @@ interface GembaContextValue {
   auditRuns: AuditRun[];
   plantIncidents: PlantIncident[];
   machineNotes: MachineMaintenanceNote[];
+  machinePowerDowntimeLogs: MachinePowerDowntimeLog[];
   auditLogs: AuditLogEntry[];
   electronicSignatures: ElectronicSignatureEntry[];
   weeklyData: WeeklyCompliancePoint[];
@@ -197,7 +211,13 @@ interface GembaContextValue {
   cancelFinding: (findingId: string, reason: string) => Promise<{ ok: boolean; error?: string }>;
   createPlantIncident: (
     payload: CreatePlantIncidentPayload
-  ) => Promise<{ ok: boolean; error?: string; incident?: PlantIncident }>;
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    incident?: PlantIncident;
+    affectedMachinesCount?: number;
+    protectedFaultMachinesCount?: number;
+  }>;
   updatePlantIncidentStatus: (
     incidentId: string,
     status: Extract<PlantIncidentStatus, 'Activo' | 'En Atención'>,
@@ -206,7 +226,23 @@ interface GembaContextValue {
   resolvePlantIncident: (
     incidentId: string,
     payload?: ResolvePlantIncidentPayload
-  ) => Promise<{ ok: boolean; error?: string; incident?: PlantIncident }>;
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    incident?: PlantIncident;
+    decisionSummary?: string;
+    operationalCount?: number;
+    warmupCount?: number;
+    signatureId?: string;
+  }>;
+  completeMachineWarmup: (machineId: string) => Promise<{
+    ok: boolean;
+    error?: string;
+    outageMinutes?: number;
+    warmupMinutes?: number;
+    totalDowntimeMinutes?: number;
+    totalDowntimeLabel?: string;
+  }>;
   addMachineNote: (
     payload: CreateMachineNotePayload
   ) => Promise<{ ok: boolean; error?: string; note?: MachineMaintenanceNote }>;
@@ -384,6 +420,9 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [auditRuns, setAuditRuns] = useState<AuditRun[]>(INITIAL_AUDIT_RUNS);
   const [plantIncidents, setPlantIncidents] = useState<PlantIncident[]>([]);
   const [machineNotes, setMachineNotes] = useState<MachineMaintenanceNote[]>([]);
+  const [machinePowerDowntimeLogs, setMachinePowerDowntimeLogs] = useState<
+    MachinePowerDowntimeLog[]
+  >([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [electronicSignatures, setElectronicSignatures] = useState<ElectronicSignatureEntry[]>([]);
   const [simulatedOffline, setSimulatedOffline] = useState<boolean>(false);
@@ -459,6 +498,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       dbMachineNotes,
       dbAuditLogs,
       dbElectronicSignatures,
+      dbPowerDowntimeLogs,
     ] = await Promise.all([
       offlineDb.profiles.toArray(),
       offlineDb.assets.toArray(),
@@ -469,6 +509,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       offlineDb.machineNotes.toArray(),
       offlineDb.auditLogs.toArray(),
       offlineDb.electronicSignatures.toArray(),
+      offlineDb.machinePowerDowntimeLogs.toArray(),
     ]);
 
     // Ignore out-of-order stale reads if a newer refresh already started
@@ -544,6 +585,13 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return tb !== ta ? tb - ta : b.id.localeCompare(a.id);
       })
     );
+    setMachinePowerDowntimeLogs(
+      [...dbPowerDowntimeLogs].sort((a, b) => {
+        const ta = Date.parse(a.outageStartedAt || '') || 0;
+        const tb = Date.parse(b.outageStartedAt || '') || 0;
+        return tb !== ta ? tb - ta : b.id.localeCompare(a.id);
+      })
+    );
   }, []);
 
   const refreshFromCloud = useCallback(async () => {
@@ -601,6 +649,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         offlineDb.machineNotes,
         offlineDb.auditLogs,
         offlineDb.electronicSignatures,
+        offlineDb.machinePowerDowntimeLogs,
         offlineDb.pendingAudits,
         offlineDb.pendingTickets,
         offlineDb.pendingPlantIncidents,
@@ -837,6 +886,23 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           const finalEsigs = Array.from(mergedEsigMap.values());
           if (finalEsigs.length > 0) {
             await offlineDb.electronicSignatures.bulkPut(finalEsigs);
+          }
+        }
+        if (cloud.machinePowerDowntimeLogs) {
+          const localPowerLogs = await offlineDb.machinePowerDowntimeLogs.toArray();
+          const mergedPowerMap = new Map<string, MachinePowerDowntimeLog>();
+          for (const pl of cloud.machinePowerDowntimeLogs) {
+            mergedPowerMap.set(pl.id, pl);
+          }
+          for (const lp of localPowerLogs) {
+            if (lp.synced === false && !mergedPowerMap.has(lp.id)) {
+              mergedPowerMap.set(lp.id, lp);
+            }
+          }
+          await offlineDb.machinePowerDowntimeLogs.clear();
+          const finalPowerLogs = Array.from(mergedPowerMap.values());
+          if (finalPowerLogs.length > 0) {
+            await offlineDb.machinePowerDowntimeLogs.bulkPut(finalPowerLogs);
           }
         }
       }
@@ -1561,7 +1627,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const thisTicketStoppedMachine =
       Boolean(existing.stoppedMachine) || existing.severity === 'Critica';
     const willReleaseStoppedMachine =
-      Boolean(assetBefore && isAssetStopped(assetBefore)) &&
+      Boolean(assetBefore && isAssetMechanicalFault(assetBefore)) &&
       (thisTicketStoppedMachine || otherStoppingTickets.length === 0) &&
       otherStoppingTickets.length === 0;
 
@@ -1701,7 +1767,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         );
 
         const asset = await offlineDb.assets.get(resolvedTicket.assetId);
-        if (asset) {
+        if (asset && !isAssetPlantStopped(asset) && !isAssetInWarmup(asset)) {
           if (remainingStoppingTickets.length > 0) {
             // Another stopping fault is still open: keep machine stopped and point description to remaining fault
             const nextFaultDesc =
@@ -2002,6 +2068,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       photoDataUrl: payload.photoDataUrl,
       createdAt: nowLabel,
       createdAtIso: nowIso,
+      startedAtIso: nowIso,
       isActive: true,
       synced: false,
     };
@@ -2040,13 +2107,143 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     await refreshFromDb();
     await syncService.emitStatus();
 
+    let affectedMachinesCount: number | undefined;
+    let protectedFaultMachinesCount: number | undefined;
+
     if (syncService.isEffectivelyOnline()) {
       await syncService.syncPendingQueue('post-save');
-      await refreshFromDb();
     }
 
+    // Automatic mass shutdown flow when declaring Power Outage / Bajón de Luz (`apagon_luz`)
+    if (payload.type === 'apagon_luz') {
+      let handledByServerRpc = false;
+      if (isSupabaseConfigured && syncService.isEffectivelyOnline()) {
+        // Guarantee the incident row exists in Supabase BEFORE invoking the server RPC
+        // (avoids race condition if syncService.isSyncing was already busy with a background drain).
+        const directSync = await supabaseService.syncPlantIncident(incident);
+        if (directSync.result.ok) {
+          await offlineDb.transaction(
+            'rw',
+            [offlineDb.plantIncidents, offlineDb.pendingPlantIncidents],
+            async () => {
+              await offlineDb.plantIncidents.put({ ...directSync.incident, synced: true });
+              await offlineDb.pendingPlantIncidents.delete(incident.id);
+            }
+          );
+        }
+
+        const shutdownRes = await supabaseService.activatePowerOutageShutdown(
+          incident.id,
+          user.sessionToken
+        );
+        if (shutdownRes.ok) {
+          handledByServerRpc = true;
+          affectedMachinesCount = shutdownRes.affectedCount ?? 0;
+          protectedFaultMachinesCount = shutdownRes.protectedCount ?? 0;
+          await refreshFromCloud();
+        } else if (shutdownRes.rpcAvailable) {
+          return {
+            ok: false,
+            error:
+              shutdownRes.error ??
+              'La incidencia se registró, pero no se pudo ejecutar el paro masivo en servidor.',
+            incident,
+          };
+        }
+      }
+
+      // Offline / local fallback execution (mirrors exact server protection rule)
+      if (!handledByServerRpc) {
+        const allDbAssets = await offlineDb.assets.toArray();
+        const machiningAssets = allDbAssets.filter(
+          (a) => a.isActive !== false && (a.department ?? 'Maquinado') === 'Maquinado'
+        );
+        const affectedNames: string[] = [];
+        const protectedNames: string[] = [];
+        const rev = makeQueueRevision();
+
+        await offlineDb.transaction(
+          'rw',
+          [
+            offlineDb.assets,
+            offlineDb.pendingAssetLinks,
+            offlineDb.machinePowerDowntimeLogs,
+          ],
+          async () => {
+            for (const machine of machiningAssets) {
+              if (isAssetMechanicalFault(machine)) {
+                protectedNames.push(machine.name);
+                continue;
+              }
+              const updatedMachine: Asset = {
+                ...machine,
+                status: 'Detenida por Planta',
+                activePlantIncidentId: incident.id,
+                downtimeStartedAt: nowIso,
+                warmupRequirement: 'none',
+                warmupStartedAt: undefined,
+                activeFaultDescription: 'Detenida por falla eléctrica / bajón de luz en planta',
+              };
+              await offlineDb.assets.put(updatedMachine);
+              await offlineDb.pendingAssetLinks.put({
+                id: updatedMachine.id,
+                createdAt: rev,
+                payload: updatedMachine,
+              });
+              await offlineDb.machinePowerDowntimeLogs.put({
+                id: generateShortId('PWR'),
+                plantIncidentId: incident.id,
+                machineId: machine.id,
+                department: machine.department ?? 'Maquinado',
+                outageStartedAt: nowIso,
+                warmupRequirement: 'none',
+                warmupStatus: 'not_required',
+                outageMinutes: 0,
+                warmupMinutes: 0,
+                totalDowntimeMinutes: 0,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+                synced: false,
+              });
+              affectedNames.push(machine.name);
+            }
+          }
+        );
+
+        affectedMachinesCount = affectedNames.length;
+        protectedFaultMachinesCount = protectedNames.length;
+
+        await appendAuditLog({
+          actionType: 'STATUS_CHANGE',
+          entityType: 'plant_incident',
+          entityId: incident.id,
+          department: incident.department,
+          oldValue: { status: 'Operativa', affectedMachinesCount: 0 },
+          newValue: {
+            title: incident.title,
+            status: 'Detenida por Planta',
+            affectedMachinesCount: affectedNames.length,
+            affectedMachines: affectedNames,
+            protectedFaultMachinesCount: protectedNames.length,
+            protectedFaultMachines: protectedNames,
+          },
+          reason:
+            `Paro masivo automático por falla eléctrica / bajón de luz: ${affectedNames.length} máquina(s) CNC detenida(s)` +
+            (protectedNames.length > 0
+              ? ` · ${protectedNames.length} equipo(s) con Tarjeta Roja mecánica protegidos sin cambios (${protectedNames.join(', ')})`
+              : ''),
+        });
+      }
+    }
+
+    await refreshFromDb();
     const latest = (await offlineDb.plantIncidents.get(incident.id)) ?? incident;
-    return { ok: true, incident: latest };
+    return {
+      ok: true,
+      incident: latest,
+      affectedMachinesCount,
+      protectedFaultMachinesCount,
+    };
   };
 
   const updatePlantIncidentStatus: GembaContextValue['updatePlantIncidentStatus'] = async (
@@ -2126,6 +2323,255 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return { ok: false, error: 'Incidencia no encontrada.' };
     }
 
+    // Power outage (`apagon_luz`): Strictly requires 21 CFR Part 11 Electronic Signature + duration Warm-Up rules
+    if (existing.type === 'apagon_luz') {
+      const cleanPassword = payload?.signaturePassword?.trim() ?? '';
+      if (cleanPassword.length < 4) {
+        return {
+          ok: false,
+          error:
+            'Ingresa tu contraseña personal para completar la Firma Electrónica y cerrar la falla eléctrica.',
+        };
+      }
+
+      if (isSupabaseConfigured) {
+        if (!syncService.isEffectivelyOnline()) {
+          return {
+            ok: false,
+            error:
+              'Se requiere conexión al servidor para validar la duración oficial, la Firma Electrónica y liberar equipos de la falla eléctrica.',
+          };
+        }
+
+        const rpcRes = await supabaseService.resolvePowerOutageIncident({
+          incidentId,
+          password: cleanPassword,
+          resolutionNotes: payload?.resolutionNotes,
+          warmupDecisions: payload?.warmupDecisions,
+          sessionToken: user.sessionToken,
+        });
+
+        if (rpcRes.ok) {
+          await refreshFromCloud();
+          const refreshed = (await offlineDb.plantIncidents.get(incidentId)) ?? {
+            ...existing,
+            status: 'Resuelto' as const,
+            resolvedAtIso: rpcRes.resolvedAt ?? new Date().toISOString(),
+            durationSeconds: rpcRes.durationSeconds,
+            durationMinutes: rpcRes.outageMinutes,
+            synced: true,
+          };
+          return {
+            ok: true,
+            incident: refreshed,
+            decisionSummary: rpcRes.decisionSummary,
+            operationalCount: rpcRes.operationalCount,
+            warmupCount: rpcRes.warmupCount,
+            signatureId: rpcRes.signatureId,
+          };
+        }
+
+        if (rpcRes.rpcAvailable) {
+          return {
+            ok: false,
+            error: rpcRes.error ?? 'No se pudo cerrar la falla eléctrica en servidor.',
+          };
+        }
+      }
+
+      // Purely local fallback (only when Supabase is NOT configured or RPC migration not yet applied)
+      const now = new Date();
+      const resolvedAtIso = now.toISOString();
+      const resolvedAtLabel = formatNowTime();
+      const startedMs = Date.parse(existing.startedAtIso ?? existing.createdAtIso);
+      const durationSeconds = !Number.isNaN(startedMs)
+        ? Math.max(0, Math.round((now.getTime() - startedMs) / 1000))
+        : 0;
+      const exactMinutes = durationSeconds / 60;
+      const outageMinutes = Math.max(0, Math.round(exactMinutes));
+
+      const affectedAssets = (await offlineDb.assets.toArray()).filter(
+        (a) =>
+          a.isActive !== false &&
+          a.status === 'Detenida por Planta' &&
+          a.activePlantIncidentId === existing.id
+      );
+
+      const defaultChoice = payload?.warmupDecisions?.default;
+      const overrides = payload?.warmupDecisions?.overrides ?? {};
+      if (exactMinutes >= 40 && exactMinutes <= 60) {
+        const missingDecision = affectedAssets.some((a) => {
+          const choice = overrides[a.id] ?? defaultChoice;
+          return choice !== 'operate' && choice !== 'warmup';
+        });
+        if (missingDecision) {
+          return {
+            ok: false,
+            error:
+              'Duración entre 40 y 60 minutos: debes elegir si las máquinas pasan a Operación directa o a Warm-Up antes de firmar.',
+          };
+        }
+      }
+
+      let operationalCount = 0;
+      let warmupCount = 0;
+      const rev = makeQueueRevision();
+
+      await offlineDb.transaction(
+        'rw',
+        [
+          offlineDb.plantIncidents,
+          offlineDb.pendingPlantIncidents,
+          offlineDb.assets,
+          offlineDb.pendingAssetLinks,
+          offlineDb.machinePowerDowntimeLogs,
+          offlineDb.electronicSignatures,
+          offlineDb.pendingElectronicSignatures,
+        ],
+        async () => {
+          for (const asset of affectedAssets) {
+            const existingLog = (
+              await offlineDb.machinePowerDowntimeLogs
+                .where('plantIncidentId')
+                .equals(existing.id)
+                .toArray()
+            ).find((l) => l.machineId === asset.id);
+
+            let nextStatus: AssetStatus = 'Operativa';
+            let nextWarmupReq: WarmupRequirement = 'none';
+            let nextWarmupStatus: MachinePowerDowntimeLog['warmupStatus'] = 'not_required';
+            let nextFaultDesc: string | undefined;
+
+            if (exactMinutes < 40) {
+              nextStatus = 'Operativa';
+              nextWarmupReq = 'none';
+              nextWarmupStatus = 'not_required';
+              operationalCount += 1;
+            } else if (exactMinutes <= 60) {
+              const choice = overrides[asset.id] ?? defaultChoice ?? 'warmup';
+              if (choice === 'operate') {
+                nextStatus = 'Operativa';
+                nextWarmupReq = 'none';
+                nextWarmupStatus = 'bypassed_by_supervisor';
+                operationalCount += 1;
+              } else {
+                nextStatus = 'En Warm-Up';
+                nextWarmupReq = 'supervisor_requested';
+                nextWarmupStatus = 'pending';
+                nextFaultDesc =
+                  'Warm-Up solicitado por supervisor tras falla eléctrica (40–60 min)';
+                warmupCount += 1;
+              }
+            } else {
+              nextStatus = 'En Warm-Up';
+              nextWarmupReq = 'mandatory';
+              nextWarmupStatus = 'pending';
+              nextFaultDesc = 'Warm-Up obligatorio requerido tras falla eléctrica (>60 min)';
+              warmupCount += 1;
+            }
+
+            const updatedAsset: Asset =
+              nextStatus === 'Operativa'
+                ? {
+                    ...asset,
+                    status: 'Operativa',
+                    warmupRequirement: 'none',
+                    activePlantIncidentId: undefined,
+                    downtimeStartedAt: undefined,
+                    warmupStartedAt: undefined,
+                    activeFaultDescription: undefined,
+                  }
+                : {
+                    ...asset,
+                    status: 'En Warm-Up',
+                    warmupRequirement: nextWarmupReq,
+                    warmupStartedAt: resolvedAtIso,
+                    activeFaultDescription: nextFaultDesc,
+                  };
+
+            await offlineDb.assets.put(updatedAsset);
+            await offlineDb.pendingAssetLinks.put({
+              id: updatedAsset.id,
+              createdAt: rev,
+              payload: updatedAsset,
+            });
+
+            if (existingLog) {
+              await offlineDb.machinePowerDowntimeLogs.put({
+                ...existingLog,
+                outageResolvedAt: resolvedAtIso,
+                warmupRequirement: nextWarmupReq,
+                warmupDecisionById: user.employeeNumber,
+                warmupDecisionByName: user.name,
+                warmupStatus: nextWarmupStatus,
+                warmupStartedAt: nextStatus === 'En Warm-Up' ? resolvedAtIso : undefined,
+                outageMinutes,
+                warmupMinutes: 0,
+                totalDowntimeMinutes: outageMinutes,
+                updatedAt: resolvedAtIso,
+                synced: false,
+              });
+            }
+          }
+
+          const resolvedIncidentLocal: PlantIncident = {
+            ...existing,
+            status: 'Resuelto',
+            resolvedAt: resolvedAtLabel,
+            resolvedAtIso,
+            resolvedBy: payload?.resolvedBy ?? `${user.name} (#${user.employeeNumber})`,
+            resolutionNotes: payload?.resolutionNotes?.trim() || existing.resolutionNotes,
+            durationSeconds,
+            durationMinutes: Math.max(1, outageMinutes),
+            synced: false,
+          };
+          await offlineDb.plantIncidents.put(resolvedIncidentLocal);
+          await offlineDb.pendingPlantIncidents.put({
+            id: resolvedIncidentLocal.id,
+            type: resolvedIncidentLocal.type,
+            severity: resolvedIncidentLocal.severity,
+            createdAt: rev,
+            payload: resolvedIncidentLocal,
+          });
+        }
+      );
+
+      const decisionSummary =
+        exactMinutes < 40
+          ? `Sin Warm-Up requerido (<40 min) · ${operationalCount} máquina(s) a Operativa`
+          : exactMinutes > 60
+            ? `Warm-Up obligatorio (>60 min) · ${warmupCount} máquina(s) en Warm-Up`
+            : `${warmupCount} máquina(s) a Warm-Up y ${operationalCount} a Operación directa (40–60 min)`;
+
+      await appendAuditLog({
+        actionType: 'STATUS_CHANGE',
+        entityType: 'plant_incident',
+        entityId: existing.id,
+        department: existing.department,
+        oldValue: { title: existing.title, status: existing.status },
+        newValue: {
+          title: existing.title,
+          status: 'Resuelto',
+          resolvedBy: `${user.name} (#${user.employeeNumber})`,
+          outageMinutes,
+          warmupDecision: decisionSummary,
+          operationalMachinesCount: operationalCount,
+          warmupMachinesCount: warmupCount,
+        },
+        reason: `Cierre firmado de falla eléctrica (${outageMinutes} min): ${decisionSummary}`,
+      });
+
+      await refreshFromDb();
+      const latestLocal = (await offlineDb.plantIncidents.get(incidentId)) ?? existing;
+      return {
+        ok: true,
+        incident: latestLocal,
+        decisionSummary,
+        operationalCount,
+        warmupCount,
+      };
+    }
+
     const now = new Date();
     const resolvedAtIso = now.toISOString();
     const resolvedAtLabel = formatNowTime();
@@ -2188,6 +2634,146 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const latest = (await offlineDb.plantIncidents.get(incidentId)) ?? resolvedIncident;
     return { ok: true, incident: latest };
+  };
+
+  const completeMachineWarmup: GembaContextValue['completeMachineWarmup'] = async (machineId) => {
+    if (!user) {
+      return { ok: false, error: 'Debes iniciar sesión para confirmar el fin de Warm-Up.' };
+    }
+
+    const asset = await offlineDb.assets.get(machineId);
+    if (!asset) {
+      return { ok: false, error: 'Máquina no encontrada.' };
+    }
+    if (asset.status !== 'En Warm-Up') {
+      return { ok: false, error: 'Esta máquina no se encuentra en estado En Warm-Up.' };
+    }
+
+    if (isSupabaseConfigured) {
+      if (!syncService.isEffectivelyOnline()) {
+        return {
+          ok: false,
+          error:
+            'Se requiere conexión al servidor para confirmar el término de Warm-Up y registrar el tiempo oficial en planta.',
+        };
+      }
+
+      const res = await supabaseService.completeMachineWarmup(machineId, user.sessionToken);
+      if (res.ok) {
+        await refreshFromCloud();
+        return {
+          ok: true,
+          outageMinutes: res.outageMinutes,
+          warmupMinutes: res.warmupMinutes,
+          totalDowntimeMinutes: res.totalDowntimeMinutes,
+          totalDowntimeLabel: res.totalDowntimeLabel,
+        };
+      }
+      if (res.rpcAvailable) {
+        return { ok: false, error: res.error ?? 'No se pudo finalizar el Warm-Up en servidor.' };
+      }
+    }
+
+    // Purely offline / local fallback
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const pendingLogs = await offlineDb.machinePowerDowntimeLogs
+      .where('machineId')
+      .equals(asset.id)
+      .toArray();
+    const targetLog =
+      pendingLogs.find(
+        (l) => asset.activePlantIncidentId && l.plantIncidentId === asset.activePlantIncidentId
+      ) ?? pendingLogs.find((l) => l.warmupStatus === 'pending');
+
+    const outageStartMs = Date.parse(targetLog?.outageStartedAt ?? asset.downtimeStartedAt ?? nowIso);
+    const warmupStartMs = Date.parse(
+      targetLog?.warmupStartedAt ?? targetLog?.outageResolvedAt ?? asset.warmupStartedAt ?? nowIso
+    );
+    const outageMinutes =
+      targetLog && targetLog.outageMinutes > 0
+        ? targetLog.outageMinutes
+        : Math.max(0, Math.round((warmupStartMs - outageStartMs) / 60000));
+    const warmupMinutes = Math.max(0, Math.round((nowMs - warmupStartMs) / 60000));
+    const totalDowntimeMinutes = Math.max(
+      outageMinutes + warmupMinutes,
+      Math.round((nowMs - outageStartMs) / 60000)
+    );
+    const hrs = Math.floor(totalDowntimeMinutes / 60);
+    const rem = totalDowntimeMinutes % 60;
+    const totalDowntimeLabel =
+      hrs === 0 ? `${rem} min` : rem === 0 ? `${hrs}h` : `${hrs}h ${String(rem).padStart(2, '0')}m`;
+
+    const rev = makeQueueRevision();
+    const restored: Asset = {
+      ...asset,
+      status: 'Operativa',
+      warmupRequirement: 'none',
+      activePlantIncidentId: undefined,
+      downtimeStartedAt: undefined,
+      warmupStartedAt: undefined,
+      activeFaultDescription: undefined,
+    };
+
+    await offlineDb.transaction(
+      'rw',
+      [offlineDb.assets, offlineDb.pendingAssetLinks, offlineDb.machinePowerDowntimeLogs],
+      async () => {
+        await offlineDb.assets.put(restored);
+        await offlineDb.pendingAssetLinks.put({
+          id: restored.id,
+          createdAt: rev,
+          payload: restored,
+        });
+        if (targetLog) {
+          await offlineDb.machinePowerDowntimeLogs.put({
+            ...targetLog,
+            warmupStatus: 'completed',
+            warmupCompletedAt: nowIso,
+            completedById: user.employeeNumber,
+            completedByName: user.name,
+            outageMinutes,
+            warmupMinutes,
+            totalDowntimeMinutes,
+            updatedAt: nowIso,
+            synced: false,
+          });
+        }
+      }
+    );
+
+    await appendAuditLog({
+      actionType: 'STATUS_CHANGE',
+      entityType: 'machine',
+      entityId: asset.id,
+      department: asset.department ?? 'Maquinado',
+      oldValue: {
+        name: asset.name,
+        code: asset.code,
+        status: 'En Warm-Up',
+        warmupRequirement: asset.warmupRequirement ?? 'mandatory',
+      },
+      newValue: {
+        name: asset.name,
+        code: asset.code,
+        status: 'Operativa',
+        warmupStatus: 'completed',
+        outageMinutes,
+        warmupMinutes,
+        totalDowntimeMinutes,
+        completedBy: `${user.name} (#${user.employeeNumber})`,
+      },
+      reason: `Warm-Up completado en ${asset.name} — Máquina en Operativa (Tiempo muerto total: ${totalDowntimeLabel})`,
+    });
+
+    await refreshFromDb();
+    return {
+      ok: true,
+      outageMinutes,
+      warmupMinutes,
+      totalDowntimeMinutes,
+      totalDowntimeLabel,
+    };
   };
 
   // =========================================================================
@@ -3581,6 +4167,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         auditRuns,
         plantIncidents,
         machineNotes,
+        machinePowerDowntimeLogs,
         auditLogs,
         electronicSignatures,
         weeklyData,
@@ -3606,6 +4193,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         createPlantIncident,
         updatePlantIncidentStatus,
         resolvePlantIncident,
+        completeMachineWarmup,
         addMachineNote,
         deleteMachineNote,
         updateAssetStatus,

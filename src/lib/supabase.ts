@@ -14,17 +14,21 @@ import type {
   ElectronicSignatureEntry,
   Finding,
   MachineMaintenanceNote,
+  MachinePowerDowntimeLog,
   MaintenanceNoteType,
   PlantArea,
   PlantIncident,
   PlantIncidentSeverity,
   PlantIncidentStatus,
   PlantIncidentType,
+  PowerOutageWarmupChoice,
   ShiftName,
   TpmTemplate,
   TpmTemplateItem,
   UserProfileRecord,
   UserRole,
+  WarmupLogStatus,
+  WarmupRequirement,
 } from '../types/database';
 import {
   DEPARTMENTS,
@@ -610,6 +614,9 @@ export const supabaseService = {
               ? null
               : (asset.downtimeStartedAt ?? null)
             : null,
+          warmup_requirement: stopped ? (asset.warmupRequirement ?? 'none') : 'none',
+          active_plant_incident_id: stopped ? (asset.activePlantIncidentId ?? null) : null,
+          warmup_started_at: asset.status === 'En Warm-Up' ? (asset.warmupStartedAt ?? null) : null,
           is_active: asset.isActive !== false,
           deleted_at: asset.deletedAt ?? null,
           deleted_by: asset.deletedBy ?? null,
@@ -619,7 +626,7 @@ export const supabaseService = {
         .maybeSingle();
       if (error) {
         if (
-          /template_id|active_fault_description|downtime_started_at|is_active|deleted_at|column|foreign key|violates/i.test(
+          /template_id|active_fault_description|downtime_started_at|warmup_requirement|active_plant_incident_id|warmup_started_at|is_active|deleted_at|column|foreign key|violates/i.test(
             error.message
           )
         ) {
@@ -1079,6 +1086,240 @@ export const supabaseService = {
   },
 
   /**
+   * Server RPC: Automatically transitions all active Machining CNC machines (`Operativa` / `En Warm-Up`)
+   * to `Detenida por Planta` while protecting machines already in mechanical fault (`Con Falla`).
+   */
+  async activatePowerOutageShutdown(
+    incidentId: string,
+    sessionToken?: string
+  ): Promise<{
+    ok: boolean;
+    rpcAvailable: boolean;
+    incidentStartedAt?: string;
+    shutdownAt?: string;
+    affectedCount?: number;
+    affectedMachines?: string[];
+    protectedCount?: number;
+    protectedMachines?: string[];
+    error?: string;
+  }> {
+    if (!supabase) {
+      return { ok: false, rpcAvailable: false };
+    }
+    const token = sessionToken ?? activeSessionToken;
+    if (!token) {
+      return { ok: false, rpcAvailable: true, error: 'Sesión inválida o expirada.' };
+    }
+    try {
+      const { data, error } = await supabase.rpc('activate_power_outage_shutdown', {
+        p_incident_id: incidentId,
+        p_session_token: token,
+      });
+      if (error) {
+        const missingFn = /function|does not exist|could not find|schema cache/i.test(error.message);
+        safeLogger.warn('[Schivo 360 activate_power_outage_shutdown]', error.message);
+        return { ok: false, rpcAvailable: !missingFn, error: error.message };
+      }
+      const res = (data ?? {}) as {
+        ok?: boolean;
+        error?: string;
+        incident_started_at?: string;
+        shutdown_at?: string;
+        affected_count?: number;
+        affected_machines?: string[];
+        protected_count?: number;
+        protected_machines?: string[];
+      };
+      if (!res.ok) {
+        return {
+          ok: false,
+          rpcAvailable: true,
+          error: res.error ?? 'No se pudo activar el paro masivo en servidor.',
+        };
+      }
+      notifyLiveBoardRefresh();
+      return {
+        ok: true,
+        rpcAvailable: true,
+        incidentStartedAt: res.incident_started_at,
+        shutdownAt: res.shutdown_at,
+        affectedCount: Number(res.affected_count ?? 0),
+        affectedMachines: Array.isArray(res.affected_machines) ? res.affected_machines : [],
+        protectedCount: Number(res.protected_count ?? 0),
+        protectedMachines: Array.isArray(res.protected_machines) ? res.protected_machines : [],
+      };
+    } catch (err) {
+      safeLogger.warn('[Schivo 360 activate_power_outage_shutdown network]', err);
+      return {
+        ok: false,
+        rpcAvailable: false,
+        error: err instanceof Error ? err.message : 'Error de conexión con Supabase',
+      };
+    }
+  },
+
+  /**
+   * Server RPC: Resolves a plant power outage incident with 21 CFR Part 11 Electronic Signature
+   * and server-enforced duration rules (<40m direct, 40-60m supervisor choice, >60m mandatory Warm-Up).
+   */
+  async resolvePowerOutageIncident(params: {
+    incidentId: string;
+    password: string;
+    resolutionNotes?: string;
+    warmupDecisions?: {
+      default?: PowerOutageWarmupChoice;
+      overrides?: Record<string, PowerOutageWarmupChoice>;
+    };
+    sessionToken?: string;
+  }): Promise<{
+    ok: boolean;
+    rpcAvailable: boolean;
+    resolvedAt?: string;
+    durationSeconds?: number;
+    outageMinutes?: number;
+    ruleApplied?: 'under_40_no_warmup' | '40_to_60_supervisor_decision' | 'over_60_mandatory_warmup';
+    decisionSummary?: string;
+    operationalCount?: number;
+    warmupCount?: number;
+    signatureId?: string;
+    error?: string;
+  }> {
+    if (!supabase) {
+      return { ok: false, rpcAvailable: false };
+    }
+    const token = params.sessionToken ?? activeSessionToken;
+    if (!token) {
+      return { ok: false, rpcAvailable: true, error: 'Sesión inválida o expirada.' };
+    }
+    try {
+      const { data, error } = await supabase.rpc('resolve_power_outage_incident', {
+        p_incident_id: params.incidentId,
+        p_password: params.password.trim(),
+        p_resolution_notes: params.resolutionNotes?.trim() || null,
+        p_warmup_decisions: params.warmupDecisions ?? {},
+        p_session_token: token,
+      });
+      if (error) {
+        const missingFn = /function|does not exist|could not find|schema cache/i.test(error.message);
+        safeLogger.warn('[Schivo 360 resolve_power_outage_incident]', error.message);
+        return { ok: false, rpcAvailable: !missingFn, error: error.message };
+      }
+      const res = (data ?? {}) as {
+        ok?: boolean;
+        error?: string;
+        resolved_at?: string;
+        duration_seconds?: number;
+        outage_minutes?: number;
+        rule_applied?:
+          | 'under_40_no_warmup'
+          | '40_to_60_supervisor_decision'
+          | 'over_60_mandatory_warmup';
+        decision_summary?: string;
+        operational_count?: number;
+        warmup_count?: number;
+        signature_id?: string;
+      };
+      if (!res.ok) {
+        return {
+          ok: false,
+          rpcAvailable: true,
+          error: res.error ?? 'No se pudo cerrar la incidencia eléctrica.',
+        };
+      }
+      notifyLiveBoardRefresh();
+      return {
+        ok: true,
+        rpcAvailable: true,
+        resolvedAt: res.resolved_at,
+        durationSeconds: Number(res.duration_seconds ?? 0),
+        outageMinutes: Number(res.outage_minutes ?? 0),
+        ruleApplied: res.rule_applied,
+        decisionSummary: res.decision_summary,
+        operationalCount: Number(res.operational_count ?? 0),
+        warmupCount: Number(res.warmup_count ?? 0),
+        signatureId: res.signature_id,
+      };
+    } catch (err) {
+      safeLogger.warn('[Schivo 360 resolve_power_outage_incident network]', err);
+      return {
+        ok: false,
+        rpcAvailable: false,
+        error: err instanceof Error ? err.message : 'Error de conexión con Supabase',
+      };
+    }
+  },
+
+  /**
+   * Server RPC: Operator confirms machine Warm-Up is finished -> transitions machine to `Operativa`,
+   * closes `machine_power_downtime_logs` with exact server minutes, and writes immutable audit_logs entry.
+   */
+  async completeMachineWarmup(
+    machineId: string,
+    sessionToken?: string
+  ): Promise<{
+    ok: boolean;
+    rpcAvailable: boolean;
+    completedAt?: string;
+    outageMinutes?: number;
+    warmupMinutes?: number;
+    totalDowntimeMinutes?: number;
+    totalDowntimeLabel?: string;
+    error?: string;
+  }> {
+    if (!supabase) {
+      return { ok: false, rpcAvailable: false };
+    }
+    const token = sessionToken ?? activeSessionToken;
+    if (!token) {
+      return { ok: false, rpcAvailable: true, error: 'Sesión inválida o expirada.' };
+    }
+    try {
+      const { data, error } = await supabase.rpc('complete_machine_warmup', {
+        p_machine_id: machineId,
+        p_session_token: token,
+      });
+      if (error) {
+        const missingFn = /function|does not exist|could not find|schema cache/i.test(error.message);
+        safeLogger.warn('[Schivo 360 complete_machine_warmup]', error.message);
+        return { ok: false, rpcAvailable: !missingFn, error: error.message };
+      }
+      const res = (data ?? {}) as {
+        ok?: boolean;
+        error?: string;
+        completed_at?: string;
+        outage_minutes?: number;
+        warmup_minutes?: number;
+        total_downtime_minutes?: number;
+        total_downtime_label?: string;
+      };
+      if (!res.ok) {
+        return {
+          ok: false,
+          rpcAvailable: true,
+          error: res.error ?? 'No se pudo finalizar el Warm-Up de la máquina.',
+        };
+      }
+      notifyLiveBoardRefresh();
+      return {
+        ok: true,
+        rpcAvailable: true,
+        completedAt: res.completed_at,
+        outageMinutes: Number(res.outage_minutes ?? 0),
+        warmupMinutes: Number(res.warmup_minutes ?? 0),
+        totalDowntimeMinutes: Number(res.total_downtime_minutes ?? 0),
+        totalDowntimeLabel: res.total_downtime_label,
+      };
+    } catch (err) {
+      safeLogger.warn('[Schivo 360 complete_machine_warmup network]', err);
+      return {
+        ok: false,
+        rpcAvailable: false,
+        error: err instanceof Error ? err.message : 'Error de conexión con Supabase',
+      };
+    }
+  },
+
+  /**
    * Controlled Storage Media Purge: removes ONLY non-reference evidence paths in Supabase Storage.
    * Hard guard guarantees `tpm-references/*` files are NEVER deleted under any circumstance.
    */
@@ -1416,6 +1657,7 @@ export const supabaseService = {
     machineNotes?: MachineMaintenanceNote[];
     auditLogs?: AuditLogEntry[];
     electronicSignatures?: ElectronicSignatureEntry[];
+    machinePowerDowntimeLogs?: MachinePowerDowntimeLog[];
   }> {
     if (!supabase || !activeSessionToken) return { pulled: false };
     try {
@@ -1431,6 +1673,7 @@ export const supabaseService = {
         notesRes,
         logsRes,
         esigRes,
+        powerLogsRes,
       ] = await Promise.all([
         supabase.rpc('list_profiles_public', { p_session_token: activeSessionToken }),
         supabase.from('assets').select('*').order('code'),
@@ -1459,6 +1702,11 @@ export const supabaseService = {
           .select('*')
           .order('signed_at', { ascending: false })
           .limit(500),
+        supabase
+          .from('machine_power_downtime_logs')
+          .select('*')
+          .order('outage_started_at', { ascending: false })
+          .limit(1000),
       ]);
 
       const profiles =
@@ -1488,6 +1736,17 @@ export const supabaseService = {
                   : undefined,
                 downtimeStartedAt: r.downtime_started_at
                   ? String(r.downtime_started_at)
+                  : undefined,
+                warmupRequirement:
+                  r.warmup_requirement === 'mandatory' ||
+                  r.warmup_requirement === 'supervisor_requested'
+                    ? (r.warmup_requirement as WarmupRequirement)
+                    : 'none',
+                activePlantIncidentId: r.active_plant_incident_id
+                  ? String(r.active_plant_incident_id)
+                  : undefined,
+                warmupStartedAt: r.warmup_started_at
+                  ? String(r.warmup_started_at)
                   : undefined,
                 isActive: r.is_active !== false,
                 deletedAt: r.deleted_at ? String(r.deleted_at) : undefined,
@@ -1707,6 +1966,11 @@ export const supabaseService = {
               photoDataUrl: r.photo_url ? String(r.photo_url) : undefined,
               createdAt: String(r.created_at_label || ''),
               createdAtIso: r.created_at ? String(r.created_at) : new Date().toISOString(),
+              startedAtIso: r.started_at
+                ? String(r.started_at)
+                : r.created_at
+                  ? String(r.created_at)
+                  : new Date().toISOString(),
               attendedAt: r.attended_at_label ? String(r.attended_at_label) : undefined,
               attendedAtIso: r.attended_at ? String(r.attended_at) : undefined,
               attendedBy: r.attended_by ? String(r.attended_by) : undefined,
@@ -1806,6 +2070,46 @@ export const supabaseService = {
             }))
           : undefined;
 
+      const machinePowerDowntimeLogs: MachinePowerDowntimeLog[] | undefined =
+        !powerLogsRes.error && Array.isArray(powerLogsRes.data)
+          ? powerLogsRes.data.map((r) => ({
+              id: String(r.id),
+              plantIncidentId: String(r.plant_incident_id || ''),
+              machineId: String(r.machine_id || ''),
+              department: normalizeDepartment(r.department),
+              outageStartedAt: String(r.outage_started_at || new Date().toISOString()),
+              outageResolvedAt: r.outage_resolved_at ? String(r.outage_resolved_at) : undefined,
+              warmupRequirement:
+                r.warmup_requirement === 'mandatory' ||
+                r.warmup_requirement === 'supervisor_requested'
+                  ? (r.warmup_requirement as WarmupRequirement)
+                  : 'none',
+              warmupDecisionById: r.warmup_decision_by_id
+                ? String(r.warmup_decision_by_id)
+                : undefined,
+              warmupDecisionByName: r.warmup_decision_by_name
+                ? String(r.warmup_decision_by_name)
+                : undefined,
+              warmupStatus: (
+                ['not_required', 'bypassed_by_supervisor', 'pending', 'completed'].includes(
+                  String(r.warmup_status)
+                )
+                  ? String(r.warmup_status)
+                  : 'not_required'
+              ) as WarmupLogStatus,
+              warmupStartedAt: r.warmup_started_at ? String(r.warmup_started_at) : undefined,
+              warmupCompletedAt: r.warmup_completed_at ? String(r.warmup_completed_at) : undefined,
+              completedById: r.completed_by_id ? String(r.completed_by_id) : undefined,
+              completedByName: r.completed_by_name ? String(r.completed_by_name) : undefined,
+              outageMinutes: Number(r.outage_minutes ?? 0),
+              warmupMinutes: Number(r.warmup_minutes ?? 0),
+              totalDowntimeMinutes: Number(r.total_downtime_minutes ?? 0),
+              createdAt: r.created_at ? String(r.created_at) : undefined,
+              updatedAt: r.updated_at ? String(r.updated_at) : undefined,
+              synced: true,
+            }))
+          : undefined;
+
       return {
         pulled: true,
         profiles,
@@ -1818,6 +2122,7 @@ export const supabaseService = {
         machineNotes,
         auditLogs,
         electronicSignatures,
+        machinePowerDowntimeLogs,
       };
     } catch (err) {
       safeLogger.warn('[Schivo 360 pullCloudSnapshot fallback]', err);

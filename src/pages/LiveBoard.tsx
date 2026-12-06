@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Clock,
   Cpu,
+  Flame,
   Maximize2,
   Minimize2,
   Moon,
@@ -14,6 +15,7 @@ import {
   Siren,
   Sun,
   WifiOff,
+  Zap,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useGemba } from '../context/GembaContext';
@@ -22,6 +24,10 @@ import {
   DEPARTMENTS,
   PLANT_INCIDENT_CATEGORIES,
   getAssetActiveFaultText,
+  getWarmupRequirementLabel,
+  isAssetInWarmup,
+  isAssetMechanicalFault,
+  isAssetPlantStopped,
   isAssetStopped,
   type Asset,
   type Department,
@@ -81,7 +87,7 @@ function formatLiveDate(d: Date): string {
   return `${cap(weekday)}, ${day} de ${month} de ${year}`;
 }
 
-type CardVisualState = 'critical' | 'warning' | 'operational';
+type CardVisualState = 'plant_power' | 'critical' | 'warmup' | 'warning' | 'operational';
 
 interface MachineLiveCardModel {
   asset: Asset;
@@ -221,6 +227,7 @@ export const LiveBoard: React.FC = () => {
         'audit_runs',
         'audits',
         'plant_incidents',
+        'machine_power_downtime_logs',
       ];
       const nextChannel = supabase.channel('schivo-live-board-broadcast');
       nextChannel.on('broadcast', { event: 'sync' }, () => {
@@ -300,13 +307,15 @@ export const LiveBoard: React.FC = () => {
     return plantIncidents
       .filter((inc) => inc.status !== 'Resuelto')
       .filter((inc) =>
-        activeDeptFilter === 'Toda la Planta' ? true : inc.department === activeDeptFilter
+        activeDeptFilter === 'Toda la Planta'
+          ? true
+          : inc.department === activeDeptFilter || inc.type === 'apagon_luz'
       )
       .sort((a, b) => {
         const sevRank = (s: string) => (s === 'Critica' ? 0 : s === 'Alta' ? 1 : 2);
         const diff = sevRank(a.severity) - sevRank(b.severity);
         if (diff !== 0) return diff;
-        return Date.parse(a.createdAtIso) - Date.parse(b.createdAtIso);
+        return Date.parse(a.startedAtIso ?? a.createdAtIso) - Date.parse(b.startedAtIso ?? b.createdAtIso);
       });
   }, [plantIncidents, activeDeptFilter]);
 
@@ -319,6 +328,9 @@ export const LiveBoard: React.FC = () => {
   // Build sorted high-contrast machine card models
   const machineCards = useMemo<MachineLiveCardModel[]>(() => {
     const cards = scopedAssets.map<MachineLiveCardModel>((asset) => {
+      const plantStopped = isAssetPlantStopped(asset);
+      const inWarmup = isAssetInWarmup(asset);
+      const mechanicalFault = isAssetMechanicalFault(asset);
       const stopped = isAssetStopped(asset);
       const assetRunsCurrentShift = scopedAuditRuns.filter(
         (r) => r.assetId === asset.id && isRunInCurrentShift(r, now)
@@ -344,28 +356,36 @@ export const LiveBoard: React.FC = () => {
         openTickets.find((f) => !f.stoppedMachine && f.severity === 'Media') ??
         openTickets.find((f) => !f.stoppedMachine && f.severity === 'Leve');
 
-      const isCriticalStopped = stopped || Boolean(criticalTicket);
-      // Stopped machines are strictly EXEMPT from TPM and never marked as missed
+      const isCriticalMechanical = mechanicalFault || (!plantStopped && !inWarmup && Boolean(criticalTicket));
+      const isTpmExempt = stopped || isCriticalMechanical;
+      // Stopped & Warm-Up machines are strictly EXEMPT from TPM and never marked as missed
       const missedPreviousShift =
-        !isCriticalStopped && !hasTpmThisShift && handoverOmittedAssetIds.has(asset.id);
+        !isTpmExempt && !hasTpmThisShift && handoverOmittedAssetIds.has(asset.id);
 
       let visualState: CardVisualState = 'operational';
-      if (isCriticalStopped) {
+      if (plantStopped) {
+        visualState = 'plant_power';
+      } else if (isCriticalMechanical) {
         visualState = 'critical';
+      } else if (inWarmup) {
+        visualState = 'warmup';
       } else if (asset.status === 'Advertencia' || Boolean(warningTicket) || missedPreviousShift) {
         visualState = 'warning';
       }
 
       // ALWAYS anchor downtime strictly to the persisted DB timestamp (downtime_started_at || ticket.created_at)
       // NEVER use an in-memory counter or mount-time fallback that resets to 0 on reload.
-      const downtimeStartIso = isCriticalStopped
-        ? asset.downtimeStartedAt ||
-          criticalTicket?.createdAtIso ||
-          openTickets[0]?.createdAtIso ||
-          undefined
-        : undefined;
+      const downtimeStartIso =
+        plantStopped || inWarmup
+          ? asset.downtimeStartedAt || undefined
+          : isCriticalMechanical
+            ? asset.downtimeStartedAt ||
+              criticalTicket?.createdAtIso ||
+              openTickets[0]?.createdAtIso ||
+              undefined
+            : undefined;
 
-      const activeFaultText = isCriticalStopped
+      const activeFaultText = isTpmExempt
         ? getAssetActiveFaultText(asset, openTickets)
         : undefined;
 
@@ -396,9 +416,11 @@ export const LiveBoard: React.FC = () => {
     });
 
     const priorityRank = (card: MachineLiveCardModel): number => {
-      if (card.visualState === 'critical') return 0;
-      if (card.visualState === 'warning') return 1;
-      return card.hasTpmThisShift ? 3 : 2;
+      if (card.visualState === 'plant_power') return 0;
+      if (card.visualState === 'critical') return 1;
+      if (card.visualState === 'warmup') return 2;
+      if (card.visualState === 'warning') return 3;
+      return card.hasTpmThisShift ? 5 : 4;
     };
 
     return cards.sort((a, b) => {
@@ -408,17 +430,25 @@ export const LiveBoard: React.FC = () => {
     });
   }, [scopedAssets, scopedAuditRuns, scopedFindings, handoverOmittedAssetIds, now]);
 
-  // Shift KPI Metrics — stopped machines are excluded from TPM compliance denominator (exempt from TPM)
+  // Shift KPI Metrics — stopped & Warm-Up machines are excluded from TPM compliance denominator (exempt from TPM)
   const shiftInfo = useMemo(() => getCurrentShiftBounds(now), [now]);
-  const evaluableMachines = machineCards.filter((c) => c.visualState !== 'critical');
+  const evaluableMachines = machineCards.filter(
+    (c) =>
+      c.visualState !== 'critical' &&
+      c.visualState !== 'plant_power' &&
+      c.visualState !== 'warmup'
+  );
   const totalMachines = evaluableMachines.length;
   const tpmCoveredCount = evaluableMachines.filter((c) => c.hasTpmThisShift).length;
   const shiftCompliancePct =
     totalMachines > 0 ? Math.round((tpmCoveredCount / totalMachines) * 100) : 0;
 
   const operationalCount = machineCards.filter((c) => c.visualState === 'operational').length;
+  const warmupCount = machineCards.filter((c) => c.visualState === 'warmup').length;
   const warningCount = machineCards.filter((c) => c.visualState === 'warning').length;
-  const criticalCount = machineCards.filter((c) => c.visualState === 'critical').length;
+  const criticalCount = machineCards.filter(
+    (c) => c.visualState === 'critical' || c.visualState === 'plant_power'
+  ).length;
 
   const complianceColorClass =
     totalMachines === 0
@@ -523,18 +553,24 @@ export const LiveBoard: React.FC = () => {
               </div>
 
               {/* Quick Machine State Counts */}
-              <div className="flex items-center justify-between gap-2 pt-0.5 text-xs font-bold">
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs font-bold">
                 <span className="inline-flex items-center gap-1.5 text-emerald-300">
                   <span className="w-2.5 h-2.5 rounded-full bg-emerald-400" />
                   <span>{operationalCount} Operativas</span>
                 </span>
+                {warmupCount > 0 && (
+                  <span className="inline-flex items-center gap-1.5 text-orange-300">
+                    <span className="w-2.5 h-2.5 rounded-full bg-orange-400 animate-pulse" />
+                    <span>{warmupCount} Warm-Up</span>
+                  </span>
+                )}
                 <span className="inline-flex items-center gap-1.5 text-amber-300">
                   <span className="w-2.5 h-2.5 rounded-full bg-amber-400" />
                   <span>{warningCount} Advertencia</span>
                 </span>
                 <span className="inline-flex items-center gap-1.5 text-rose-300">
                   <span className="w-2.5 h-2.5 rounded-full bg-rose-500" />
-                  <span>{criticalCount} Con Falla</span>
+                  <span>{criticalCount} Detenidas</span>
                 </span>
               </div>
             </div>
@@ -589,7 +625,7 @@ export const LiveBoard: React.FC = () => {
               const isCritical = incident.severity === 'Critica';
               const meta = PLANT_INCIDENT_CATEGORIES[incident.type];
               const elapsedSecs = getIncidentElapsedSeconds(
-                incident.createdAtIso,
+                incident.startedAtIso ?? incident.createdAtIso,
                 now.getTime()
               );
 
@@ -673,6 +709,130 @@ export const LiveBoard: React.FC = () => {
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4 xl:gap-5">
               {machineCards.map((card) => {
                 const { asset, visualState } = card;
+
+                if (visualState === 'plant_power') {
+                  const elapsedMs = getElapsedMsSince(card.downtimeStartIso, now.getTime());
+                  const downtimeSecs = Math.floor(elapsedMs / 1000);
+                  return (
+                    <article
+                      key={asset.id}
+                      className="rounded-2xl bg-gradient-to-b from-rose-950/95 via-[#280914] to-[#17060C] border-2 border-rose-500 live-card-critical-pulse p-5 flex flex-col justify-between gap-4 min-h-[250px]"
+                    >
+                      <div className="space-y-3">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span className="font-mono text-sm font-bold text-rose-300 tracking-wide">
+                            {asset.code}
+                          </span>
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[11px] font-black uppercase tracking-wider shadow-sm">
+                            <Zap className="w-3.5 h-3.5" />
+                            PARO POR FALLA ELÉCTRICA
+                          </span>
+                        </div>
+
+                        <div>
+                          <h2 className="text-2xl sm:text-[26px] font-extrabold text-white tracking-tight leading-tight">
+                            {asset.name}
+                          </h2>
+                          <p className="text-xs font-semibold uppercase tracking-wider text-rose-200/75 mt-1">
+                            {asset.area}
+                            {activeDeptFilter === 'Toda la Planta' && asset.department
+                              ? ` · ${asset.department}`
+                              : ''}
+                            {' · Exenta de TPM'}
+                          </p>
+                        </div>
+
+                        <div className="rounded-xl bg-black/40 border border-rose-500/35 p-3 space-y-1">
+                          <p className="text-xs font-extrabold uppercase tracking-wider text-rose-300">
+                            Detenida por Planta
+                          </p>
+                          <p className="text-sm font-bold text-white leading-snug line-clamp-3">
+                            {card.activeFaultText ||
+                              'Detenida por falla eléctrica / bajón de luz en planta'}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl bg-rose-950/90 border border-rose-500/50 px-4 py-3 flex items-center justify-between gap-2">
+                        <div>
+                          <p className="text-[10.5px] font-bold uppercase tracking-widest text-rose-300">
+                            Tiempo Muerto Eléctrico
+                          </p>
+                          <p className="font-mono text-3xl font-black tabular-nums text-white leading-none mt-1">
+                            {card.downtimeStartIso ? formatElapsedClock(downtimeSecs) : '--:--:--'}
+                          </p>
+                        </div>
+                        <Clock className="w-7 h-7 text-rose-400 shrink-0 animate-pulse" />
+                      </div>
+                    </article>
+                  );
+                }
+
+                if (visualState === 'warmup') {
+                  const elapsedMs = getElapsedMsSince(card.downtimeStartIso, now.getTime());
+                  const downtimeSecs = Math.floor(elapsedMs / 1000);
+                  const isSupervisorRequested =
+                    asset.warmupRequirement === 'supervisor_requested';
+                  const warmupBadgeText = isSupervisorRequested
+                    ? 'WARM-UP (SUPERVISOR)'
+                    : 'WARM-UP OBLIGATORIO';
+
+                  return (
+                    <article
+                      key={asset.id}
+                      className="rounded-2xl bg-gradient-to-b from-amber-950/85 via-[#261607] to-[#170E05] border-2 border-amber-400 p-5 flex flex-col justify-between gap-4 min-h-[250px] shadow-lg shadow-amber-950/40"
+                    >
+                      <div className="space-y-3">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span className="font-mono text-sm font-bold text-amber-300 tracking-wide">
+                            {asset.code}
+                          </span>
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 text-[11px] font-black uppercase tracking-wider shadow-sm">
+                            <Flame className="w-3.5 h-3.5" />
+                            {warmupBadgeText}
+                          </span>
+                        </div>
+
+                        <div>
+                          <h2 className="text-2xl sm:text-[26px] font-extrabold text-white tracking-tight leading-tight">
+                            {asset.name}
+                          </h2>
+                          <p className="text-xs font-semibold uppercase tracking-wider text-amber-200/80 mt-1">
+                            {asset.area}
+                            {activeDeptFilter === 'Toda la Planta' && asset.department
+                              ? ` · ${asset.department}`
+                              : ''}
+                            {' · Exenta de TPM'}
+                          </p>
+                        </div>
+
+                        <div className="rounded-xl bg-black/35 border border-amber-400/40 p-3 space-y-1">
+                          <p className="text-xs font-extrabold uppercase tracking-wider text-amber-300">
+                            {getWarmupRequirementLabel(
+                              isSupervisorRequested ? 'supervisor_requested' : 'mandatory'
+                            )}
+                          </p>
+                          <p className="text-sm font-bold text-amber-50 leading-snug line-clamp-2">
+                            En calentamiento tras falla eléctrica · Esperando confirmación de
+                            operador
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl bg-amber-950/90 border border-amber-400/55 px-4 py-3 flex items-center justify-between gap-2">
+                        <div>
+                          <p className="text-[10.5px] font-bold uppercase tracking-widest text-amber-300">
+                            Tiempo Muerto Total
+                          </p>
+                          <p className="font-mono text-3xl font-black tabular-nums text-white leading-none mt-1">
+                            {card.downtimeStartIso ? formatElapsedClock(downtimeSecs) : '--:--:--'}
+                          </p>
+                        </div>
+                        <Flame className="w-7 h-7 text-amber-400 shrink-0 animate-pulse" />
+                      </div>
+                    </article>
+                  );
+                }
 
                 if (visualState === 'critical') {
                   const elapsedMs = getElapsedMsSince(

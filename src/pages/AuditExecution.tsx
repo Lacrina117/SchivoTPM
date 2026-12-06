@@ -23,6 +23,8 @@ import { CURRENT_OPERATOR } from '../data/mockData';
 import {
   formatTemplateRevision,
   getAssetActiveFaultText,
+  isAssetInWarmup,
+  isAssetPlantStopped,
   isAssetStopped,
   resolveAssetTemplateId,
   type AnswerStatus,
@@ -31,6 +33,7 @@ import {
   type Finding,
   type Severity,
 } from '../types';
+import { MachineWarmupStatusCard } from '../components/MachineWarmupStatusCard';
 import { VoiceInput } from '../components/VoiceInput';
 import { safeLogger } from '../utils/safeLogger';
 import { PhotoCapture } from '../components/PhotoCapture';
@@ -390,6 +393,33 @@ export const AuditExecution: React.FC = () => {
       setIsSaving(false);
     }
   };
+
+  if (asset && (isAssetPlantStopped(asset) || isAssetInWarmup(asset))) {
+    return (
+      <div className="max-w-xl mx-auto rounded-xl bg-white dark:bg-[#0F1928] border border-slate-200 dark:border-slate-800 shadow-lg p-6 sm:p-8 space-y-5">
+        <div className="text-center space-y-1">
+          <p className="font-mono text-xs font-bold text-[#2E75B6] dark:text-sky-400">
+            {asset.code} · {asset.area}
+          </p>
+          <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
+            {asset.name}
+          </h1>
+        </div>
+
+        <MachineWarmupStatusCard asset={asset} />
+
+        <div className="flex justify-center pt-1">
+          <button
+            type="button"
+            onClick={() => navigate(isSuperAdmin ? '/supervision' : '/scan')}
+            className="h-11 px-5 rounded-lg bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-sm cursor-pointer transition-colors"
+          >
+            {isSuperAdmin ? 'Volver a Supervisión' : 'Volver al Escáner'}
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (asset && isAssetStopped(asset)) {
     const openForMachine = findings.filter(

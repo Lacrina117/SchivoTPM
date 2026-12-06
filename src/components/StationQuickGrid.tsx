@@ -3,11 +3,16 @@ import { useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
   ClipboardCheck,
+  Flame,
   History,
   OctagonAlert,
+  Zap,
 } from 'lucide-react';
 import {
   getAssetActiveFaultText,
+  getWarmupRequirementLabel,
+  isAssetInWarmup,
+  isAssetPlantStopped,
   isAssetStopped,
   resolveAssetTemplateId,
   type Asset,
@@ -24,6 +29,8 @@ export const StationQuickGrid: React.FC<StationQuickGridProps> = ({ asset }) => 
   const { canViewMachineHistory } = useAuth();
   const { templates, findings } = useGemba();
 
+  const plantStopped = isAssetPlantStopped(asset);
+  const inWarmup = isAssetInWarmup(asset);
   const stopped = isAssetStopped(asset);
   const openFindingsForAsset = findings.filter(
     (f) => f.assetId === asset.id && f.status !== 'Resuelto' && (f.status as string) !== 'Cerrado'
@@ -74,7 +81,33 @@ export const StationQuickGrid: React.FC<StationQuickGridProps> = ({ asset }) => 
             canViewMachineHistory ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'
           }`}
         >
-          {stopped ? (
+          {inWarmup ? (
+            <div className="min-h-[104px] p-4 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-400 dark:border-amber-500/50 text-amber-900 dark:text-amber-200 flex flex-col items-center justify-center text-center gap-2">
+              <div className="w-10 h-10 rounded-lg bg-amber-500 text-slate-950 flex items-center justify-center">
+                <Flame className="w-5 h-5" />
+              </div>
+              <div>
+                <p className="text-sm font-bold leading-tight">En Warm-Up (Exenta de TPM)</p>
+                <p className="text-[11px] text-amber-800 dark:text-amber-300 mt-0.5 line-clamp-2">
+                  {getWarmupRequirementLabel(asset.warmupRequirement)}
+                </p>
+              </div>
+            </div>
+          ) : plantStopped ? (
+            <div className="min-h-[104px] p-4 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-500/40 text-rose-800 dark:text-rose-200 flex flex-col items-center justify-center text-center gap-2">
+              <div className="w-10 h-10 rounded-lg bg-rose-600 text-white flex items-center justify-center">
+                <Zap className="w-5 h-5" />
+              </div>
+              <div>
+                <p className="text-sm font-bold leading-tight">
+                  Paro por Falla Eléctrica (Exenta de TPM)
+                </p>
+                <p className="text-[11px] text-rose-700 dark:text-rose-300 mt-0.5 line-clamp-2">
+                  Esperando restablecimiento de energía en planta
+                </p>
+              </div>
+            </div>
+          ) : stopped ? (
             <button
               type="button"
               onClick={() => navigate('/tickets')}

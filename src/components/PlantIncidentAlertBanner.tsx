@@ -93,7 +93,10 @@ export const PlantIncidentAlertBanner: React.FC<PlantIncidentAlertBannerProps> =
                 Duración:
               </span>
             )}
-            <PlantIncidentLiveTimer createdAtIso={primary.createdAtIso} variant="on-danger" />
+            <PlantIncidentLiveTimer
+              createdAtIso={primary.startedAtIso ?? primary.createdAtIso}
+              variant="on-danger"
+            />
           </div>
           {onViewIncidents && (
             <button

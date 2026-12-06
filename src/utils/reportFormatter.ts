@@ -74,6 +74,17 @@ const HUMAN_FIELD_LABELS: Record<string, string> = {
   activeAuditRuns: 'Auditorías activas',
   archivedCount: 'Registros archivados',
   scope: 'Alcance',
+  warmupRequirement: 'Requisito Warm-Up',
+  warmupStatus: 'Estado Warm-Up',
+  warmupDecision: 'Decisión Warm-Up',
+  outageMinutes: 'Minutos de apagón',
+  warmupMinutes: 'Minutos de Warm-Up',
+  totalDowntimeMinutes: 'Tiempo muerto total (min)',
+  affectedMachinesCount: 'Máquinas detenidas',
+  protectedFaultMachinesCount: 'Equipos con Tarjeta Roja protegidos',
+  operationalMachinesCount: 'Máquinas a Operativa',
+  warmupMachinesCount: 'Máquinas a Warm-Up',
+  completedBy: 'Liberada por',
 };
 
 export function translateActionType(actionType: AuditActionType | string): string {
@@ -136,9 +147,45 @@ export function translateStatusValue(status: unknown): string {
   if (raw === 'Con Falla' || raw === 'Detenida / Con Falla') {
     return 'Detenida por falla';
   }
+  if (raw === 'Detenida por Planta') {
+    return 'Detenida por falla eléctrica en planta';
+  }
+  if (raw === 'En Warm-Up') {
+    return 'En Warm-Up';
+  }
   if (raw === 'Cerrado') return 'Resuelto';
   if (raw === 'Activo') return 'Activo';
   return raw;
+}
+
+export function translateWarmupRequirement(req: unknown): string {
+  const raw = String(req ?? '').trim();
+  switch (raw) {
+    case 'mandatory':
+      return 'Warm-Up obligatorio (>60 min)';
+    case 'supervisor_requested':
+      return 'Warm-Up solicitado por supervisor (40–60 min)';
+    case 'none':
+      return 'No requerido';
+    default:
+      return raw ? cleanHumanText(raw) : '—';
+  }
+}
+
+export function translateWarmupStatus(status: unknown): string {
+  const raw = String(status ?? '').trim();
+  switch (raw) {
+    case 'not_required':
+      return 'No requerido (<40 min)';
+    case 'bypassed_by_supervisor':
+      return 'Omitido por supervisor (Arranque directo)';
+    case 'pending':
+      return 'En Warm-Up (Pendiente de liberar)';
+    case 'completed':
+      return 'Warm-Up completado';
+    default:
+      return raw ? cleanHumanText(raw) : '—';
+  }
 }
 
 export function translateSeverityValue(severity: unknown): string {
@@ -216,6 +263,24 @@ function formatMachineSnapshot(data: Record<string, unknown>): string {
 
   const fault = readString(data, 'activeFaultDescription');
   if (fault) parts.push(`Falla activa: ${truncateText(fault, 80)}`);
+
+  const warmupReq = readString(data, 'warmupRequirement');
+  if (warmupReq) parts.push(`Warm-Up: ${translateWarmupRequirement(warmupReq)}`);
+
+  const warmupSt = readString(data, 'warmupStatus');
+  if (warmupSt) parts.push(`Estado Warm-Up: ${translateWarmupStatus(warmupSt)}`);
+
+  if (typeof data.outageMinutes === 'number') {
+    parts.push(`Apagón: ${data.outageMinutes} min`);
+  }
+  if (typeof data.warmupMinutes === 'number') {
+    parts.push(`Warm-Up: ${data.warmupMinutes} min`);
+  }
+  if (typeof data.totalDowntimeMinutes === 'number') {
+    parts.push(`Tiempo muerto total: ${data.totalDowntimeMinutes} min`);
+  }
+  const completedBy = readString(data, 'completedBy');
+  if (completedBy) parts.push(`Liberada por: ${completedBy}`);
 
   if (data.isActive === false) {
     parts.push('Estado del registro: Desactivada');
@@ -385,6 +450,41 @@ function formatPlantIncidentSnapshot(data: Record<string, unknown>): string {
   if (typeof data.durationMinutes === 'number') {
     parts.push(`Duración: ${data.durationMinutes} min`);
   }
+  if (typeof data.outageMinutes === 'number') {
+    parts.push(`Apagón: ${data.outageMinutes} min`);
+  }
+
+  const warmupDecision = readString(data, 'warmupDecision');
+  if (warmupDecision) parts.push(`Decisión: ${truncateText(warmupDecision, 110)}`);
+
+  if (typeof data.affectedMachinesCount === 'number') {
+    const names = Array.isArray(data.affectedMachines)
+      ? data.affectedMachines.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      : [];
+    parts.push(
+      names.length > 0
+        ? `Máquinas detenidas: ${data.affectedMachinesCount} (${names.slice(0, 6).join(', ')})`
+        : `Máquinas detenidas: ${data.affectedMachinesCount}`
+    );
+  }
+
+  if (typeof data.protectedFaultMachinesCount === 'number' && data.protectedFaultMachinesCount > 0) {
+    const pNames = Array.isArray(data.protectedFaultMachines)
+      ? data.protectedFaultMachines.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      : [];
+    parts.push(
+      pNames.length > 0
+        ? `Protegidas con Tarjeta Roja: ${data.protectedFaultMachinesCount} (${pNames.slice(0, 5).join(', ')})`
+        : `Protegidas con Tarjeta Roja: ${data.protectedFaultMachinesCount}`
+    );
+  }
+
+  if (typeof data.operationalMachinesCount === 'number' && data.operationalMachinesCount > 0) {
+    parts.push(`Regresadas a Operativa: ${data.operationalMachinesCount}`);
+  }
+  if (typeof data.warmupMachinesCount === 'number' && data.warmupMachinesCount > 0) {
+    parts.push(`Enviadas a Warm-Up: ${data.warmupMachinesCount}`);
+  }
 
   return parts.join(' | ') || 'Incidencia de planta actualizada';
 }
@@ -438,9 +538,13 @@ function formatGenericSafeSnapshot(data: Record<string, unknown>): string {
           ? translateStatusValue(val)
           : key === 'severity'
             ? translateSeverityValue(val)
-            : key === 'version' && typeof val === 'number'
-              ? formatTemplateRevision(val)
-              : cleanHumanText(String(val));
+            : key === 'warmupRequirement'
+              ? translateWarmupRequirement(val)
+              : key === 'warmupStatus'
+                ? translateWarmupStatus(val)
+                : key === 'version' && typeof val === 'number'
+                  ? formatTemplateRevision(val)
+                  : cleanHumanText(String(val));
     if (textVal) {
       parts.push(`${label}: ${truncateText(textVal, 80)}`);
     }

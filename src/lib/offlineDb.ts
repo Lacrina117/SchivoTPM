@@ -7,6 +7,7 @@ import type {
   ElectronicSignatureEntry,
   Finding,
   MachineMaintenanceNote,
+  MachinePowerDowntimeLog,
   PlantIncident,
   TpmTemplate,
   TpmTemplateItem,
@@ -97,6 +98,7 @@ class GembaOfflineDatabase extends Dexie {
   pendingAuditLogs!: EntityTable<PendingAuditLogRecord, 'id'>;
   electronicSignatures!: EntityTable<ElectronicSignatureEntry, 'id'>;
   pendingElectronicSignatures!: EntityTable<PendingElectronicSignatureRecord, 'id'>;
+  machinePowerDowntimeLogs!: EntityTable<MachinePowerDowntimeLog, 'id'>;
 
   constructor() {
     super('GembaFlowTPM_DB');
@@ -208,6 +210,29 @@ class GembaOfflineDatabase extends Dexie {
       pendingAuditLogs: 'id, createdAt',
       electronicSignatures: 'id, signedAt, signerEmployeeNumber, entityType, entityId, synced',
       pendingElectronicSignatures: 'id, createdAt',
+    });
+    this.version(9).stores({
+      assets: 'id, &code, area, status, department, templateId, isActive, activePlantIncidentId',
+      templates: 'id, category, name, department, isActive',
+      tpmTemplates: 'id, department, name, category, documentCode, version, isActive, updatedAt',
+      tpmTemplateItems: 'id, templateId, orderIndex',
+      pendingAudits: 'id, assetId, templateId, createdAt',
+      pendingTickets: 'id, assetId, severity, createdAt',
+      pendingTpmTemplates: 'id, action, createdAt',
+      pendingAssetLinks: 'id, createdAt',
+      auditHistory: 'id, assetId, completedAt, synced, department, isActive',
+      tickets: 'id, assetId, severity, status, synced, department, isActive',
+      profiles: 'employeeNumber, id, role, shift, department, active',
+      plantIncidents: 'id, type, severity, status, department, shift, createdAtIso, synced, isActive',
+      pendingPlantIncidents: 'id, type, severity, createdAt',
+      machineNotes: 'id, assetId, department, noteType, createdAtIso, synced',
+      pendingMachineNotes: 'id, action, createdAt',
+      auditLogs: 'id, serverTimestamp, actorId, department, actionType, entityType, entityId, synced',
+      pendingAuditLogs: 'id, createdAt',
+      electronicSignatures: 'id, signedAt, signerEmployeeNumber, entityType, entityId, synced',
+      pendingElectronicSignatures: 'id, createdAt',
+      machinePowerDowntimeLogs:
+        'id, plantIncidentId, machineId, department, outageStartedAt, warmupStatus, synced',
     });
   }
 }

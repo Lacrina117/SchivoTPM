@@ -885,6 +885,7 @@ export interface MachineDossierPdfPayload {
     criticalFindings: number;
     openFindings: number;
     downtimeLabel: string;
+    powerDowntimeLabel?: string;
     mttrLabel: string;
   };
   recurringAlerts: {
@@ -893,6 +894,17 @@ export interface MachineDossierPdfPayload {
     hasCritical: boolean;
   }[];
   findings: (Finding & { repairDurationLabel: string; formattedDate: string })[];
+  powerEvents?: {
+    formattedDate: string;
+    incidentId: string;
+    outageMinutes: number;
+    warmupRequirementLabel: string;
+    supervisorDecisionBy: string;
+    warmupStatusLabel: string;
+    warmupMinutes: number;
+    totalDowntimeMinutes: number;
+    completedBy: string;
+  }[];
   audits: (AuditRun & { formattedDate: string })[];
   notes: (MachineMaintenanceNote & { formattedDate: string })[];
 }
@@ -903,8 +915,17 @@ export interface MachineDossierPdfPayload {
  * TPM/5S audits, and maintenance notes.
  */
 export function exportMachineDossierToPdf(payload: MachineDossierPdfPayload): void {
-  const { asset, periodLabel, generatedBy, kpis, recurringAlerts, findings, audits, notes } =
-    payload;
+  const {
+    asset,
+    periodLabel,
+    generatedBy,
+    kpis,
+    recurringAlerts,
+    findings,
+    powerEvents = [],
+    audits,
+    notes,
+  } = payload;
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const pageW = doc.internal.pageSize.getWidth();
   const docControlBadge = payload.templateDocumentCode
@@ -960,7 +981,7 @@ export function exportMachineDossierToPdf(payload: MachineDossierPdfPayload): vo
       accent:
         asset.status === 'Operativa'
           ? [16, 185, 129]
-          : asset.status === 'Advertencia'
+          : asset.status === 'Advertencia' || asset.status === 'En Warm-Up'
             ? [245, 158, 11]
             : [224, 82, 82],
     },
@@ -973,7 +994,9 @@ export function exportMachineDossierToPdf(payload: MachineDossierPdfPayload): vo
     {
       label: 'TIEMPO MUERTO',
       value: kpis.downtimeLabel,
-      sub: 'Paro por fallas críticas',
+      sub: kpis.powerDowntimeLabel
+        ? `Eléctrico/Warm-Up: ${kpis.powerDowntimeLabel}`
+        : 'Paro por fallas críticas',
       accent: [14, 42, 71],
     },
     {
@@ -1089,7 +1112,61 @@ export function exportMachineDossierToPdf(payload: MachineDossierPdfPayload): vo
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   cursorY = ((doc as any).lastAutoTable?.finalY ?? cursorY + 25) + 8;
 
-  // Section 2: Maintenance Technical Notes (if any)
+  let sectionNumber = 2;
+
+  // Section: Power Outage & Warm-Up External Downtime Breakdown (if any)
+  if (powerEvents.length > 0) {
+    if (cursorY > 240) {
+      doc.addPage();
+      cursorY = 20;
+    }
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10);
+    doc.setTextColor(14, 42, 71);
+    doc.text(
+      `${sectionNumber}. Paros por Falla Eléctrica y Warm-Up — Causa Externa (${powerEvents.length})`,
+      14,
+      cursorY
+    );
+    sectionNumber += 1;
+
+    autoTable(doc, {
+      startY: cursorY + 3,
+      head: [
+        [
+          'Fecha / Folio',
+          'Apagón',
+          'Decisión Supervisor',
+          'Estado Warm-Up',
+          'Warm-Up',
+          'Total / Liberó',
+        ],
+      ],
+      body: powerEvents.map((ev) => [
+        `${ev.formattedDate}\n${ev.incidentId}`,
+        `${ev.outageMinutes} min`,
+        `${formatReportText(ev.warmupRequirementLabel)}\n${formatReportText(ev.supervisorDecisionBy)}`,
+        formatReportText(ev.warmupStatusLabel),
+        `${ev.warmupMinutes} min`,
+        `${ev.totalDowntimeMinutes} min\n${formatReportText(ev.completedBy)}`,
+      ]),
+      theme: 'grid',
+      headStyles: { fillColor: [180, 83, 9], textColor: 255, fontSize: 7.5, fontStyle: 'bold' },
+      styles: { fontSize: 7.2, cellPadding: 2.2, valign: 'top', textColor: [30, 41, 59] },
+      columnStyles: {
+        0: { cellWidth: 27 },
+        1: { cellWidth: 18, halign: 'center' },
+        2: { cellWidth: 46 },
+        3: { cellWidth: 39 },
+        4: { cellWidth: 18, halign: 'center' },
+        5: { cellWidth: 34 },
+      },
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    cursorY = ((doc as any).lastAutoTable?.finalY ?? cursorY + 25) + 8;
+  }
+
+  // Section: Maintenance Technical Notes (if any)
   if (notes.length > 0) {
     if (cursorY > 245) {
       doc.addPage();
@@ -1098,7 +1175,8 @@ export function exportMachineDossierToPdf(payload: MachineDossierPdfPayload): vo
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(10);
     doc.setTextColor(14, 42, 71);
-    doc.text(`2. Notas Técnicas de Mantenimiento (${notes.length})`, 14, cursorY);
+    doc.text(`${sectionNumber}. Notas Técnicas de Mantenimiento (${notes.length})`, 14, cursorY);
+    sectionNumber += 1;
 
     autoTable(doc, {
       startY: cursorY + 3,
@@ -1125,7 +1203,7 @@ export function exportMachineDossierToPdf(payload: MachineDossierPdfPayload): vo
     cursorY = ((doc as any).lastAutoTable?.finalY ?? cursorY + 25) + 8;
   }
 
-  // Section 3: TPM / 5S Audits Summary
+  // Section: TPM / 5S Audits Summary
   if (cursorY > 245) {
     doc.addPage();
     cursorY = 20;
@@ -1133,11 +1211,7 @@ export function exportMachineDossierToPdf(payload: MachineDossierPdfPayload): vo
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10);
   doc.setTextColor(14, 42, 71);
-  doc.text(
-    `${notes.length > 0 ? '3' : '2'}. Auditorías TPM / 5S Realizadas (${audits.length})`,
-    14,
-    cursorY
-  );
+  doc.text(`${sectionNumber}. Auditorías TPM / 5S Realizadas (${audits.length})`, 14, cursorY);
 
   autoTable(doc, {
     startY: cursorY + 3,

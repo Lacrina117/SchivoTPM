@@ -37,6 +37,7 @@ import {
 import {
   PLANT_AREAS,
   getAssetStatusDisplay,
+  isAssetMechanicalFault,
   isAssetStopped,
   type Finding,
   type PlantArea,
@@ -125,7 +126,7 @@ export const Tickets: React.FC = () => {
   const activeTicketWillReleaseMachine = useMemo(() => {
     if (!activeTicket || activeTicket.status === 'Resuelto') return false;
     const machine = assets.find((a) => a.id === activeTicket.assetId);
-    if (!machine || !isAssetStopped(machine)) return false;
+    if (!machine || !isAssetMechanicalFault(machine)) return false;
     const otherStoppingTickets = allFindings.filter(
       (f) =>
         f.assetId === activeTicket.assetId &&

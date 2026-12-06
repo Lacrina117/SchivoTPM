@@ -23,11 +23,16 @@ import { useGemba } from '../context/GembaContext';
 import { useAuth } from '../context/AuthContext';
 import { offlineDb } from '../lib/offlineDb';
 import { StationQuickGrid } from '../components/StationQuickGrid';
+import { MachineWarmupStatusCard } from '../components/MachineWarmupStatusCard';
 import { qrPayloadSchema } from '../utils/validationSchemas';
 import {
   PLANT_AREAS,
   getAssetActiveFaultText,
   getAssetStatusDisplay,
+  getWarmupRequirementLabel,
+  isAssetInWarmup,
+  isAssetMechanicalFault,
+  isAssetPlantStopped,
   isAssetStopped,
   resolveAssetTemplateId,
   type Asset,
@@ -173,8 +178,22 @@ export const Scan: React.FC = () => {
         setSelectedAsset(matched);
         await stopCamera();
 
-        // Stopped machine = EXEMPT from TPM. Show clear fault notice instead of launching checklist.
-        if (isAssetStopped(matched)) {
+        // Stopped or warming-up machine = EXEMPT from TPM. Show clear notice instead of launching checklist.
+        if (isAssetPlantStopped(matched)) {
+          setScanBanner({
+            type: 'error',
+            text: `Máquina detenida por falla eléctrica general en planta. Esperando restablecimiento de energía.`,
+          });
+          return;
+        }
+        if (isAssetInWarmup(matched)) {
+          setScanBanner({
+            type: 'error',
+            text: `${matched.name} en estado En Warm-Up (${getWarmupRequirementLabel(matched.warmupRequirement)}). Confirma cuando termine el calentamiento para empezar a maquinar.`,
+          });
+          return;
+        }
+        if (isAssetMechanicalFault(matched)) {
           const openForMachine = findingsRef.current.filter(
             (f) =>
               f.assetId === matched.id &&
@@ -335,11 +354,29 @@ export const Scan: React.FC = () => {
   const statusBadge = (status: Asset['status']) =>
     status === 'Operativa'
       ? 'bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
-      : status === 'Advertencia'
+      : status === 'Advertencia' || status === 'En Warm-Up'
         ? 'bg-amber-50 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/25 text-amber-800 dark:text-amber-300'
         : 'bg-rose-50 dark:bg-rose-500/10 border-rose-200 dark:border-rose-500/25 text-rose-700 dark:text-rose-300';
 
   const handleLaunchMachineTpm = (asset: Asset) => {
+    if (isAssetPlantStopped(asset)) {
+      setSelectedAsset(asset);
+      setScanBanner({
+        type: 'error',
+        text: 'Máquina detenida por falla eléctrica general en planta. Esperando restablecimiento de energía.',
+      });
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    if (isAssetInWarmup(asset)) {
+      setSelectedAsset(asset);
+      setScanBanner({
+        type: 'error',
+        text: `${asset.name} está en Warm-Up. Confirma "Warm-Up terminado — Empezar a maquinar" para habilitar el equipo.`,
+      });
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
     if (isAssetStopped(asset)) {
       const openForMachine = findings.filter(
         (f) =>
@@ -516,7 +553,19 @@ export const Scan: React.FC = () => {
               </div>
 
               <div className="p-5 space-y-4">
-                {isAssetStopped(selectedAsset) ? (
+                {isAssetPlantStopped(selectedAsset) || isAssetInWarmup(selectedAsset) ? (
+                  <MachineWarmupStatusCard
+                    asset={selectedAsset}
+                    onWarmupCompleted={({ machineName, totalDowntimeLabel }) => {
+                      setScanBanner({
+                        type: 'success',
+                        text: `Warm-Up completado en ${machineName} — Máquina en Operativa${
+                          totalDowntimeLabel ? ` (Tiempo muerto total: ${totalDowntimeLabel})` : ''
+                        }.`,
+                      });
+                    }}
+                  />
+                ) : isAssetStopped(selectedAsset) ? (
                   <div className="rounded-xl bg-rose-50 dark:bg-rose-950/35 border-2 border-rose-400 dark:border-rose-500/60 p-4 space-y-2.5">
                     <div className="flex items-start gap-3">
                       <div className="w-10 h-10 rounded-lg bg-rose-600 text-white flex items-center justify-center shrink-0">
@@ -594,7 +643,15 @@ export const Scan: React.FC = () => {
                 )}
 
                 <div className={canViewMachineHistory ? 'grid grid-cols-1 sm:grid-cols-2 gap-2.5' : ''}>
-                  {isAssetStopped(selectedAsset) ? (
+                  {isAssetPlantStopped(selectedAsset) || isAssetInWarmup(selectedAsset) ? (
+                    <div className="h-12 px-4 rounded-lg bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 text-center">
+                      <span>
+                        {isAssetInWarmup(selectedAsset)
+                          ? 'Confirma el término de Warm-Up arriba para maquinar'
+                          : 'Equipo bloqueado por paro eléctrico de planta'}
+                      </span>
+                    </div>
+                  ) : isAssetStopped(selectedAsset) ? (
                     <button
                       type="button"
                       onClick={() => navigate('/tickets')}
@@ -705,15 +762,18 @@ export const Scan: React.FC = () => {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {filteredAssets.map((asset) => {
                   const isSelected = asset.id === selectedAsset?.id;
+                  const plantStopped = isAssetPlantStopped(asset);
+                  const inWarmup = isAssetInWarmup(asset);
                   const stopped = isAssetStopped(asset);
-                  const openForMachine = stopped
-                    ? findings.filter(
-                        (f) =>
-                          f.assetId === asset.id &&
-                          f.status !== 'Resuelto' &&
-                          (f.status as string) !== 'Cerrado'
-                      )
-                    : [];
+                  const openForMachine =
+                    stopped && !plantStopped && !inWarmup
+                      ? findings.filter(
+                          (f) =>
+                            f.assetId === asset.id &&
+                            f.status !== 'Resuelto' &&
+                            (f.status as string) !== 'Cerrado'
+                        )
+                      : [];
                   const faultSummary = stopped
                     ? getAssetActiveFaultText(asset, openForMachine)
                     : null;
@@ -729,11 +789,13 @@ export const Scan: React.FC = () => {
                         window.scrollTo({ top: 0, behavior: 'smooth' });
                       }}
                       className={`p-3.5 rounded-lg border text-left transition-colors cursor-pointer flex flex-col justify-between gap-3 ${
-                        stopped
-                          ? 'bg-rose-50/50 border-rose-300 dark:bg-rose-950/20 dark:border-rose-500/45'
-                          : isSelected
-                            ? 'bg-slate-50 border-[#0E2A47] dark:bg-slate-800/80 dark:border-[#2E75B6] ring-1 ring-[#0E2A47]/15'
-                            : 'bg-white border-slate-200/90 hover:border-slate-300 dark:bg-slate-900/50 dark:border-slate-800 dark:hover:border-slate-700'
+                        inWarmup
+                          ? 'bg-amber-50/70 border-amber-400 dark:bg-amber-950/25 dark:border-amber-500/55'
+                          : stopped
+                            ? 'bg-rose-50/50 border-rose-300 dark:bg-rose-950/20 dark:border-rose-500/45'
+                            : isSelected
+                              ? 'bg-slate-50 border-[#0E2A47] dark:bg-slate-800/80 dark:border-[#2E75B6] ring-1 ring-[#0E2A47]/15'
+                              : 'bg-white border-slate-200/90 hover:border-slate-300 dark:bg-slate-900/50 dark:border-slate-800 dark:hover:border-slate-700'
                       }`}
                     >
                       <div className="flex items-start justify-between gap-2">
@@ -758,10 +820,21 @@ export const Scan: React.FC = () => {
                         </span>
                       </div>
 
-                      {stopped && faultSummary && (
-                        <p className="text-[11px] font-semibold text-rose-700 dark:text-rose-300 line-clamp-2 bg-rose-100/70 dark:bg-rose-950/40 rounded-md px-2.5 py-1.5 border border-rose-200/80 dark:border-rose-500/30">
-                          Detenida por falla: {faultSummary}
+                      {inWarmup ? (
+                        <p className="text-[11px] font-semibold text-amber-900 dark:text-amber-200 line-clamp-2 bg-amber-100/80 dark:bg-amber-950/50 rounded-md px-2.5 py-1.5 border border-amber-300/80 dark:border-amber-500/35">
+                          {getWarmupRequirementLabel(asset.warmupRequirement)}
                         </p>
+                      ) : plantStopped ? (
+                        <p className="text-[11px] font-semibold text-rose-700 dark:text-rose-300 line-clamp-2 bg-rose-100/70 dark:bg-rose-950/40 rounded-md px-2.5 py-1.5 border border-rose-200/80 dark:border-rose-500/30">
+                          Paro por falla eléctrica general en planta
+                        </p>
+                      ) : (
+                        stopped &&
+                        faultSummary && (
+                          <p className="text-[11px] font-semibold text-rose-700 dark:text-rose-300 line-clamp-2 bg-rose-100/70 dark:bg-rose-950/40 rounded-md px-2.5 py-1.5 border border-rose-200/80 dark:border-rose-500/30">
+                            Detenida por falla: {faultSummary}
+                          </p>
+                        )
                       )}
 
                       <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-slate-100 dark:border-slate-800">
@@ -788,7 +861,23 @@ export const Scan: React.FC = () => {
                               <span>Historial</span>
                             </button>
                           )}
-                          {stopped ? (
+                          {inWarmup ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedAsset(asset);
+                                window.scrollTo({ top: 0, behavior: 'smooth' });
+                              }}
+                              className="h-8 px-3 rounded-md bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                            >
+                              <span>Warm-Up</span>
+                            </button>
+                          ) : plantStopped ? (
+                            <span className="h-8 px-2.5 rounded-md bg-rose-600/15 border border-rose-400/40 text-rose-700 dark:text-rose-300 text-[11px] font-bold inline-flex items-center">
+                              Paro Eléctrico
+                            </span>
+                          ) : stopped ? (
                             <button
                               type="button"
                               onClick={(e) => {

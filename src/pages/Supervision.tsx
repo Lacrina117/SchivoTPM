@@ -74,6 +74,8 @@ import {
 import {
   DEPARTMENTS,
   getAssetActiveFaultText,
+  isAssetInWarmup,
+  isAssetPlantStopped,
   isAssetStopped,
   isOperationalDepartment,
   type Asset,
@@ -463,7 +465,11 @@ export const Supervision: React.FC = () => {
       const responsibleName = latestRunCurrentShift?.operatorName ?? '—';
       const employeeNumber = latestRunCurrentShift?.operatorEmployeeNumber ?? '—';
       const deliveryTime = stopped
-        ? 'Exenta de TPM (En Paro)'
+        ? isAssetInWarmup(asset)
+          ? 'Exenta de TPM (En Warm-Up)'
+          : isAssetPlantStopped(asset)
+            ? 'Exenta de TPM (Paro Eléctrico)'
+            : 'Exenta de TPM (En Paro)'
         : latestRunCurrentShift
           ? latestRunCurrentShift.completedAt
           : 'Sin registro en turno';
@@ -484,9 +490,14 @@ export const Supervision: React.FC = () => {
       const runsMonthly = deptAuditRuns.filter(
         (r) => r.assetId === asset.id && isRunWithinDays(r, 30) && matchesShift(r)
       );
+      const stopPrefix = isAssetInWarmup(asset)
+        ? 'En Warm-Up'
+        : isAssetPlantStopped(asset)
+          ? 'Paro por falla eléctrica'
+          : 'Detenida por falla';
       let compliancePercent = baseCompliance;
       let periodDetail = stopped
-        ? `Detenida por falla: ${activeFaultDesc}`
+        ? `${stopPrefix}: ${activeFaultDesc}`
         : hasCompletedCurrentShift
           ? `Entregado (${openAssetFindings.length} hallazgo(s))`
           : nextShiftActive && handoverOmission
@@ -501,7 +512,7 @@ export const Supervision: React.FC = () => {
               )
             : 0;
         periodDetail = stopped
-          ? `Detenida por falla: ${activeFaultDesc} · ${runsWeekly.length} TPM (7d)`
+          ? `${stopPrefix}: ${activeFaultDesc} · ${runsWeekly.length} TPM (7d)`
           : `${runsWeekly.length} registro(s) TPM en últimos 7 días`;
       } else if (period === 'Mensual') {
         compliancePercent =
@@ -511,7 +522,7 @@ export const Supervision: React.FC = () => {
               )
             : 0;
         periodDetail = stopped
-          ? `Detenida por falla: ${activeFaultDesc} · ${runsMonthly.length} TPM (30d)`
+          ? `${stopPrefix}: ${activeFaultDesc} · ${runsMonthly.length} TPM (30d)`
           : `${runsMonthly.length} registro(s) TPM en últimos 30 días`;
       }
 
@@ -521,7 +532,7 @@ export const Supervision: React.FC = () => {
 
       const overdueLabel =
         stopped
-          ? `Detenida por falla: ${activeFaultDesc}`
+          ? `${stopPrefix}: ${activeFaultDesc}`
           : tpmState === 'NO REALIZADO'
             ? missingTags.length > 0
               ? `${missingTags.join(' · ')} (${handoverReport.windowInfo.previousShiftLabel})`

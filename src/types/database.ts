@@ -25,7 +25,22 @@ export type PlantArea = 'GROB 350' | 'Nakamura-Tome' | (string & {});
 
 export const PLANT_AREAS: ('GROB 350' | 'Nakamura-Tome')[] = ['GROB 350', 'Nakamura-Tome'];
 
-export type AssetStatus = 'Operativa' | 'Advertencia' | 'Con Falla';
+export type AssetStatus =
+  | 'Operativa'
+  | 'Advertencia'
+  | 'Con Falla'
+  | 'Detenida por Planta'
+  | 'En Warm-Up';
+
+export type WarmupRequirement = 'none' | 'supervisor_requested' | 'mandatory';
+
+export type WarmupLogStatus =
+  | 'not_required'
+  | 'bypassed_by_supervisor'
+  | 'pending'
+  | 'completed';
+
+export type PowerOutageWarmupChoice = 'operate' | 'warmup';
 
 export type ChecklistCategory = 'TPM' | '5S' | 'LPA' | 'Seguridad';
 
@@ -105,22 +120,80 @@ export interface Asset extends SoftDeleteMetadata {
   activeFaultDescription?: string;
   /** Exact server ISO timestamp when machine stoppage started (`downtime_started_at`) */
   downtimeStartedAt?: string;
+  /** Warm-Up requirement state after a plant power outage (`warmup_requirement`) */
+  warmupRequirement?: WarmupRequirement;
+  /** Active plant incident ID linking this machine's power stoppage / warm-up (`active_plant_incident_id`) */
+  activePlantIncidentId?: string;
+  /** Exact server ISO timestamp when Warm-Up phase started (`warmup_started_at`) */
+  warmupStartedAt?: string;
 }
 
-export function isAssetStopped(asset?: Pick<Asset, 'status'> | null): boolean {
+export function isAssetMechanicalFault(asset?: Pick<Asset, 'status'> | null): boolean {
   if (!asset) return false;
   return asset.status === 'Con Falla' || (asset.status as string) === 'Detenida / Con Falla';
+}
+
+export function isAssetPlantStopped(asset?: Pick<Asset, 'status'> | null): boolean {
+  if (!asset) return false;
+  return asset.status === 'Detenida por Planta';
+}
+
+export function isAssetInWarmup(asset?: Pick<Asset, 'status'> | null): boolean {
+  if (!asset) return false;
+  return asset.status === 'En Warm-Up';
+}
+
+/**
+ * Returns true when a machine is stopped or warming up and therefore strictly EXEMPT from TPM:
+ * - Mechanical fault (`Con Falla` / `Detenida / Con Falla`)
+ * - Plant electrical stoppage (`Detenida por Planta`)
+ * - Post-outage Warm-Up (`En Warm-Up`)
+ */
+export function isAssetStopped(asset?: Pick<Asset, 'status'> | null): boolean {
+  if (!asset) return false;
+  return (
+    isAssetMechanicalFault(asset) ||
+    isAssetPlantStopped(asset) ||
+    isAssetInWarmup(asset)
+  );
 }
 
 export function getAssetStatusDisplay(status: AssetStatus | string): string {
   if (status === 'Con Falla' || status === 'Detenida / Con Falla') {
     return 'Detenida / Con Falla';
   }
+  if (status === 'Detenida por Planta') {
+    return 'Detenida por Planta';
+  }
+  if (status === 'En Warm-Up') {
+    return 'En Warm-Up';
+  }
   return status;
 }
 
+export function getWarmupRequirementLabel(req?: WarmupRequirement | string): string {
+  if (req === 'mandatory') return 'Warm-Up Obligatorio (>60 min de apagón)';
+  if (req === 'supervisor_requested') return 'Warm-Up Solicitado por Supervisor (40–60 min)';
+  return 'Sin Warm-Up';
+}
+
+export function getWarmupStatusLabel(status?: WarmupLogStatus | string): string {
+  switch (status) {
+    case 'not_required':
+      return 'No requerido (<40 min)';
+    case 'bypassed_by_supervisor':
+      return 'Omitido por supervisor (Arranque directo)';
+    case 'pending':
+      return 'En Warm-Up (Pendiente de liberar)';
+    case 'completed':
+      return 'Warm-Up completado';
+    default:
+      return status ? String(status) : '—';
+  }
+}
+
 export function getAssetActiveFaultText(
-  asset?: Pick<Asset, 'activeFaultDescription' | 'status'> | null,
+  asset?: Pick<Asset, 'activeFaultDescription' | 'status' | 'warmupRequirement'> | null,
   openFindingsForAsset?: Pick<
     Finding,
     'description' | 'itemTitle' | 'severity' | 'stoppedMachine' | 'status'
@@ -128,6 +201,14 @@ export function getAssetActiveFaultText(
 ): string {
   const direct = asset?.activeFaultDescription?.trim();
   if (direct) return direct;
+  if (asset?.status === 'Detenida por Planta') {
+    return 'Detenida por falla eléctrica / bajón de luz en planta';
+  }
+  if (asset?.status === 'En Warm-Up') {
+    return asset.warmupRequirement === 'supervisor_requested'
+      ? 'Warm-Up solicitado por supervisor tras falla eléctrica (40–60 min)'
+      : 'Warm-Up obligatorio requerido tras falla eléctrica (>60 min)';
+  }
   if (openFindingsForAsset && openFindingsForAsset.length > 0) {
     const stopping =
       openFindingsForAsset.find((f) => f.stoppedMachine) ??
@@ -492,6 +573,8 @@ export interface PlantIncident extends SoftDeleteMetadata, EvidenceArchiveMetada
   photoDataUrl?: string;
   createdAt: string;
   createdAtIso: string;
+  /** Server-authoritative start timestamp (`started_at`) for strict duration validation */
+  startedAtIso?: string;
   attendedAt?: string;
   attendedAtIso?: string;
   attendedBy?: string;
@@ -501,6 +584,29 @@ export interface PlantIncident extends SoftDeleteMetadata, EvidenceArchiveMetada
   resolutionNotes?: string;
   durationSeconds?: number;
   durationMinutes?: number;
+  synced: boolean;
+}
+
+export interface MachinePowerDowntimeLog {
+  id: string;
+  plantIncidentId: string;
+  machineId: string;
+  department: Department;
+  outageStartedAt: string;
+  outageResolvedAt?: string;
+  warmupRequirement: WarmupRequirement;
+  warmupDecisionById?: string;
+  warmupDecisionByName?: string;
+  warmupStatus: WarmupLogStatus;
+  warmupStartedAt?: string;
+  warmupCompletedAt?: string;
+  completedById?: string;
+  completedByName?: string;
+  outageMinutes: number;
+  warmupMinutes: number;
+  totalDowntimeMinutes: number;
+  createdAt?: string;
+  updatedAt?: string;
   synced: boolean;
 }
 
