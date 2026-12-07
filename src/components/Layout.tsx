@@ -15,6 +15,7 @@ import {
   ShieldAlert,
   Siren,
   Sun,
+  Table2,
   X,
 } from 'lucide-react';
 import { useGemba } from '../context/GembaContext';
@@ -30,6 +31,7 @@ function getPageTitle(pathname: string): { section: string; detail: string } {
   if (pathname.startsWith('/admin')) return { section: 'Administración', detail: 'Personal, equipos y plantillas' };
   if (pathname.startsWith('/supervision')) return { section: 'Supervisión', detail: 'Control y reportes' };
   if (pathname.startsWith('/incidencias-planta')) return { section: 'Incidencias de Planta', detail: 'Reporte de infraestructura' };
+  if (pathname.startsWith('/sqdcp')) return { section: 'Tablero SQDCP', detail: 'Gestión diaria de piso' };
   return { section: 'Schivo 360', detail: 'Operaciones' };
 }
 
@@ -107,6 +109,14 @@ export const Layout: React.FC = () => {
       { to: '/tickets', label: 'Hallazgos', icon: AlertTriangle, end: false },
     ];
   }, [isSuperAdmin, isSupervisor]);
+
+  const mobileNavItems = useMemo(
+    () => [
+      ...navItems,
+      { to: '/sqdcp', label: 'SQDCP', icon: Table2, end: false },
+    ],
+    [navItems]
+  );
 
   const scopedFindings = useMemo(() => {
     const targetDept = isSuperAdmin ? activeDepartment : user?.department;
@@ -244,6 +254,42 @@ export const Layout: React.FC = () => {
               </NavLink>
             </div>
           )}
+
+          {/* GESTIÓN DIARIA — Tablero SQDCP (Visible for Operators, Leaders, Supervisors & Management) */}
+          <div className="pt-4 mt-4 border-t border-white/[0.07]">
+            <p className="px-3 pb-2 text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-500">
+              Gestión Diaria
+            </p>
+            <NavLink
+              to="/sqdcp"
+              className={({ isActive }) =>
+                `group relative flex items-center justify-between h-11 px-3 rounded-lg text-[13.5px] font-medium transition-colors ${
+                  isActive
+                    ? 'bg-white/[0.09] text-white font-semibold'
+                    : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100'
+                }`
+              }
+            >
+              {({ isActive }) => (
+                <>
+                  {isActive && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-[#92C020]"
+                    />
+                  )}
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Table2
+                      className={`w-[18px] h-[18px] shrink-0 transition-colors ${
+                        isActive ? 'text-[#92C020]' : 'text-slate-500 group-hover:text-slate-300'
+                      }`}
+                    />
+                    <span className="truncate">Tablero SQDCP</span>
+                  </span>
+                </>
+              )}
+            </NavLink>
+          </div>
         </nav>
 
         {/* Compact Authenticated User Footer */}
@@ -554,20 +600,22 @@ export const Layout: React.FC = () => {
       >
         <div
           className={`grid gap-1 py-1.5 max-w-lg mx-auto ${
-            navItems.length === 5
-              ? 'grid-cols-5'
-              : navItems.length === 4
-                ? 'grid-cols-4'
-                : 'grid-cols-3'
+            mobileNavItems.length >= 6
+              ? 'grid-cols-6'
+              : mobileNavItems.length === 5
+                ? 'grid-cols-5'
+                : mobileNavItems.length === 4
+                  ? 'grid-cols-4'
+                  : 'grid-cols-3'
           }`}
         >
-          {navItems.map(({ to, label, icon: Icon, end }) => (
+          {mobileNavItems.map(({ to, label, icon: Icon, end }) => (
             <NavLink
               key={to}
               to={to}
               end={end}
               className={({ isActive }) =>
-                `relative flex flex-col items-center justify-center min-h-13 rounded-lg text-[11px] font-medium transition-colors ${
+                `relative flex flex-col items-center justify-center min-h-13 rounded-lg text-[10.5px] font-medium transition-colors ${
                   isActive
                     ? 'text-[#0E2A47] dark:text-white font-semibold bg-slate-100/90 dark:bg-slate-800/80'
                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'

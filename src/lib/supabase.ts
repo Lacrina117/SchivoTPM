@@ -23,6 +23,9 @@ import type {
   PlantIncidentType,
   PowerOutageWarmupChoice,
   ShiftName,
+  SqdcpLog,
+  SqdcpLogInput,
+  SqdcpShift,
   TpmTemplate,
   TpmTemplateItem,
   UserProfileRecord,
@@ -34,7 +37,10 @@ import {
   DEPARTMENTS,
   PLANT_AREAS,
   auditTemplateToTpmTemplate,
+  buildSqdcpSlotKey,
+  calculateSqdcpFpy,
   isAssetStopped,
+  normalizeSqdcpEmployeeTag,
   tpmTemplateToAuditTemplate,
 } from '../types/database';
 import { PLANT_OFFICIAL_NAME } from '../data/mockUsers';
@@ -273,6 +279,53 @@ export async function computeOfflineVerifier(
   h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
   h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
   return `fb:${(h2 >>> 0).toString(16).padStart(8, '0')}${(h1 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+function mapSqdcpRow(r: Record<string, unknown>): SqdcpLog {
+  const machineId = String(r.machine_id || '');
+  const workDate = String(r.work_date || '').slice(0, 10);
+  const shift: SqdcpShift = String(r.shift) === 'Noche' ? 'Noche' : 'Día';
+  const pallet1Pieces = Math.max(0, Math.floor(Number(r.pallet1_pieces ?? 0)));
+  const pallet2Pieces =
+    r.pallet2_pieces !== null && r.pallet2_pieces !== undefined
+      ? Math.max(0, Math.floor(Number(r.pallet2_pieces)))
+      : null;
+  const pallet1Scrap = Math.max(0, Math.floor(Number(r.pallet1_scrap ?? 0)));
+  const pallet2Scrap =
+    r.pallet2_scrap !== null && r.pallet2_scrap !== undefined
+      ? Math.max(0, Math.floor(Number(r.pallet2_scrap)))
+      : null;
+  const rawFpy =
+    r.fpy_quality_pct !== null && r.fpy_quality_pct !== undefined
+      ? Number(r.fpy_quality_pct)
+      : calculateSqdcpFpy(pallet1Pieces, pallet2Pieces, pallet1Scrap, pallet2Scrap);
+
+  return {
+    id: String(r.id || ''),
+    slotKey: buildSqdcpSlotKey(machineId, workDate, shift),
+    machineId,
+    department: normalizeDepartment(r.department),
+    workDate,
+    shift,
+    operatorId: String(r.operator_id || ''),
+    employeeNumber: normalizeSqdcpEmployeeTag(String(r.employee_number || '')),
+    safetyIncidents: Math.max(0, Math.floor(Number(r.safety_incidents ?? 0))),
+    pallet1Pieces,
+    pallet2Pieces,
+    pallet1Scrap,
+    pallet2Scrap,
+    fpyQualityPct: rawFpy !== null && Number.isFinite(rawFpy) ? Math.round(rawFpy * 10) / 10 : null,
+    pallet1DowntimeMinutes: Math.max(0, Math.floor(Number(r.pallet1_downtime_minutes ?? 0))),
+    pallet2DowntimeMinutes:
+      r.pallet2_downtime_minutes !== null && r.pallet2_downtime_minutes !== undefined
+        ? Math.max(0, Math.floor(Number(r.pallet2_downtime_minutes)))
+        : null,
+    attendance: r.attendance !== false,
+    notesActions: r.notes_actions ? String(r.notes_actions) : null,
+    createdAt: r.created_at ? String(r.created_at) : new Date().toISOString(),
+    updatedAt: r.updated_at ? String(r.updated_at) : new Date().toISOString(),
+    synced: true,
+  };
 }
 
 function mapProfileRow(row: Record<string, unknown>): UserProfileRecord {
@@ -1645,6 +1698,78 @@ export const supabaseService = {
     }
   },
 
+  async upsertSqdcpLog(
+    input: SqdcpLogInput,
+    sessionToken?: string
+  ): Promise<{
+    result: RemoteSyncResult;
+    log?: SqdcpLog;
+    action?: 'CREATE' | 'UPDATE';
+    auditLogId?: string;
+  }> {
+    if (!supabase) {
+      return { result: { mode: 'local-fallback', ok: true } };
+    }
+    try {
+      const { data, error } = await supabase.rpc('upsert_sqdcp_log', {
+        p_machine_id: input.machineId,
+        p_work_date: input.workDate,
+        p_shift: input.shift,
+        p_safety_incidents: input.safetyIncidents,
+        p_pallet1_pieces: input.pallet1Pieces,
+        p_pallet2_pieces: input.pallet2Pieces,
+        p_pallet1_scrap: input.pallet1Scrap,
+        p_pallet2_scrap: input.pallet2Scrap,
+        p_pallet1_downtime_minutes: input.pallet1DowntimeMinutes,
+        p_pallet2_downtime_minutes: input.pallet2DowntimeMinutes,
+        p_attendance: input.attendance,
+        p_notes_actions: input.notesActions,
+        p_session_token: sessionToken ?? activeSessionToken ?? null,
+      });
+
+      if (error) {
+        safeLogger.warn('[Schivo 360 upsertSqdcpLog]', error.message);
+        return {
+          result: { mode: 'supabase', ok: false, error: error.message },
+        };
+      }
+
+      const payload = data as {
+        ok?: boolean;
+        error?: string;
+        action?: 'CREATE' | 'UPDATE';
+        audit_log_id?: string;
+        log?: Record<string, unknown>;
+      } | null;
+
+      if (!payload || payload.ok === false || !payload.log) {
+        return {
+          result: {
+            mode: 'supabase',
+            ok: false,
+            error: payload?.error || 'No se pudo guardar el registro SQDCP en el servidor.',
+          },
+        };
+      }
+
+      return {
+        result: { mode: 'supabase', ok: true },
+        log: mapSqdcpRow(payload.log),
+        action: payload.action === 'UPDATE' ? 'UPDATE' : 'CREATE',
+        auditLogId: payload.audit_log_id ? String(payload.audit_log_id) : undefined,
+      };
+    } catch (err) {
+      safeLogger.warn('[Schivo 360 upsertSqdcpLog network error]', err);
+      return {
+        result: {
+          mode: 'supabase',
+          ok: false,
+          error: err instanceof Error ? err.message : 'Error de red al guardar SQDCP.',
+        },
+      };
+    }
+  },
+
   async pullCloudSnapshot(): Promise<{
     pulled: boolean;
     profiles?: UserProfileRecord[];
@@ -1658,6 +1783,7 @@ export const supabaseService = {
     auditLogs?: AuditLogEntry[];
     electronicSignatures?: ElectronicSignatureEntry[];
     machinePowerDowntimeLogs?: MachinePowerDowntimeLog[];
+    sqdcpLogs?: SqdcpLog[];
   }> {
     if (!supabase || !activeSessionToken) return { pulled: false };
     try {
@@ -1674,6 +1800,7 @@ export const supabaseService = {
         logsRes,
         esigRes,
         powerLogsRes,
+        sqdcpRes,
       ] = await Promise.all([
         supabase.rpc('list_profiles_public', { p_session_token: activeSessionToken }),
         supabase.from('assets').select('*').order('code'),
@@ -1707,6 +1834,11 @@ export const supabaseService = {
           .select('*')
           .order('outage_started_at', { ascending: false })
           .limit(1000),
+        supabase
+          .from('sqdcp_logs')
+          .select('*')
+          .order('work_date', { ascending: false })
+          .limit(2000),
       ]);
 
       const profiles =
@@ -2110,6 +2242,11 @@ export const supabaseService = {
             }))
           : undefined;
 
+      const sqdcpLogs: SqdcpLog[] | undefined =
+        !sqdcpRes.error && Array.isArray(sqdcpRes.data)
+          ? sqdcpRes.data.map((r) => mapSqdcpRow(r as Record<string, unknown>))
+          : undefined;
+
       return {
         pulled: true,
         profiles,
@@ -2123,6 +2260,7 @@ export const supabaseService = {
         auditLogs,
         electronicSignatures,
         machinePowerDowntimeLogs,
+        sqdcpLogs,
       };
     } catch (err) {
       safeLogger.warn('[Schivo 360 pullCloudSnapshot fallback]', err);

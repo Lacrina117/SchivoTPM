@@ -120,6 +120,8 @@ export function translateEntityType(entityType: AuditEntityType | string): strin
       return 'Archivo Mensual';
     case 'electronic_signature':
       return 'Firma Electrónica';
+    case 'sqdcp_log':
+      return 'Tablero SQDCP';
     default:
       return cleanHumanText(String(entityType));
   }
@@ -518,6 +520,45 @@ function formatArchiveSnapshot(data: Record<string, unknown>): string {
   return parts.join(' | ') || 'Operación de archivo mensual';
 }
 
+function formatSqdcpSnapshot(data: Record<string, unknown>): string {
+  const parts: string[] = [];
+  const assetName = readString(data, 'assetName');
+  if (assetName) parts.push(`Máquina: ${assetName}`);
+  const workDate = readString(data, 'workDate');
+  const shift = readString(data, 'shift');
+  if (workDate && shift) {
+    parts.push(`${workDate} (${shift})`);
+  } else if (workDate) {
+    parts.push(`Fecha: ${workDate}`);
+  }
+  const emp = readString(data, 'employeeNumber');
+  if (emp) parts.push(`Emp: ${emp}`);
+  if (typeof data.safetyIncidents === 'number') {
+    parts.push(`Incidentes S: ${data.safetyIncidents}`);
+  }
+  if (typeof data.pallet1Pieces === 'number') {
+    const p2 = typeof data.pallet2Pieces === 'number' ? ` / P2: ${data.pallet2Pieces}` : '';
+    parts.push(`Piezas P1: ${data.pallet1Pieces}${p2}`);
+  }
+  if (typeof data.pallet1Scrap === 'number') {
+    const s2 = typeof data.pallet2Scrap === 'number' ? ` / P2: ${data.pallet2Scrap}` : '';
+    parts.push(`Scrap P1: ${data.pallet1Scrap}${s2}`);
+  }
+  if (typeof data.fpyQualityPct === 'number') {
+    parts.push(`FPY: ${data.fpyQualityPct}%`);
+  }
+  if (typeof data.pallet1DowntimeMinutes === 'number') {
+    const dt2 =
+      typeof data.pallet2DowntimeMinutes === 'number'
+        ? ` / P2: ${data.pallet2DowntimeMinutes} min`
+        : '';
+    parts.push(`TM P1: ${data.pallet1DowntimeMinutes} min${dt2}`);
+  }
+  const notes = readString(data, 'notesActions');
+  if (notes) parts.push(`Notas: ${truncateText(notes, 70)}`);
+  return parts.join(' | ') || 'Registro SQDCP actualizado';
+}
+
 function formatGenericSafeSnapshot(data: Record<string, unknown>): string {
   const parts: string[] = [];
   for (const [key, val] of Object.entries(data)) {
@@ -587,6 +628,9 @@ export function formatAuditSnapshot(
       break;
     case 'archive':
       formatted = formatArchiveSnapshot(value);
+      break;
+    case 'sqdcp_log':
+      formatted = formatSqdcpSnapshot(value);
       break;
     default:
       formatted = formatGenericSafeSnapshot(value);

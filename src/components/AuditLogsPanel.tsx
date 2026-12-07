@@ -62,6 +62,7 @@ const ENTITY_META: Record<AuditEntityType, string> = {
   plant_incident: 'Incidencia Planta',
   archive: 'Archivo Mensual',
   electronic_signature: 'Firma Electrónica',
+  sqdcp_log: 'Tablero SQDCP',
 };
 
 type QuickDateRange = 'today' | '7d' | '30d' | 'all' | 'custom';

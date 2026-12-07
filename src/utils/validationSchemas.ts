@@ -206,6 +206,90 @@ export const qrPayloadSchema = z
   .transform(sanitizeControlChars)
   .pipe(z.string().min(1).max(200));
 
+export const sqdcpLogInputSchema = z
+  .object({
+    machineId: z
+      .string()
+      .transform(sanitizeControlChars)
+      .pipe(z.string().min(1, 'Selecciona una máquina válida.').max(120)),
+    workDate: z
+      .string()
+      .trim()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, 'La fecha operativa debe tener formato YYYY-MM-DD.'),
+    shift: z.enum(['Día', 'Noche'], {
+      error: 'El turno debe ser Día o Noche.',
+    }),
+    safetyIncidents: z
+      .number()
+      .int('Los incidentes de seguridad deben ser un número entero.')
+      .min(0, 'Los incidentes de seguridad no pueden ser negativos.')
+      .max(999, 'Valor de incidentes de seguridad fuera de rango.'),
+    pallet1Pieces: z
+      .number()
+      .int('Las piezas de Pallet 1 deben ser un número entero.')
+      .min(0, 'Las piezas de Pallet 1 no pueden ser negativas.')
+      .max(100000, 'Las piezas de Pallet 1 exceden el límite permitido.'),
+    pallet2Pieces: z
+      .number()
+      .int('Las piezas de Pallet 2 deben ser un número entero.')
+      .min(0, 'Las piezas de Pallet 2 no pueden ser negativas.')
+      .max(100000, 'Las piezas de Pallet 2 exceden el límite permitido.')
+      .nullable(),
+    pallet1Scrap: z
+      .number()
+      .int('El SCRAP de Pallet 1 debe ser un número entero.')
+      .min(0, 'El SCRAP de Pallet 1 no puede ser negativo.')
+      .max(100000, 'El SCRAP de Pallet 1 excede el límite permitido.'),
+    pallet2Scrap: z
+      .number()
+      .int('El SCRAP de Pallet 2 debe ser un número entero.')
+      .min(0, 'El SCRAP de Pallet 2 no puede ser negativo.')
+      .max(100000, 'El SCRAP de Pallet 2 excede el límite permitido.')
+      .nullable(),
+    pallet1DowntimeMinutes: z
+      .number()
+      .int('El Tiempo Muerto de Pallet 1 debe ser un número entero en minutos.')
+      .min(0, 'El Tiempo Muerto de Pallet 1 no puede ser negativo.')
+      .max(1440, 'El Tiempo Muerto de Pallet 1 no puede superar 24 horas (1,440 min).'),
+    pallet2DowntimeMinutes: z
+      .number()
+      .int('El Tiempo Muerto de Pallet 2 debe ser un número entero en minutos.')
+      .min(0, 'El Tiempo Muerto de Pallet 2 no puede ser negativo.')
+      .max(1440, 'El Tiempo Muerto de Pallet 2 no puede superar 24 horas (1,440 min).')
+      .nullable(),
+    attendance: z.boolean(),
+    notesActions: z
+      .string()
+      .transform(sanitizeControlChars)
+      .pipe(z.string().max(2000, 'Las notas/acciones no pueden superar 2,000 caracteres.'))
+      .transform((v) => (v.length > 0 ? v : null))
+      .nullable(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.pallet1Scrap > data.pallet1Pieces) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['pallet1Scrap'],
+        message: 'El SCRAP de Pallet 1 no puede exceder las piezas maquinadas en Pallet 1.',
+      });
+    }
+    if (data.pallet2Pieces === null) {
+      if (data.pallet2Scrap !== null && data.pallet2Scrap > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['pallet2Scrap'],
+          message: 'No puedes registrar SCRAP de Pallet 2 sin activar Pallet 2.',
+        });
+      }
+    } else if (data.pallet2Scrap !== null && data.pallet2Scrap > data.pallet2Pieces) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['pallet2Scrap'],
+        message: 'El SCRAP de Pallet 2 no puede exceder las piezas maquinadas en Pallet 2.',
+      });
+    }
+  });
+
 export function formatZodError(error: z.ZodError): string {
   return error.issues[0]?.message || 'Los datos ingresados no cumplen el formato requerido.';
 }

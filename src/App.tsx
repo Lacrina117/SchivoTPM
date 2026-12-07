@@ -16,6 +16,7 @@ import { Supervision } from './pages/Supervision';
 import { PlantIncidents } from './pages/PlantIncidents';
 import { LiveBoard } from './pages/LiveBoard';
 import { MachineHistory } from './pages/MachineHistory';
+import { SqdcpBoard } from './pages/SqdcpBoard';
 
 const ProtectedLayout: React.FC = () => {
   const { isAuthenticated } = useAuth();
@@ -127,6 +128,7 @@ export const App: React.FC = () => {
                   />
                   <Route path="/tickets" element={<Tickets />} />
                   <Route path="/findings" element={<Navigate to="/tickets" replace />} />
+                  <Route path="/sqdcp" element={<SqdcpBoard />} />
                   <Route
                     path="/admin"
                     element={

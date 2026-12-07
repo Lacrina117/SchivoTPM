@@ -702,7 +702,8 @@ export type AuditEntityType =
   | 'ticket'
   | 'plant_incident'
   | 'archive'
-  | 'electronic_signature';
+  | 'electronic_signature'
+  | 'sqdcp_log';
 
 export interface AuditLogEntry {
   id: string;
@@ -738,4 +739,134 @@ export interface ElectronicSignatureEntry {
   verificationMethod: 'bcrypt_password' | 'offline_verifier';
   recordHash?: string;
   synced: boolean;
+}
+
+// =============================================================================
+// TABLERO DE GESTIÓN DIARIA — SQDCP (`sqdcp_logs`)
+// =============================================================================
+
+export type SqdcpShift = 'Día' | 'Noche';
+
+export type SqdcpPeriodMode = 'diario' | 'semanal' | 'mensual';
+
+export const SQDCP_FPY_TARGET_PCT = 98;
+export const SQDCP_SAFETY_TARGET = 0;
+
+export const SQDCP_QUICK_NOTE_CHIPS: readonly string[] = [
+  'Cambio de herramienta',
+  'Cambio de barra',
+  'Cambio de orden / Setup',
+  'Atrazo en CMM / Mediciones',
+  'Bajón de luz / Warm-up',
+  'Falta de agua',
+  'Alarma en máquina',
+] as const;
+
+export interface SqdcpLog {
+  id: string;
+  /** Deterministic unique slot key `${machineId}|${workDate}|${shift}` for offline deduplication */
+  slotKey: string;
+  machineId: string;
+  department: Department;
+  workDate: string; // YYYY-MM-DD
+  shift: SqdcpShift;
+  operatorId: string;
+  employeeNumber: string; // e.g. '#3167'
+  safetyIncidents: number;
+  pallet1Pieces: number;
+  pallet2Pieces: number | null;
+  pallet1Scrap: number;
+  pallet2Scrap: number | null;
+  fpyQualityPct: number | null;
+  pallet1DowntimeMinutes: number;
+  pallet2DowntimeMinutes: number | null;
+  attendance: boolean;
+  notesActions: string | null;
+  createdAt: string;
+  updatedAt: string;
+  synced: boolean;
+}
+
+export interface SqdcpLogInput {
+  machineId: string;
+  workDate: string; // YYYY-MM-DD
+  shift: SqdcpShift;
+  safetyIncidents: number;
+  pallet1Pieces: number;
+  pallet2Pieces: number | null;
+  pallet1Scrap: number;
+  pallet2Scrap: number | null;
+  pallet1DowntimeMinutes: number;
+  pallet2DowntimeMinutes: number | null;
+  attendance: boolean;
+  notesActions: string | null;
+}
+
+export function buildSqdcpSlotKey(
+  machineId: string,
+  workDate: string,
+  shift: SqdcpShift
+): string {
+  return `${machineId}|${workDate}|${shift}`;
+}
+
+export function normalizeSqdcpEmployeeTag(employeeNumber: string): string {
+  const clean = employeeNumber.trim().replace(/^#+/, '');
+  return clean ? `#${clean}` : '#0';
+}
+
+export function isNakamuraMachine(
+  asset?: Pick<Asset, 'name' | 'area' | 'code'> | null
+): boolean {
+  if (!asset) return false;
+  const hay = `${asset.name ?? ''} ${asset.area ?? ''} ${asset.code ?? ''}`.toLowerCase();
+  return hay.includes('nakamura');
+}
+
+/**
+ * Official floor formula for Quality FPY (%):
+ * total_piezas = pallet1_pieces + COALESCE(pallet2_pieces, 0)
+ * total_scrap  = pallet1_scrap  + COALESCE(pallet2_scrap, 0)
+ * If total_piezas > 0: ROUND(((total_piezas - total_scrap) / total_piezas) * 100, 1)
+ * Else: null (rendered as '-')
+ */
+export function calculateSqdcpFpy(
+  pallet1Pieces: number,
+  pallet2Pieces: number | null | undefined,
+  pallet1Scrap: number,
+  pallet2Scrap: number | null | undefined
+): number | null {
+  const p1 = Math.max(0, Math.floor(Number(pallet1Pieces) || 0));
+  const p2 =
+    pallet2Pieces === null || pallet2Pieces === undefined
+      ? 0
+      : Math.max(0, Math.floor(Number(pallet2Pieces) || 0));
+  const s1 = Math.max(0, Math.floor(Number(pallet1Scrap) || 0));
+  const s2 =
+    pallet2Scrap === null || pallet2Scrap === undefined
+      ? 0
+      : Math.max(0, Math.floor(Number(pallet2Scrap) || 0));
+
+  const totalPieces = p1 + p2;
+  if (totalPieces <= 0) return null;
+  const totalScrap = Math.min(totalPieces, s1 + s2);
+  const rawPct = ((totalPieces - totalScrap) / totalPieces) * 100;
+  return Math.round(rawPct * 10) / 10;
+}
+
+export function formatSqdcpFpy(fpy: number | null | undefined): string {
+  if (fpy === null || fpy === undefined || !Number.isFinite(fpy)) return '-';
+  const rounded = Math.round(fpy * 10) / 10;
+  return Number.isInteger(rounded) ? `${rounded}%` : `${rounded.toFixed(1)}%`;
+}
+
+export function formatSqdcpDowntime(minutes: number | null | undefined): string {
+  if (minutes === null || minutes === undefined || !Number.isFinite(minutes)) return '-';
+  const safe = Math.max(0, Math.floor(minutes));
+  if (safe === 0) return '0 min';
+  const hrs = Math.floor(safe / 60);
+  const mins = safe % 60;
+  if (hrs === 0) return `${mins} min`;
+  if (mins === 0) return `${hrs} hr`;
+  return `${hrs} hr ${mins} min`;
 }

@@ -9,6 +9,7 @@ import type {
   MachineMaintenanceNote,
   MachinePowerDowntimeLog,
   PlantIncident,
+  SqdcpLog,
   TpmTemplate,
   TpmTemplateItem,
   UserProfileRecord,
@@ -78,6 +79,16 @@ export interface PendingElectronicSignatureRecord {
   payload: ElectronicSignatureEntry;
 }
 
+export interface PendingSqdcpLogRecord {
+  /** Uses deterministic slotKey `${machineId}|${workDate}|${shift}` so offline re-edits coalesce */
+  id: string;
+  machineId: string;
+  workDate: string;
+  shift: SqdcpLog['shift'];
+  createdAt: string;
+  payload: SqdcpLog;
+}
+
 class GembaOfflineDatabase extends Dexie {
   assets!: EntityTable<Asset, 'id'>;
   templates!: EntityTable<AuditTemplate, 'id'>;
@@ -99,6 +110,8 @@ class GembaOfflineDatabase extends Dexie {
   electronicSignatures!: EntityTable<ElectronicSignatureEntry, 'id'>;
   pendingElectronicSignatures!: EntityTable<PendingElectronicSignatureRecord, 'id'>;
   machinePowerDowntimeLogs!: EntityTable<MachinePowerDowntimeLog, 'id'>;
+  sqdcpLogs!: EntityTable<SqdcpLog, 'slotKey'>;
+  pendingSqdcpLogs!: EntityTable<PendingSqdcpLogRecord, 'id'>;
 
   constructor() {
     super('GembaFlowTPM_DB');
@@ -233,6 +246,31 @@ class GembaOfflineDatabase extends Dexie {
       pendingElectronicSignatures: 'id, createdAt',
       machinePowerDowntimeLogs:
         'id, plantIncidentId, machineId, department, outageStartedAt, warmupStatus, synced',
+    });
+    this.version(10).stores({
+      assets: 'id, &code, area, status, department, templateId, isActive, activePlantIncidentId',
+      templates: 'id, category, name, department, isActive',
+      tpmTemplates: 'id, department, name, category, documentCode, version, isActive, updatedAt',
+      tpmTemplateItems: 'id, templateId, orderIndex',
+      pendingAudits: 'id, assetId, templateId, createdAt',
+      pendingTickets: 'id, assetId, severity, createdAt',
+      pendingTpmTemplates: 'id, action, createdAt',
+      pendingAssetLinks: 'id, createdAt',
+      auditHistory: 'id, assetId, completedAt, synced, department, isActive',
+      tickets: 'id, assetId, severity, status, synced, department, isActive',
+      profiles: 'employeeNumber, id, role, shift, department, active',
+      plantIncidents: 'id, type, severity, status, department, shift, createdAtIso, synced, isActive',
+      pendingPlantIncidents: 'id, type, severity, createdAt',
+      machineNotes: 'id, assetId, department, noteType, createdAtIso, synced',
+      pendingMachineNotes: 'id, action, createdAt',
+      auditLogs: 'id, serverTimestamp, actorId, department, actionType, entityType, entityId, synced',
+      pendingAuditLogs: 'id, createdAt',
+      electronicSignatures: 'id, signedAt, signerEmployeeNumber, entityType, entityId, synced',
+      pendingElectronicSignatures: 'id, createdAt',
+      machinePowerDowntimeLogs:
+        'id, plantIncidentId, machineId, department, outageStartedAt, warmupStatus, synced',
+      sqdcpLogs: 'slotKey, id, machineId, department, workDate, shift, employeeNumber, synced',
+      pendingSqdcpLogs: 'id, machineId, workDate, shift, createdAt',
     });
   }
 }

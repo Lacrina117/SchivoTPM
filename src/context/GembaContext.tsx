@@ -23,6 +23,8 @@ import type {
   PlantIncidentType,
   PowerOutageWarmupChoice,
   ShiftName,
+  SqdcpLog,
+  SqdcpLogInput,
   TpmTemplate,
   UserRole,
   WarmupRequirement,
@@ -31,14 +33,18 @@ import type {
 import {
   PLANT_INCIDENT_CATEGORIES,
   auditTemplateToTpmTemplate,
+  buildSqdcpSlotKey,
+  calculateSqdcpFpy,
   canUserReportPlantIncidents,
   canUserViewMachineHistory,
   canUserViewPlantIncidents,
+  formatSqdcpFpy,
   getChemicalIncidentImpact,
   isAssetInWarmup,
   isAssetMechanicalFault,
   isAssetPlantStopped,
   isAssetStopped,
+  normalizeSqdcpEmployeeTag,
   resolveAssetTemplateId,
   tpmTemplateToAuditTemplate,
 } from '../types/database';
@@ -82,6 +88,7 @@ import {
   machineNoteSchema,
   resetPasswordSchema,
   resolveTicketSchema,
+  sqdcpLogInputSchema,
   ticketInputSchema,
   updateEmployeeSchema,
 } from '../utils/validationSchemas';
@@ -167,6 +174,7 @@ interface GembaContextValue {
   plantIncidents: PlantIncident[];
   machineNotes: MachineMaintenanceNote[];
   machinePowerDowntimeLogs: MachinePowerDowntimeLog[];
+  sqdcpLogs: SqdcpLog[];
   auditLogs: AuditLogEntry[];
   electronicSignatures: ElectronicSignatureEntry[];
   weeklyData: WeeklyCompliancePoint[];
@@ -177,6 +185,7 @@ interface GembaContextValue {
   pendingAuditsCount: number;
   pendingTicketsCount: number;
   pendingPlantIncidentsCount: number;
+  pendingSqdcpLogsCount: number;
   isSyncing: boolean;
   lastSyncedAt: string;
   toggleSimulatedOffline: () => void;
@@ -247,6 +256,15 @@ interface GembaContextValue {
     payload: CreateMachineNotePayload
   ) => Promise<{ ok: boolean; error?: string; note?: MachineMaintenanceNote }>;
   deleteMachineNote: (noteId: string) => Promise<{ ok: boolean; error?: string }>;
+  saveSqdcpLog: (
+    input: SqdcpLogInput
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    log?: SqdcpLog;
+    syncedToCloud?: boolean;
+    action?: 'CREATE' | 'UPDATE';
+  }>;
   updateAssetStatus: (
     assetId: string,
     status: AssetStatus,
@@ -423,6 +441,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [machinePowerDowntimeLogs, setMachinePowerDowntimeLogs] = useState<
     MachinePowerDowntimeLog[]
   >([]);
+  const [sqdcpLogs, setSqdcpLogs] = useState<SqdcpLog[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [electronicSignatures, setElectronicSignatures] = useState<ElectronicSignatureEntry[]>([]);
   const [simulatedOffline, setSimulatedOffline] = useState<boolean>(false);
@@ -438,6 +457,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     pendingMachineNotesCount: 0,
     pendingAuditLogsCount: 0,
     pendingElectronicSignaturesCount: 0,
+    pendingSqdcpLogsCount: 0,
     totalPendingCount: 0,
     isSyncing: false,
     lastSyncedAt: 'Hace un momento',
@@ -499,6 +519,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       dbAuditLogs,
       dbElectronicSignatures,
       dbPowerDowntimeLogs,
+      dbSqdcpLogs,
     ] = await Promise.all([
       offlineDb.profiles.toArray(),
       offlineDb.assets.toArray(),
@@ -510,6 +531,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       offlineDb.auditLogs.toArray(),
       offlineDb.electronicSignatures.toArray(),
       offlineDb.machinePowerDowntimeLogs.toArray(),
+      offlineDb.sqdcpLogs.toArray(),
     ]);
 
     // Ignore out-of-order stale reads if a newer refresh already started
@@ -592,6 +614,13 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return tb !== ta ? tb - ta : b.id.localeCompare(a.id);
       })
     );
+    setSqdcpLogs(
+      [...dbSqdcpLogs].sort((a, b) => {
+        if (b.workDate !== a.workDate) return b.workDate.localeCompare(a.workDate);
+        if (b.shift !== a.shift) return b.shift === 'Noche' ? 1 : -1;
+        return b.updatedAt.localeCompare(a.updatedAt);
+      })
+    );
   }, []);
 
   const refreshFromCloud = useCallback(async () => {
@@ -609,6 +638,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       pendingNotes,
       pendingLogs,
       pendingEsigs,
+      pendingSqdcp,
     ] = await Promise.all([
       offlineDb.pendingAudits.count(),
       offlineDb.pendingTickets.count(),
@@ -618,6 +648,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       offlineDb.pendingMachineNotes.count(),
       offlineDb.pendingAuditLogs.count(),
       offlineDb.pendingElectronicSignatures.count(),
+      offlineDb.pendingSqdcpLogs.count(),
     ]);
     if (
       pendingA > 0 ||
@@ -627,7 +658,8 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       pendingLinks > 0 ||
       pendingNotes > 0 ||
       pendingLogs > 0 ||
-      pendingEsigs > 0
+      pendingEsigs > 0 ||
+      pendingSqdcp > 0
     ) {
       await syncService.syncPendingQueue('auto-online');
     }
@@ -650,6 +682,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         offlineDb.auditLogs,
         offlineDb.electronicSignatures,
         offlineDb.machinePowerDowntimeLogs,
+        offlineDb.sqdcpLogs,
         offlineDb.pendingAudits,
         offlineDb.pendingTickets,
         offlineDb.pendingPlantIncidents,
@@ -658,6 +691,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         offlineDb.pendingMachineNotes,
         offlineDb.pendingAuditLogs,
         offlineDb.pendingElectronicSignatures,
+        offlineDb.pendingSqdcpLogs,
       ],
       async () => {
         if (cloud.profiles && cloud.profiles.length > 0) {
@@ -903,6 +937,22 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           const finalPowerLogs = Array.from(mergedPowerMap.values());
           if (finalPowerLogs.length > 0) {
             await offlineDb.machinePowerDowntimeLogs.bulkPut(finalPowerLogs);
+          }
+        }
+        if (cloud.sqdcpLogs) {
+          const pendingSqdcpList = await offlineDb.pendingSqdcpLogs.toArray();
+          const pendingBySlot = new Map(pendingSqdcpList.map((p) => [p.id, p.payload]));
+          const mergedSqdcpMap = new Map<string, SqdcpLog>();
+          for (const sl of cloud.sqdcpLogs) {
+            mergedSqdcpMap.set(sl.slotKey, sl);
+          }
+          for (const [slotKey, pendingPayload] of pendingBySlot.entries()) {
+            mergedSqdcpMap.set(slotKey, pendingPayload);
+          }
+          await offlineDb.sqdcpLogs.clear();
+          const finalSqdcp = Array.from(mergedSqdcpMap.values());
+          if (finalSqdcp.length > 0) {
+            await offlineDb.sqdcpLogs.bulkPut(finalSqdcp);
           }
         }
       }
@@ -4144,6 +4194,155 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   };
 
+  const saveSqdcpLog: GembaContextValue['saveSqdcpLog'] = async (rawInput) => {
+    if (!user) {
+      return { ok: false, error: 'Inicia sesión para guardar el registro SQDCP.' };
+    }
+
+    const parsed = sqdcpLogInputSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      return { ok: false, error: formatZodError(parsed.error) };
+    }
+
+    const input = parsed.data;
+    const asset = assets.find((a) => a.id === input.machineId);
+    if (!asset) {
+      return { ok: false, error: 'Máquina no encontrada en el catálogo activo.' };
+    }
+
+    const dept: Department = asset.department ?? user.department ?? activeDepartment ?? 'Maquinado';
+    const slotKey = buildSqdcpSlotKey(input.machineId, input.workDate, input.shift);
+    const existingLocal = await offlineDb.sqdcpLogs.get(slotKey);
+    const nowIso = new Date().toISOString();
+    const computedFpy = calculateSqdcpFpy(
+      input.pallet1Pieces,
+      input.pallet2Pieces,
+      input.pallet1Scrap,
+      input.pallet2Scrap
+    );
+    const empTag = normalizeSqdcpEmployeeTag(user.employeeNumber);
+
+    // Online path: save authoritatively via server RPC (computes FPY + writes immutable audit_logs)
+    if (syncService.isEffectivelyOnline() && isSupabaseConfigured) {
+      const remote = await supabaseService.upsertSqdcpLog(input, user.sessionToken);
+      if (remote.result.ok && remote.log) {
+        const savedLog: SqdcpLog = { ...remote.log, synced: true };
+        await offlineDb.transaction(
+          'rw',
+          [offlineDb.sqdcpLogs, offlineDb.pendingSqdcpLogs],
+          async () => {
+            await offlineDb.sqdcpLogs.put(savedLog);
+            await offlineDb.pendingSqdcpLogs.delete(slotKey);
+          }
+        );
+        await refreshFromCloud();
+        await syncService.emitStatus();
+        return {
+          ok: true,
+          log: savedLog,
+          syncedToCloud: true,
+          action: remote.action ?? (existingLocal ? 'UPDATE' : 'CREATE'),
+        };
+      }
+
+      // Distinguish authoritative server validation/permission rejections from transient network issues
+      const errMsg = remote.result.error || '';
+      const isNetworkFailure =
+        !navigator.onLine ||
+        /failed to fetch|network|timeout|load failed|fetch/i.test(errMsg);
+      if (!isNetworkFailure) {
+        return {
+          ok: false,
+          error: errMsg || 'El servidor rechazó el registro SQDCP.',
+        };
+      }
+    }
+
+    // Offline-first fallback: persist in Dexie.js and queue for automatic sync upon Wi-Fi recovery
+    const offlineLog: SqdcpLog = {
+      id: existingLocal?.id ?? generateShortId('SQDCP'),
+      slotKey,
+      machineId: input.machineId,
+      department: dept,
+      workDate: input.workDate,
+      shift: input.shift,
+      operatorId: existingLocal?.operatorId ?? user.id,
+      employeeNumber: existingLocal?.employeeNumber ?? empTag,
+      safetyIncidents: input.safetyIncidents,
+      pallet1Pieces: input.pallet1Pieces,
+      pallet2Pieces: input.pallet2Pieces,
+      pallet1Scrap: input.pallet1Scrap,
+      pallet2Scrap: input.pallet2Scrap,
+      fpyQualityPct: computedFpy,
+      pallet1DowntimeMinutes: input.pallet1DowntimeMinutes,
+      pallet2DowntimeMinutes: input.pallet2DowntimeMinutes,
+      attendance: input.attendance,
+      notesActions: input.notesActions,
+      createdAt: existingLocal?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+      synced: !isSupabaseConfigured,
+    };
+
+    const totalPieces = offlineLog.pallet1Pieces + (offlineLog.pallet2Pieces ?? 0);
+    const totalScrap = offlineLog.pallet1Scrap + (offlineLog.pallet2Scrap ?? 0);
+
+    await offlineDb.transaction(
+      'rw',
+      [offlineDb.sqdcpLogs, offlineDb.pendingSqdcpLogs],
+      async () => {
+        await offlineDb.sqdcpLogs.put(offlineLog);
+        if (isSupabaseConfigured) {
+          await offlineDb.pendingSqdcpLogs.put({
+            id: slotKey,
+            machineId: offlineLog.machineId,
+            workDate: offlineLog.workDate,
+            shift: offlineLog.shift,
+            createdAt: makeQueueRevision(),
+            payload: offlineLog,
+          });
+        }
+      }
+    );
+
+    // Local-only dev mode (no Supabase): still record local audit log entry
+    if (!isSupabaseConfigured) {
+      await appendAuditLog({
+        actionType: existingLocal ? 'UPDATE' : 'CREATE',
+        entityType: 'sqdcp_log',
+        entityId: offlineLog.id,
+        department: dept,
+        oldValue: existingLocal ?? null,
+        newValue: {
+          assetName: asset.name,
+          workDate: offlineLog.workDate,
+          shift: `Turno ${offlineLog.shift}`,
+          employeeNumber: offlineLog.employeeNumber,
+          safetyIncidents: offlineLog.safetyIncidents,
+          pallet1Pieces: offlineLog.pallet1Pieces,
+          pallet2Pieces: offlineLog.pallet2Pieces,
+          pallet1Scrap: offlineLog.pallet1Scrap,
+          pallet2Scrap: offlineLog.pallet2Scrap,
+          fpyQualityPct: offlineLog.fpyQualityPct,
+          pallet1DowntimeMinutes: offlineLog.pallet1DowntimeMinutes,
+          pallet2DowntimeMinutes: offlineLog.pallet2DowntimeMinutes,
+          attendance: offlineLog.attendance,
+          notesActions: offlineLog.notesActions,
+        },
+        reason: `${existingLocal ? 'Registro SQDCP actualizado' : 'Registro SQDCP guardado'} — ${asset.name} (Turno ${offlineLog.shift}): ${totalPieces} pzs, ${totalScrap} scrap, FPY ${formatSqdcpFpy(offlineLog.fpyQualityPct)}`,
+      });
+    }
+
+    await refreshFromDb();
+    await syncService.emitStatus();
+
+    return {
+      ok: true,
+      log: offlineLog,
+      syncedToCloud: false,
+      action: existingLocal ? 'UPDATE' : 'CREATE',
+    };
+  };
+
   const resetDemoData = async () => {
     setSimulatedOffline(false);
     syncService.setSimulatedOffline(false);
@@ -4168,6 +4367,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         plantIncidents,
         machineNotes,
         machinePowerDowntimeLogs,
+        sqdcpLogs,
         auditLogs,
         electronicSignatures,
         weeklyData,
@@ -4178,6 +4378,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         pendingAuditsCount: syncSnapshot.pendingAuditsCount,
         pendingTicketsCount: syncSnapshot.pendingTicketsCount,
         pendingPlantIncidentsCount: syncSnapshot.pendingPlantIncidentsCount,
+        pendingSqdcpLogsCount: syncSnapshot.pendingSqdcpLogsCount,
         isSyncing: syncSnapshot.isSyncing,
         lastSyncedAt: syncSnapshot.lastSyncedAt,
         toggleSimulatedOffline,
@@ -4196,6 +4397,7 @@ export const GembaProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         completeMachineWarmup,
         addMachineNote,
         deleteMachineNote,
+        saveSqdcpLog,
         updateAssetStatus,
         addAsset,
         deleteAsset,

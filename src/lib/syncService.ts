@@ -11,6 +11,7 @@ export interface SyncStatusSnapshot {
   pendingMachineNotesCount: number;
   pendingAuditLogsCount: number;
   pendingElectronicSignaturesCount: number;
+  pendingSqdcpLogsCount: number;
   totalPendingCount: number;
   isSyncing: boolean;
   lastSyncedAt: string;
@@ -90,6 +91,7 @@ class OfflineSyncService {
       pendingMachineNotesCount,
       pendingAuditLogsCount,
       pendingElectronicSignaturesCount,
+      pendingSqdcpLogsCount,
     ] = await Promise.all([
       offlineDb.pendingAudits.count(),
       offlineDb.pendingTickets.count(),
@@ -99,6 +101,7 @@ class OfflineSyncService {
       offlineDb.pendingMachineNotes.count(),
       offlineDb.pendingAuditLogs.count(),
       offlineDb.pendingElectronicSignatures.count(),
+      offlineDb.pendingSqdcpLogs.count(),
     ]);
     return {
       pendingAuditsCount,
@@ -109,6 +112,7 @@ class OfflineSyncService {
       pendingMachineNotesCount,
       pendingAuditLogsCount,
       pendingElectronicSignaturesCount,
+      pendingSqdcpLogsCount,
       totalPendingCount:
         pendingAuditsCount +
         pendingTicketsCount +
@@ -117,7 +121,8 @@ class OfflineSyncService {
         pendingAssetLinksCount +
         pendingMachineNotesCount +
         pendingAuditLogsCount +
-        pendingElectronicSignaturesCount,
+        pendingElectronicSignaturesCount +
+        pendingSqdcpLogsCount,
       isSyncing: this.isSyncing,
       lastSyncedAt: this.lastSyncedAt,
       lastSyncSummary: this.lastSyncSummary,
@@ -156,6 +161,7 @@ class OfflineSyncService {
       queuedMachineNotes,
       queuedAuditLogs,
       queuedElectronicSignatures,
+      queuedSqdcpLogs,
     ] = await Promise.all([
       offlineDb.pendingTpmTemplates.toArray(),
       offlineDb.pendingAssetLinks.toArray(),
@@ -165,6 +171,7 @@ class OfflineSyncService {
       offlineDb.pendingMachineNotes.toArray(),
       offlineDb.pendingAuditLogs.toArray(),
       offlineDb.pendingElectronicSignatures.toArray(),
+      offlineDb.pendingSqdcpLogs.toArray(),
     ]);
 
     const total =
@@ -175,7 +182,8 @@ class OfflineSyncService {
       queuedPlantIncidents.length +
       queuedMachineNotes.length +
       queuedAuditLogs.length +
-      queuedElectronicSignatures.length;
+      queuedElectronicSignatures.length +
+      queuedSqdcpLogs.length;
     if (total === 0) {
       await this.emitStatus();
       return 0;
@@ -398,6 +406,37 @@ class OfflineSyncService {
         })
       );
 
+      const sqdcpResults = await Promise.all(
+        queuedSqdcpLogs.map(async (rec) => {
+          try {
+            const p = rec.payload;
+            const res = await supabaseService.upsertSqdcpLog({
+              machineId: p.machineId,
+              workDate: p.workDate,
+              shift: p.shift,
+              safetyIncidents: p.safetyIncidents,
+              pallet1Pieces: p.pallet1Pieces,
+              pallet2Pieces: p.pallet2Pieces,
+              pallet1Scrap: p.pallet1Scrap,
+              pallet2Scrap: p.pallet2Scrap,
+              pallet1DowntimeMinutes: p.pallet1DowntimeMinutes,
+              pallet2DowntimeMinutes: p.pallet2DowntimeMinutes,
+              attendance: p.attendance,
+              notesActions: p.notesActions,
+            });
+            return {
+              id: rec.id,
+              queuedAt: rec.createdAt,
+              log: res.log ?? { ...p, synced: true },
+              ok: res.result.ok,
+            };
+          } catch (err) {
+            safeLogger.warn('[Schivo 360 upsertSqdcpLog isolated error]', rec.id, err);
+            return { id: rec.id, queuedAt: rec.createdAt, log: rec.payload, ok: false };
+          }
+        })
+      );
+
       const succeededAudits = auditResults.filter((a) => a.ok);
       const succeededTickets = ticketResults.filter((t) => t.ok);
       const succeededIncidents = plantIncidentResults.filter((p) => p.ok);
@@ -406,6 +445,7 @@ class OfflineSyncService {
       const succeededMachineNotes = machineNoteResults.filter((n) => n.ok);
       const succeededAuditLogs = auditLogResults.filter((l) => l.ok);
       const succeededEsigs = esigResults.filter((s) => s.ok);
+      const succeededSqdcp = sqdcpResults.filter((s) => s.ok);
 
       await offlineDb.transaction(
         'rw',
@@ -416,12 +456,14 @@ class OfflineSyncService {
           offlineDb.pendingMachineNotes,
           offlineDb.pendingAuditLogs,
           offlineDb.pendingElectronicSignatures,
+          offlineDb.pendingSqdcpLogs,
           offlineDb.auditHistory,
           offlineDb.tickets,
           offlineDb.plantIncidents,
           offlineDb.machineNotes,
           offlineDb.auditLogs,
           offlineDb.electronicSignatures,
+          offlineDb.sqdcpLogs,
         ],
         async () => {
           for (const item of succeededAudits) {
@@ -487,6 +529,16 @@ class OfflineSyncService {
               needsResyncAfter = true;
             }
           }
+
+          for (const item of succeededSqdcp) {
+            const currentPending = await offlineDb.pendingSqdcpLogs.get(item.id);
+            if (!currentPending || currentPending.createdAt === item.queuedAt) {
+              await offlineDb.sqdcpLogs.put({ ...item.log, synced: true });
+              await offlineDb.pendingSqdcpLogs.delete(item.id);
+            } else {
+              needsResyncAfter = true;
+            }
+          }
         }
       );
 
@@ -529,7 +581,8 @@ class OfflineSyncService {
         succeededIncidents.length +
         succeededMachineNotes.length +
         succeededAuditLogs.length +
-        succeededEsigs.length;
+        succeededEsigs.length +
+        succeededSqdcp.length;
       const failedCount = total - syncedCount;
 
       if (syncedCount > 0) {
